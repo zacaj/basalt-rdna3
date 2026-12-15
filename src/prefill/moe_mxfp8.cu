@@ -1,4 +1,5 @@
 // src/prefill/moe_mxfp8.cu - see include/basalt/prefill/moe_mxfp8.hpp.
+#include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mxfp8_scale.cuh"
 
@@ -58,17 +59,16 @@ void ck(const char* what) {
 
 __device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned addr) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+    ::basalt::kernels::ldsm_x4(r0, r1, r2, r3, addr);
 }
 __device__ __forceinline__ void cp_async4(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(smem_addr(dst)), "l"(src));
+    ::basalt::kernels::cp_async<4, false>(smem_addr(dst), src);
 }
 __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr(dst)), "l"(src));
+    ::basalt::kernels::cp_async<16, true>(smem_addr(dst), src);
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+__device__ __forceinline__ void cp_commit() { ::basalt::kernels::cp_async_commit(); }
+template <int N> __device__ __forceinline__ void cp_wait() { ::basalt::kernels::cp_async_wait<N>(); }
 __device__ __forceinline__ int swa(int rr, int lb) { return rr * kBK + (lb ^ ((rr & 7) << 4)); }
 
 // B's type: E4M3, or E2M1 (a code in bits 5..2 of each byte, the rest zero).
@@ -77,6 +77,9 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                                           unsigned sfb) {
     constexpr unsigned short kBid = (unsigned short) KS;
     constexpr unsigned short kTid = 0;
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // Blackwell-only instruction: mma.sync.aligned.kind::mxf8f6f4.block_scale (e4m3 x e4m3 / e4m3 x e2m1)
+#else
     if constexpr (BF4) {
         // Each lane supplies one scale in its low byte. The K step selects the lane within the group.
         constexpr unsigned short scale_byte = 0, scale_lane = KS;
@@ -91,6 +94,7 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
                        "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
+#endif
 }
 
 // ---------------------------------------------------------------------------------------- planning & quantizer
@@ -114,16 +118,16 @@ __global__ void plan_blocks_kernel(const int32_t* __restrict__ bounds, int n, in
 
 __device__ __forceinline__ float fast_tanh(float x) {
     float r;
-    asm("tanh.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+    r = ::basalt::kernels::tanh_approx(x);
     return r;
 }
 
 __device__ __forceinline__ float fast_sigmoid(float x) {
     float t, e, d, r;
-    asm("mul.rn.ftz.f32 %0, %1, 0fBFB8AA3B;" : "=f"(t) : "f"(x));
-    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(t));
-    asm("add.rn.ftz.f32 %0, %1, 0f3F800000;" : "=f"(d) : "f"(e));
-    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(d));
+    t = ::basalt::kernels::mul_ftz(x, __uint_as_float(0xBFB8AA3Bu));
+    e = ::basalt::kernels::ex2_approx_ftz(t);
+    d = ::basalt::kernels::add_ftz(e, __uint_as_float(0x3F800000u));
+    r = ::basalt::kernels::rcp_approx_ftz(d);
     return r;
 }
 

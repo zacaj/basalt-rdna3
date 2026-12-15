@@ -526,7 +526,11 @@ __global__ void __launch_bounds__(128) gemm_bf16_k(const __nv_bfloat16* __restri
             for (int im = 0; im < 2; ++im)
 #pragma unroll
                 for (int in = 0; in < 2; ++in)
+#if defined(__GFX12__)
                     acc[im][in] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af[im], bf[in], acc[im][in]);
+#else
+                    __builtin_trap();   // the gfx12 WMMA operand layout; the vision tower is not ported to gfx11 yet
+#endif
         }
         __syncthreads();
     }

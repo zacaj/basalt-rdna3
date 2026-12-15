@@ -16,6 +16,8 @@
 // weights, the slices reduced in the block.
 #pragma once
 
+#include "basalt/kernels/ptx_compat.cuh"
+
 #include "window_gemm.cuh"
 
 namespace basalt::kernels::wgemm::detail {
@@ -40,7 +42,7 @@ template <int N> __device__ __forceinline__ void cp_async_ca(void* smem, const v
     cp_async<N>(smem, gmem);
 #else
     const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
-    asm volatile("cp.async.ca.shared.global [%0], [%1], %2;\n" ::"r"(s), "l"(gmem), "n"(N));
+    ::basalt::kernels::cp_async<N, false>(s, gmem);
 #endif
 }
 

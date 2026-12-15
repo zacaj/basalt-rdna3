@@ -36,7 +36,11 @@ __device__ __forceinline__ uint32_t prmt_sign(uint32_t x) {
     return ((x >> 7) & 0x01010101u) * 0xffu;
 #else
     uint32_t r;
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // unported PTX: prmt.b32
+#else
     asm("prmt.b32 %0, %1, 0, 0xba98;" : "=r"(r) : "r"(x));
+#endif
     return r;
 #endif
 }

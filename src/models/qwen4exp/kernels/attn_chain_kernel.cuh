@@ -1,3 +1,4 @@
+#include "basalt/kernels/ptx_compat.cuh"
 namespace mkc {
 
 // the model's widths: MID_N the hidden size, MID_HV the GDN value heads (16 key heads of 128); MID_TUNED keeps the
@@ -81,8 +82,8 @@ template <int FO, typename F> __device__ __forceinline__ void by_to(int ty, F f)
 
 __device__ __forceinline__ unsigned ldacq(const unsigned* p) { unsigned v; v = ::basalt::kernels::ld_acquire_u32(p); return v; }
 __device__ __forceinline__ void redrel(unsigned* p) { ::basalt::kernels::red_release_add_u32(p, 1); }
-__device__ __forceinline__ void cbar() { asm volatile("bar.sync 1, 512;" ::: "memory"); }
-__device__ __forceinline__ void barn(int id, int n) { asm volatile("bar.sync %0, %1;" ::"r"(id), "r"(n) : "memory"); }
+__device__ __forceinline__ void cbar() { BASALT_PTX_ONLY(asm volatile("bar.sync 1, 512;" ::: "memory")); }
+__device__ __forceinline__ void barn(int id, int n) { BASALT_PTX_ONLY(asm volatile("bar.sync %0, %1;" ::"r"(id), "r"(n) : "memory")); }
 #define mwait(b, p) mkb_mwait(smem_u32(b), p, __LINE__)
 // thread / block index read opaquely: values derived from them are recomputed per phase instead of being hoisted
 // out of the layer loop (and spilled: a local-memory reload after an acquire is an L2 round trip)
@@ -99,7 +100,23 @@ __device__ __forceinline__ void pf_l2(const void* p, size_t n) {   // n multiple
 #pragma unroll 1
     for (size_t o = 0; o < n; o += 32768) {
         const unsigned sz = (unsigned) (n - o < 32768 ? n - o : 32768);
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_trap();   // Blackwell-only instruction: cp.async.bulk.prefetch.L2.global
+#else
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_trap();   // Blackwell-only instruction: cp.async.bulk.prefetch.L2.global
+#else
+#if defined(__HIP_PLATFORM_AMD__)
+            (void) 0;   // a prefetch hint only
+#else
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_trap();   // Blackwell-only instruction: cp.async.bulk.prefetch.L2.global
+#else
         asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(c + o), "r"(sz) : "memory");
+#endif
+#endif
+#endif
+#endif
     }
 }
 
@@ -130,9 +147,17 @@ __device__ __forceinline__ void bulk_w2s(void* dst, const void* src, unsigned by
     bulk_g2s(dst, src, bytes, bar);
 #else
     uint64_t pol;
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // Blackwell-only instruction: createpolicy.fractional.L2::evict_first.b64
+#else
     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+#endif
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // Blackwell-only instruction: cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cach
+#else
     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;"
                  ::"r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(bar)), "l"(pol) : "memory");
+#endif
 #endif
 }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900

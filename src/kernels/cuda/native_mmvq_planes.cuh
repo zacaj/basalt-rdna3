@@ -73,9 +73,7 @@ __device__ __forceinline__ Q8Planes seg_planes(const Q8Planes& w, const SegArgs&
 // 4 blocks (one of each chain) a step. K a multiple of 256.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void qc_mma(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
-    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
-        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
+    (void) (d[0] = 0, d[1] = 0, d[2] = 0, d[3] = 0), ::basalt::kernels::mma_m16n8k32_s8_acc(d[0], d[1], d[2], d[3], a0, a1, a2, a3, b0, b1);
 }
 __device__ __forceinline__ void qc_copy16(void* dst, const void* src) {
     ::basalt::kernels::cp_async<16, false>((unsigned) __cvta_generic_to_shared(dst), src);
@@ -296,8 +294,12 @@ struct I8Mats {
 };
 __device__ __forceinline__ uint4 i8_stream16(const void* p) {
     uint4 v;
+#if defined(__HIP_PLATFORM_AMD__)
+        ::basalt::kernels::ld_nc_v4(v.x, v.y, v.z, v.w, p);
+#else
     asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+#endif
     return v;
 }
 // SW: the input is silu(gate) * up, quantized by each block into its shared memory after the grid dependency wait

@@ -9,6 +9,8 @@
 // BF16 scale per row; out[token][row] = sum_k x[token][k] * w[row][k] * x_scale[token] * w_scale[row].
 #pragma once
 
+#include "basalt/kernels/ptx_compat.cuh"
+
 #include "basalt/kernels/fp8_tma/common.cuh"
 
 #include <cstring>
@@ -798,7 +800,11 @@ struct SwiGluTokenMajorMmaEpilogue {
         const int tid = static_cast<int>(threadIdx.x) - producers, warp = tid >> 5, lane = tid & 31;
         const auto synchronize = [] {
             if constexpr (producers)
-                asm volatile("bar.sync 1, %0;" ::"r"(threads) : "memory");
+#if defined(__HIP_PLATFORM_AMD__)
+                    __builtin_trap();   // unported PTX: bar.sync
+#else
+                BASALT_PTX_ONLY(asm volatile("bar.sync 1, %0;" ::"r"(threads) : "memory"));
+#endif
             else
                 __syncthreads();
         };
@@ -883,7 +889,11 @@ struct SharedA8Epilogue {
         const int row = (warp % S::kWarpsRows) * S::kWarpRows + 2 * (lane & 3);
         const auto synchronize = [] {
             if constexpr (producers)
-                asm volatile("bar.sync 1, %0;" : : "r"(threads) : "memory");
+#if defined(__HIP_PLATFORM_AMD__)
+                    __builtin_trap();   // unported PTX: bar.sync
+#else
+                BASALT_PTX_ONLY(asm volatile("bar.sync 1, %0;" : : "r"(threads) : "memory"));
+#endif
             else
                 __syncthreads();
         };

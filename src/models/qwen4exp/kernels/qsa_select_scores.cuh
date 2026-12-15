@@ -152,14 +152,22 @@ constexpr int TC_KS = IDX_DIM + 4;               // key row stride
 
 __device__ __forceinline__ uint32_t tf32_hi(float x) {
     uint32_t r;
+#if defined(__HIP_PLATFORM_AMD__)
+        r = (__float_as_uint(x) + 0x1000u) & 0xFFFFE000u;   // round to nearest, ties away, into tf32
+#else
     asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
+#endif
     return r;
 }
 __device__ __forceinline__ void mma_tf32(float* c, const uint32_t* a, const uint32_t* b) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // Blackwell-only instruction: mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32
+#else
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
 }
 
 __global__ void __launch_bounds__(128) block_scores_tc_kernel(const float* __restrict__ pooled, int64_t ps,

@@ -245,9 +245,7 @@ constexpr size_t kWideSmem = (size_t) MT * 16 * (kTileStride<NB> + 4 * NB);   //
 
 __device__ __forceinline__ void mma_s8(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
                                        uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
-                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
+    (void) (d[0] = 0, d[1] = 0, d[2] = 0, d[3] = 0), ::basalt::kernels::mma_m16n8k32_s8_acc(d[0], d[1], d[2], d[3], a0, a1, a2, a3, b0, b1);
 }
 
 // x is the launch before's output: plain loads (no __restrict__, no __ldg), so none moves above pdl_wait.

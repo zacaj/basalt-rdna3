@@ -314,9 +314,9 @@ DeviceInfo device_info(int ordinal) {
     // The binary holds code for one compute capability only; a card of another compute capability is refused here rather than failing
     // at its first kernel launch.
 #if defined(BASALT_HIP)
-    if (std::strncmp(p.gcnArchName, "gfx1201", 7) != 0) {
+    if (std::strncmp(p.gcnArchName, "gfx12", 5) != 0 && std::strncmp(p.gcnArchName, "gfx11", 5) != 0) {
         throw CudaError("device " + d.name + " reports HIP arch " + std::string(p.gcnArchName) +
-                            "; basalt HIP build needs gfx1201",
+                            "; basalt HIP build needs gfx11 (RDNA3) or gfx12 (RDNA4)",
                         -1);
     }
 #else

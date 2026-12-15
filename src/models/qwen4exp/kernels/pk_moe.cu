@@ -26,7 +26,11 @@ struct PkShared {
 // optional stage stamps (PkMoeArgs::trace): device nanosecond clock folded into min/max/sum slots
 __device__ __forceinline__ unsigned long long pk_now() {
     unsigned long long t;
+#if defined(__HIP_PLATFORM_AMD__)
+        t = ::basalt::kernels::globaltimer();
+#else
     asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t));
+#endif
     return t;
 }
 __device__ __forceinline__ void pk_tmin(unsigned long long* t, int slot) { atomicMin(t + slot, pk_now()); }
@@ -41,12 +45,16 @@ __device__ __forceinline__ void st_release_gpu(unsigned int* p, unsigned int v) 
     ::basalt::kernels::st_release_u32(p, v);
 }
 __device__ __forceinline__ void red_release_add_gpu(unsigned int* p, unsigned int v) {
-    ::basalt::kernels::red_release_add_u32(p, %1);
+    ::basalt::kernels::red_release_add_u32(p, v);
 }
 
 __device__ __forceinline__ unsigned int pk_arrive(unsigned int* p) {
     unsigned int v;
+#if defined(__HIP_PLATFORM_AMD__)
+        v = __hip_atomic_fetch_add(p, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+#else
     asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(v) : "l"(p) : "memory");
+#endif
     return v;
 }
 

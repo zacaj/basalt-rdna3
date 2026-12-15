@@ -89,8 +89,8 @@ NvmlCards read_nvml() {
         if (cudaGetDeviceProperties(&p, i) == cudaSuccess) {
             c.name = p.name;
             c.vram = static_cast<uint64_t>(p.totalGlobalMem);
-            const bool is_gfx1201 =
-                (std::strncmp(p.gcnArchName, "gfx1201", 7) == 0 && p.multiProcessorCount >= 16);
+            // an AMD card of this build's family (RDNA3 gfx11, RDNA4 gfx12) stands in for the main card's compute capability
+            const bool is_gfx1201 = std::strncmp(p.gcnArchName, "gfx12", 5) == 0 || std::strncmp(p.gcnArchName, "gfx11", 5) == 0;
             c.cc_major = is_gfx1201 ? 12 : (p.major > 0 ? p.major : 1);
             c.cc_minor = is_gfx1201 ? 0 : p.minor;
             if (p.memoryClockRate > 0 && p.memoryBusWidth > 0) {

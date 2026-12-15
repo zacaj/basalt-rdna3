@@ -2,6 +2,8 @@
 // the merge, the sort kernel, the capture check and the split scratch it needs.
 #pragma once
 
+#include "basalt/kernels/ptx_compat.cuh"
+
 #include "sampler_split.cuh"
 
 #include "basalt/kernels/sampler.hpp"
@@ -91,7 +93,7 @@ __device__ __forceinline__ Cand warp_merge_tree(Cand (&c)[n]) {
 // reports lanes of warp 0 arriving apart.  The non-aligned form is defined for divergent lanes and orders memory
 // the same way.
 constexpr int kTailBarrier = 1;
-__device__ __forceinline__ void tail_pair_sync() { asm volatile("barrier.sync %0, 64;" ::"n"(kTailBarrier) : "memory"); }
+__device__ __forceinline__ void tail_pair_sync() { BASALT_PTX_ONLY(asm volatile("barrier.sync %0, 64;" ::"n"(kTailBarrier) : "memory")); }
 
 struct TailShared {
     double e1[kSortSpan];                    // top_p's terms, then its quotients

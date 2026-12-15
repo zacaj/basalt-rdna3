@@ -4,6 +4,7 @@
 // activations and the weights through an mbarrier ring, the consumer warps ping-pong their ldmatrix fragments over the
 // k32 steps of a stage and accumulate the whole K in registers; the token and row scales are applied once at the end.
 // Here on the int8 mma (m16n8k32 s8, int32 accumulators: exact over any K the models have).
+#include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/prefill/i8_rows.cuh"
 
@@ -113,40 +114,70 @@ using Tiny = Cfg<32, 128, 1, 4, 3>;     // a few dozen tokens (batch windows)
 
 __device__ __forceinline__ unsigned su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned a) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
+    ::basalt::kernels::ldsm_x4(r0, r1, r2, r3, a);
 }
 __device__ __forceinline__ void mma_s8(int (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    ::basalt::kernels::mma_m16n8k32_s8_acc(c[0], c[1], c[2], c[3], a0, a1, a2, a3, b0, b1);
 }
 __device__ __forceinline__ void mb_init(unsigned long long* b, unsigned n) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // unported PTX: mbarrier.init.shared::cta.b64
+#else
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su(b)), "r"(n) : "memory");
+#endif
 }
 __device__ __forceinline__ void mb_wait(unsigned long long* b, unsigned phase) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
+#else
     asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.try_wait.parity.shared::cta.b64 d, [%0], %1, %2;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
                  ::"r"(su(b)), "r"(phase), "r"(0x989680u) : "memory");
+#endif
 }
 __device__ __forceinline__ void mb_arrive(unsigned long long* b) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // unported PTX: mbarrier.arrive.shared::cta.b64
+#else
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(su(b)) : "memory");
+#endif
 }
 __device__ __forceinline__ void mb_expect(unsigned long long* b, unsigned bytes) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // unported PTX: mbarrier.arrive.expect_tx.shared::cta.b6
+#else
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su(b)), "r"(bytes) : "memory");
+#endif
 }
 __device__ __forceinline__ void tma2d(void* dst, const TmaDesc* map, int k, int row, unsigned long long* bar) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // TMA tensor copy: Blackwell only
+#else
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
                  ::"r"(su(dst)), "l"(map), "r"(k), "r"(row), "r"(su(bar)) : "memory");
+#endif
 }
 __device__ __forceinline__ void cp_async4(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(su(dst)), "l"(src) : "memory");
+#if defined(__HIP_PLATFORM_AMD__)
+        ::basalt::kernels::cp_async<4, false>(su(dst), src);
+#else
+    ::basalt::kernels::cp_async<4, false>(su(dst), src);
+#endif
 }
 // the barrier's arrival once every cp.async this thread issued has landed
 __device__ __forceinline__ void cp_async_arrive(unsigned long long* b) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // unported PTX: cp.async.mbarrier.arrive.noinc.shared::c
+#else
     asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(su(b)) : "memory");
+#endif
 }
 // the consumer warps alone (the producer warp has its own loop): named barrier 1
 template <class C> __device__ __forceinline__ void consumers_sync() {
-    asm volatile("bar.sync 1, %0;" ::"n"(C::NT - 32) : "memory");
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // unported PTX: bar.sync
+#else
+    BASALT_PTX_ONLY(asm volatile("bar.sync 1, %0;" ::"n"(C::NT - 32) : "memory"));
+#endif
 }
 // the TMA 128-byte swizzle of a [rows][128] tile
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
@@ -232,7 +263,11 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
             mb_init(empty + s, C::WT * C::WR);
         }
         mb_init(landed, C::NT - 32);   // every consumer thread's copies
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_trap();   // unported PTX: fence.mbarrier_init.release.cluster;
+#else
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
     }
     __syncthreads();
     if (threadIdx.x < 32) {
@@ -313,7 +348,11 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                                bf[slot][mr][1]);
             }
             // the stage's reads (generic proxy) are ordered before the producer's async-proxy refill
+#if defined(__HIP_PLATFORM_AMD__)
+                __builtin_trap();   // unported PTX: fence.proxy.async.shared::cta;
+#else
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#endif
             // release once every lane of the warp has finished its shared reads
             __syncwarp();
             if (lane == 0) mb_arrive(empty + st);

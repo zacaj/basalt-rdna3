@@ -10,6 +10,14 @@
 #include "basalt/kernels/hip_wmma.cuh"
 #endif
 
+// An instruction with no AMD form (named barriers, ...), in an expression position: the NVIDIA text as written, a trap on AMD
+// (no AMD path reaches it; if one ever does, it fails loudly rather than computing wrongly).
+#if defined(__HIP_PLATFORM_AMD__)
+#define BASALT_PTX_ONLY(...) __builtin_trap()
+#else
+#define BASALT_PTX_ONLY(...) __VA_ARGS__
+#endif
+
 namespace basalt::kernels {
 
 #if defined(__HIP_PLATFORM_AMD__)
@@ -297,6 +305,17 @@ __device__ __forceinline__ void mma_m16n8k32_u8s8_acc(int& c0, int& c1, int& c2,
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+r"(c0), "+r"(c1), "+r"(c2), "+r"(c3)
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
+}
+__device__ __forceinline__ void mma_m16n8k16_s8_acc(int& c0, int& c1, int& c2, int& c3, unsigned a0, unsigned a1, unsigned b0) {
+#if defined(__HIP_PLATFORM_AMD__)
+    int d[4] = {c0, c1, c2, c3};
+    hip_wmma::mma_m16n8k16_s8(d, (int) a0, (int) a1, (int) b0);
+    c0 = d[0]; c1 = d[1]; c2 = d[2]; c3 = d[3];
+#else
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+r"(c0), "+r"(c1), "+r"(c2), "+r"(c3)
+                 : "r"(a0), "r"(a1), "r"(b0));
 #endif
 }
 __device__ __forceinline__ void mma_m16n8k32_s8_acc(int& c0, int& c1, int& c2, int& c3, unsigned a0, unsigned a1, unsigned a2,

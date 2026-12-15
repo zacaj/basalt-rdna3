@@ -5,6 +5,7 @@
 //   (persist_stage).
 // - Smaller / narrower shapes: 2-CTA/SM warp-specialized 64x64 TMA kernel (35 KiB SMEM, ldmatrix.x4 A & B, 0 spills).
 // - Quantizer: vectorized 128-element warp quantizer (4 blocks of 32 floats per warp via float4/char4).
+#include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/prefill/q8_gemm.hpp"
 
 #include <cuda.h>
@@ -63,42 +64,66 @@ struct Args {
 
 __device__ __forceinline__ unsigned su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm2(unsigned& r0, unsigned& r1, unsigned a) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(a));
+    ::basalt::kernels::ldsm_x2(r0, r1, a);
 }
 __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned a) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
+    ::basalt::kernels::ldsm_x4(r0, r1, r2, r3, a);
 }
 __device__ __forceinline__ void mma_s8(int& c0, int& c1, int& c2, int& c3, unsigned a0, unsigned a1, unsigned a2,
                                        unsigned a3, unsigned b0, unsigned b1) {
     int z = 0;
-    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
-        : "=r"(c0), "=r"(c1), "=r"(c2), "=r"(c3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(z), "r"(z), "r"(z), "r"(z));
+    (void) (c0 = z, c1 = z, c2 = z, c3 = z), ::basalt::kernels::mma_m16n8k32_s8_acc(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1);
 }
 __device__ __forceinline__ void mb_init(unsigned long long* b, unsigned n) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // unported PTX: mbarrier.init.shared::cta.b64
+#else
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su(b)), "r"(n) : "memory");
+#endif
 }
 __device__ __forceinline__ void mb_wait(unsigned long long* b, unsigned phase) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
+#else
     asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.try_wait.parity.shared::cta.b64 d, [%0], %1, %2;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
                  ::"r"(su(b)), "r"(phase), "r"(0x989680u) : "memory");
+#endif
 }
 __device__ __forceinline__ void mb_arrive(unsigned long long* b) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // unported PTX: mbarrier.arrive.shared::cta.b64
+#else
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(su(b)) : "memory");
+#endif
 }
 __device__ __forceinline__ void mb_expect(unsigned long long* b, unsigned bytes) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // unported PTX: mbarrier.arrive.expect_tx.shared::cta.b6
+#else
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su(b)), "r"(bytes) : "memory");
+#endif
 }
 __device__ __forceinline__ void cp_mb_arrive(unsigned long long* b) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // unported PTX: cp.async.mbarrier.arrive.noinc.shared::c
+#else
     asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(su(b)) : "memory");
+#endif
 }
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" ::"r"(su(dst)), "l"(src) : "memory");
+#if defined(__HIP_PLATFORM_AMD__)
+        ::basalt::kernels::cp_async<16, false>(su(dst), src);
+#else
+    ::basalt::kernels::cp_async<16, false>(su(dst), src);
+#endif
 }
 __device__ __forceinline__ void tma2d(void* dst, const TmaDesc* m, int k, int r, unsigned long long* b) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // Blackwell-only instruction: cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx:
+#else
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
                  ::"r"(su(dst)), "l"(m), "r"(k), "r"(r), "r"(su(b)) : "memory");
+#endif
 }
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
 
@@ -161,7 +186,11 @@ void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
             mb_init(full_sc + s, 32);
             mb_init(empty + s, WT * WR);
         }
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_trap();   // unported PTX: fence.mbarrier_init.release.cluster;
+#else
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
     }
     __syncthreads();
 
@@ -265,7 +294,11 @@ void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
                 }
             }
         }
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_trap();   // unported PTX: fence.proxy.async.shared::cta;
+#else
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#endif
         __syncwarp();
         if (lane == 0) mb_arrive(empty + st);
     };
@@ -335,7 +368,11 @@ __device__ __forceinline__ void persist_stage(const Args& p, int cta, int ncta, 
             mb_init(full + s, 1 + 32);   // the producer's expect_tx, then every producer lane once its scales are in
             mb_init(empty + s, PWT * PWR);
         }
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_trap();   // unported PTX: fence.mbarrier_init.release.cluster;
+#else
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
     }
     __syncthreads();
 
@@ -477,7 +514,11 @@ __device__ __forceinline__ void persist_stage(const Args& p, int cta, int ncta, 
                 }
             }
             // the stage's reads (generic proxy) are ordered before the producer's async-proxy refill
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_trap();   // unported PTX: fence.proxy.async.shared::cta;
+#else
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#endif
             __syncwarp();
             if (lane == 0) mb_arrive(empty + st);
         }
@@ -659,6 +700,174 @@ int sm_count(int dev) {
     return v;
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+// ---------------------------------------------------------------- the product on AMD (no TMA, mbarriers or Blackwell MMA)
+// Block = 64 tokens x 64 weight rows, a thread a 4 x 4 corner of it; every 32-value block's integer dot goes through
+// v_dot4 and is scaled and accumulated in K order exactly as the tensor-core kernels do, (float) dot * (a_scale * w_scale)
+// fused into the running sum, so a row's bits do not depend on the chunk length or the tile it falls in.
+struct AmdSeg {
+    const int8_t* w;
+    const __half* w_scale;
+    float* dst;
+    int64_t ld;
+    int rows, w_sc_ld, tile0;
+};
+struct AmdArgs {
+    AmdSeg seg[MAX_SEG];
+    const int8_t* act;
+    const float* a_scale;
+    int64_t cols;
+    int nseg, ntok, tok_tiles, k_blocks, a_sc_ld, epi;
+};
+__global__ __launch_bounds__(256) void gemm_amd_kernel(const AmdArgs p) {
+    __shared__ int As[64][9], Ws[64][9];
+    __shared__ float asc[64], wsc[64];
+    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
+    const int tt = blockIdx.x % p.tok_tiles, rt = blockIdx.x / p.tok_tiles;
+    int si = 0;
+    while (si + 1 < p.nseg && rt >= p.seg[si + 1].tile0) ++si;
+    const AmdSeg& sg = p.seg[si];
+    const int tok0 = tt * 64, row0 = (rt - sg.tile0) * 64;
+    float acc[4][4] = {};
+    for (int kb = 0; kb < p.k_blocks; ++kb) {
+        for (int i = tid; i < 512; i += 256) {
+            const int r = i >> 3, wd = i & 7, t = tok0 + r, w_row = row0 + r;
+            As[r][wd] = t < p.ntok ? *reinterpret_cast<const int*>(p.act + (int64_t) t * p.cols + kb * 32 + wd * 4) : 0;
+            Ws[r][wd] = w_row < sg.rows ? *reinterpret_cast<const int*>(sg.w + (int64_t) w_row * p.cols + kb * 32 + wd * 4) : 0;
+        }
+        if (tid < 64) asc[tid] = tok0 + tid < p.ntok ? p.a_scale[(int64_t) kb * p.a_sc_ld + tok0 + tid] : 0.0f;
+        else if (tid < 128) wsc[tid - 64] = row0 + tid - 64 < sg.rows ? __half2float(sg.w_scale[(int64_t) kb * sg.w_sc_ld + row0 + tid - 64]) : 0.0f;
+        __syncthreads();
+        int a[4][8], b[4][8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int w = 0; w < 8; ++w) { a[i][w] = As[ty * 4 + i][w]; b[i][w] = Ws[tx * 4 + i][w]; }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                int d = 0;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) d = __dp4a(a[i][w], b[j][w], d);
+                acc[i][j] = fmaf((float) d, asc[ty * 4 + i] * wsc[tx * 4 + j], acc[i][j]);
+            }
+        }
+        __syncthreads();
+    }
+    for (int i = 0; i < 4; ++i) {
+        const int tk = tok0 + ty * 4 + i;
+        if (tk >= p.ntok) continue;
+        for (int j = 0; j < 4; ++j) {
+            const int r = row0 + tx * 4 + j;
+            if (r >= sg.rows) continue;
+            if (p.epi == (int) Epilogue::StoreBF16) reinterpret_cast<__nv_bfloat16*>(sg.dst)[(int64_t) tk * sg.ld + r] = __float2bfloat16_rn(acc[i][j]);
+            else if (p.epi == (int) Epilogue::Add) sg.dst[(int64_t) tk * sg.ld + r] += acc[i][j];
+            else sg.dst[(int64_t) tk * sg.ld + r] = acc[i][j];
+        }
+    }
+}
+
+// The same product on RDNA3's WMMA: a block is 128 tokens x 128 weight rows (8 waves, each 32 x 64 = 2 x 4 tiles of 16 x 16),
+// four 32-value blocks of K staged in shared memory a time.  A 32-value block's integer dot is two v_wmma_i32_16x16x16_iu8
+// from a zero accumulator (exact in int32), then scaled and added to the running sum in K order, (float) dot * (a_scale *
+// w_scale) fused, as gemm_amd_kernel does: the two kernels give the same bits.  Operand A is the tokens (lane l holds token
+// l & 15's 16 values), B the weight rows (lane l holds row l & 15's); the accumulator's lane l holds column l & 15 (the weight
+// row) and register i the token 2 i + (l >> 4).
+using wmma_i32x4 = int __attribute__((ext_vector_type(4)));
+using wmma_i32x8 = int __attribute__((ext_vector_type(8)));
+constexpr int WM_KB = 4, WM_TILE = 128, WM_LDW = 36;   // K blocks a stage; tile edge; LDS row stride in words (144 B)
+__global__ __launch_bounds__(256) void gemm_amd_wmma_kernel(const AmdArgs p) {
+#if !defined(__GFX11__)
+    __builtin_trap();   // RDNA3's WMMA form only
+#else
+    __shared__ __attribute__((aligned(16))) int As[WM_TILE][WM_LDW];
+    __shared__ __attribute__((aligned(16))) int Ws[WM_TILE][WM_LDW];
+    __shared__ float asc[WM_KB][WM_TILE], wsc[WM_KB][WM_TILE];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, wm = wave & 3, wn = wave >> 2;
+    const int tt = blockIdx.x % p.tok_tiles, rt = blockIdx.x / p.tok_tiles;
+    int si = 0;
+    while (si + 1 < p.nseg && rt >= p.seg[si + 1].tile0) ++si;
+    const AmdSeg& sg = p.seg[si];
+    const int tok0 = tt * WM_TILE, row0 = (rt - sg.tile0) * WM_TILE;
+    float acc[2][4][8];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 4; ++b)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[a][b][i] = 0.0f;
+    for (int kb0 = 0; kb0 < p.k_blocks; kb0 += WM_KB) {
+        const int nkb = min(WM_KB, p.k_blocks - kb0);
+        for (int c = tid; c < WM_TILE * 8; c += 256) {   // 16-byte pieces: 8 a row, the 8 threads of a row contiguous
+            const int r = c >> 3, q = c & 7;
+            int4 av = make_int4(0, 0, 0, 0), wv = av;
+            if (q < nkb * 2) {
+                if (tok0 + r < p.ntok) av = *reinterpret_cast<const int4*>(p.act + (int64_t) (tok0 + r) * p.cols + kb0 * 32 + q * 16);
+                if (row0 + r < sg.rows) wv = *reinterpret_cast<const int4*>(sg.w + (int64_t) (row0 + r) * p.cols + kb0 * 32 + q * 16);
+            }
+            *reinterpret_cast<int4*>(&As[r][q * 4]) = av;
+            *reinterpret_cast<int4*>(&Ws[r][q * 4]) = wv;
+        }
+        for (int i = tid; i < WM_KB * WM_TILE; i += 256) {
+            const int kbi = i / WM_TILE, j = i % WM_TILE;
+            float av = 0.0f, wv = 0.0f;
+            if (kbi < nkb) {
+                if (tok0 + j < p.ntok) av = p.a_scale[(int64_t) (kb0 + kbi) * p.a_sc_ld + tok0 + j];
+                if (row0 + j < sg.rows) wv = __half2float(sg.w_scale[(int64_t) (kb0 + kbi) * sg.w_sc_ld + row0 + j]);
+            }
+            asc[kbi][j] = av;
+            wsc[kbi][j] = wv;
+        }
+        __syncthreads();
+        for (int kbi = 0; kbi < nkb; ++kbi) {
+            wmma_i32x4 fa[2][2], fb[4][2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+#pragma unroll
+                for (int a = 0; a < 2; ++a)
+                    fa[a][h] = *reinterpret_cast<const wmma_i32x4*>(&As[wm * 32 + a * 16 + (lane & 15)][kbi * 8 + h * 4]);
+#pragma unroll
+                for (int b = 0; b < 4; ++b)
+                    fb[b][h] = *reinterpret_cast<const wmma_i32x4*>(&Ws[wn * 64 + b * 16 + (lane & 15)][kbi * 8 + h * 4]);
+            }
+#pragma unroll
+            for (int a = 0; a < 2; ++a) {
+                float as[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) as[i] = asc[kbi][wm * 32 + a * 16 + 2 * i + (lane >> 4)];
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    wmma_i32x8 d = {0, 0, 0, 0, 0, 0, 0, 0};
+                    d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, fa[a][0], true, fb[b][0], d, false);
+                    d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, fa[a][1], true, fb[b][1], d, false);
+                    const float ws = wsc[kbi][wn * 64 + b * 16 + (lane & 15)];
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) acc[a][b][i] = fmaf((float) d[i], as[i] * ws, acc[a][b][i]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const int r = row0 + wn * 64 + b * 16 + (lane & 15);
+            if (r >= sg.rows) continue;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int tk = tok0 + wm * 32 + a * 16 + 2 * i + (lane >> 4);
+                if (tk >= p.ntok) continue;
+                if (p.epi == (int) Epilogue::StoreBF16) reinterpret_cast<__nv_bfloat16*>(sg.dst)[(int64_t) tk * sg.ld + r] = __float2bfloat16_rn(acc[a][b][i]);
+                else if (p.epi == (int) Epilogue::Add) sg.dst[(int64_t) tk * sg.ld + r] += acc[a][b][i];
+                else sg.dst[(int64_t) tk * sg.ld + r] = acc[a][b][i];
+            }
+        }
+#endif
+}
+#endif  // __HIP_PLATFORM_AMD__
+
 }  // namespace
 
 size_t act_bytes(int64_t rows, int64_t cols) {
@@ -748,6 +957,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         basalt::log::error("basalt", "prefill q8: %d segments of %lld columns", nseg, (long long) w_cols);
         std::exit(1);
     }
+#if !defined(__HIP_PLATFORM_AMD__)   // the Blackwell kernels' shared-memory opt-in
     static std::atomic<bool> configured[64];
     int dev = 0;
     cudaGetDevice(&dev);
@@ -756,6 +966,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         cudaFuncSetAttribute(gemm_persist_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, P_SMEM);
         configured[dev].store(true, std::memory_order_release);
     }
+#endif
     int tiles_128 = 0;
     for (int i = 0; i < nseg; ++i) {
         const Segment& s = seg[i];
@@ -768,6 +979,43 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         }
         tiles_128 += (int) ((s.rows + 127) / 128);
     }
+#if defined(__HIP_PLATFORM_AMD__)
+    {
+        AmdArgs q{};
+        int tiles = 0;
+        for (int i = 0; i < nseg; ++i) {
+            const Segment& sg = seg[i];
+            q.seg[i] = {sg.w, reinterpret_cast<const __half*>(sg.w_scales_t), sg.dst, sg.ld_dst, (int) sg.rows, (int) scale_plane_ld(sg.rows), tiles};
+            tiles += (int) ((sg.rows + 63) / 64);
+        }
+        q.act = static_cast<const int8_t*>(act);
+        q.a_scale = reinterpret_cast<const float*>(static_cast<const uint8_t*>(act) + scale_off(rows, w_cols));
+        q.cols = w_cols;
+        q.nseg = nseg;
+        q.ntok = (int) rows;
+        q.tok_tiles = (int) ((rows + 63) / 64);
+        q.k_blocks = (int) (w_cols >> 5);
+        q.a_sc_ld = (int) act_scale_ld(rows);
+        q.epi = (int) epi;
+        {
+        static const bool dp4a_only = std::getenv("BASALT_Q8_DP4A") != nullptr;   // the reference kernel, for a bit-compare
+        if (!dp4a_only && ((uintptr_t) q.act & 15) == 0 && (w_cols & 15) == 0) {
+            int wt = 0;
+            for (int i = 0; i < nseg; ++i) {
+                q.seg[i].tile0 = wt;
+                wt += (int) ((seg[i].rows + 127) / 128);
+            }
+            q.tok_tiles = (int) ((rows + 127) / 128);
+            gemm_amd_wmma_kernel<<<(unsigned) (q.tok_tiles * wt), 256, 0, (cudaStream_t) stream>>>(q);
+            ck("gemm");
+            return;
+        }
+        }
+        gemm_amd_kernel<<<(unsigned) (q.tok_tiles * tiles), 256, 0, (cudaStream_t) stream>>>(q);
+        ck("gemm");
+        return;
+    }
+#endif
     const int tok_128 = (int) ((rows + 127) / 128);
     const int sms = sm_count(dev);
     // the persistent kernel from 1024 tokens and 512 columns, where its 128 x 128 tiles give every SM one and fill the

@@ -23,6 +23,7 @@ namespace basalt::core {
 
 namespace {
 
+#if !defined(BASALT_HIP)   // the CUDA driver's primary-context query; HIP has no counterpart
 struct PrimaryCtxFns {
     CUresult (CUDAAPI* device_get)(CUdevice*, int) = nullptr;
     CUresult (CUDAAPI* primary_ctx_state)(CUdevice, unsigned int*, int*) = nullptr;
@@ -48,6 +49,9 @@ struct PrimaryCtxFns {
     return f.device_get(&cu, ordinal) == CUDA_SUCCESS &&
            f.primary_ctx_state(cu, &flags, &active) == CUDA_SUCCESS && active != 0;
 }
+#else
+[[maybe_unused]] bool device_ctx_active(int) { return false; }
+#endif
 
 bool query_host_pin_budget(uint64_t& limit, std::string& why, bool current_only) {
     if constexpr (!platform::kBoundHostRegistration) {
