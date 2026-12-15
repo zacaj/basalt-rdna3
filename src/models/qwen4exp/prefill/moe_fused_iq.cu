@@ -34,6 +34,7 @@
 //   - hands out items through an atomic counter (items differ in size: their routed rows), and prefetches the next
 //     item's first weights into L2 while the current one runs.
 // Same math as above, rounded in another order: the products agree to the last bits, H's int8 codes almost always.
+#include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/models/qwen4exp/prefill/moe_fused_iq.hpp"
 
 #include <cuda_fp16.h>

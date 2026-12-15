@@ -6,6 +6,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include "basalt/kernels/ptx_compat.cuh"
 
 namespace basalt::kernels {
 namespace {
@@ -351,7 +352,7 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
     for (int r = 0; r < R; ++r) {
         first_weight[r] = t < npairs ? wr[r][t] : 0u;
         for (int pair = t + BLOCK_SIZE; pair < npairs; pair += BLOCK_SIZE)
-            asm volatile("prefetch.global.L2 [%0];" ::"l"(wr[r] + pair));
+            ::basalt::kernels::prefetch_l2(wr[r] + pair);
     }
     pdl_wait();
     float acc[R][NT];

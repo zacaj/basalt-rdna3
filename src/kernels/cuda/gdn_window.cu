@@ -9,6 +9,7 @@
 // Each column's sums are the reference's: four 32-row fmaf chains added in row-group order.  The head's RMS norm
 // adds the four warps' butterflies in rank order through distributed shared memory. A warp computes a token's
 // alpha and beta and pushes both to all four ranks before the grid dependency wait.
+#include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_segs.hpp"
@@ -39,7 +40,7 @@ struct Q81 {
 
 __device__ __forceinline__ float div_approx_ftz(float a, float b) {
     float r;
-    asm("div.approx.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    r = ::basalt::kernels::div_approx_ftz(a, b);
     return r;
 }
 
@@ -82,7 +83,7 @@ __device__ __forceinline__ float conv_silu_tree(const float (&hist)[3], const fl
 __device__ __forceinline__ void stamp(const DecRecArgs& a, int i) {
     if (a.stamps == nullptr || threadIdx.x != 0) return;
     unsigned long long t;
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    t = ::basalt::kernels::globaltimer();
     a.stamps[blockIdx.x * 10 + i] = t;
 }
 
@@ -202,7 +203,7 @@ __device__ __forceinline__ void rec_sync() {
 
 // Below sm_90 (a peer-tier build for an older card) the cluster machinery does not exist: only the SPLIT
 // instantiation is compiled there, where `cluster` is always null, so its type degenerates to void*.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900) || defined(__HIP_PLATFORM_AMD__)   // AMD has no thread-block clusters
 #define DM_REC_NO_CLUSTERS 1
 using DmRecClusterPtr = void*;
 #else
@@ -242,10 +243,9 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
         for (int i = tid; i < 2 * 32 * NJ; i += S) {   // the alpha/beta rows into shared memory
             const int r = i / (32 * NJ), k = i % (32 * NJ);
             const uint4* src = reinterpret_cast<const uint4*>((r ? a.w_beta : a.w_alpha) + (size_t) gh * a.n_embd) + k;
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"((uint32_t) __cvta_generic_to_shared(&sm.wab[r][k])),
-                         "l"(src) : "memory");
+            ::basalt::kernels::cp_async<16, true>((uint32_t) __cvta_generic_to_shared(&sm.wab[r][k]), src);
         }
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        ::basalt::kernels::cp_async_commit();
     }
     [[maybe_unused]] const float gam = a.gamma[col];   // read by the norm, which a build below sm_90 does not compile
     stamp(a, 1);
@@ -255,7 +255,7 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
     {
         const float dt = a.dt[gh], sa = a.ssm_a[gh];
         if constexpr (!PAIR) {
-            asm volatile("cp.async.wait_all;" ::: "memory");
+            ::basalt::kernels::cp_async_wait_all();
             rec_sync<SUB>();
         }
         if constexpr (SPLIT) {   // a token per warp
@@ -580,11 +580,11 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_seg_kernel(co
 
 // a 4-byte cp.async into shared memory (the segment kernels gather their rows with these, all in flight together)
 __device__ __forceinline__ void cp_async4(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"((uint32_t) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
+    ::basalt::kernels::cp_async<4, false>((uint32_t) __cvta_generic_to_shared(dst), src);
 }
 __device__ __forceinline__ void cp_async_wait() {
-    asm volatile("cp.async.commit_group;" ::: "memory");
-    asm volatile("cp.async.wait_all;" ::: "memory");
+    ::basalt::kernels::cp_async_commit();
+    ::basalt::kernels::cp_async_wait_all();
 }
 
 // dec_gdn_rec_seg_split's first kernel: every segment's conv1d + SiLU, once per channel, with the q/k L2 norm and

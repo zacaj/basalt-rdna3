@@ -12,6 +12,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include "basalt/kernels/ptx_compat.cuh"
 
 namespace basalt::kernels {
 namespace {
@@ -135,7 +136,7 @@ __device__ void dm_glue_ring(const DmRouteArgs& a, const void* xq, int tid) {
 
 __device__ __forceinline__ unsigned dm_ld_acquire(const unsigned* p) {
     unsigned v;
-    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    v = ::basalt::kernels::ld_acquire_u32(p);
     return v;
 }
 
@@ -238,8 +239,8 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
             return;
         }
         if (tid < 32 && tid * 32 < a.n_expert) {   // the layer's residency rows into L2
-            asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ring.res0 + tid * 32));
-            if (a.ring.res1 != nullptr) asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ring.res1 + tid * 32));
+            ::basalt::kernels::prefetch_l2(a.ring.res0 + tid * 32);
+            if (a.ring.res1 != nullptr) ::basalt::kernels::prefetch_l2(a.ring.res1 + tid * 32);
         }
         pdl_wait();
         dm_glue_ring(a.ring, a.xq, tid);
@@ -251,7 +252,7 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
     if (tid == 0) s_dup = 0;
     const uint32_t* s_grid = gu2::stage_grid<TG>(s_grid_buf, tid);
     if (tid == 0 && (int) blockIdx.x * 16 < a.n_expert)   // the layer's table into L2
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ptab + blockIdx.x * 16));
+        ::basalt::kernels::prefetch_l2(a.ptab + blockIdx.x * 16);
     const int tok = tid / a.k, warp = tid >> 5, lane = tid & 31;
     __syncthreads();   // the masks are zero before any entry marks one
     pdl_wait();

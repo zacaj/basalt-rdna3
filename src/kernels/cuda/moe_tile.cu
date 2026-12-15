@@ -2,6 +2,7 @@
 // products over moe_plan's groups, FP32 accumulation. NVFP4 runs on the pipelined kernels of kernels/cuda/expert_tma.cuh
 // with f16 activation rows at xh_pos; MXFP8 on expert_tile.cuh's own kernels with bf16 rows at xh_pos. An entry's bits
 // do not depend on the tile shape or the pairs beside it (expert_tile.cuh), so the shapes below serve every window.
+#include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/kernels/moe_ffn.hpp"
 
 #include "basalt/kernels/expert_plan.hpp"

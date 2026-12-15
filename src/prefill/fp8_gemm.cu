@@ -30,6 +30,7 @@
 #include <cstring>
 
 #include "basalt/log.hpp"
+#include "basalt/kernels/ptx_compat.cuh"
 
 namespace basalt::prefill::fp8 {
 namespace {
@@ -200,7 +201,7 @@ __global__ void __launch_bounds__(NT, 1) gemm_kernel(const __grid_constant__ Arg
                     for (int i = 0; i < 16; ++i) {
                         const int tk = tok0 + (int) threadIdx.x * 4 + (i >> 2), r = row0 + (i & 3) * 64;
                         if (tk < p.ntok && r < sg.rows)
-                            asm volatile("prefetch.global.L2 [%0];" ::"l"(static_cast<const __nv_bfloat16*>(sg.dst) + (int64_t) tk * sg.ld + r) : "memory");
+                            ::basalt::kernels::prefetch_l2(static_cast<const __nv_bfloat16*>(sg.dst) + (int64_t) tk * sg.ld + r);
                     }
                 }
             }

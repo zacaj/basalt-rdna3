@@ -20,6 +20,7 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/kernels/mhc.hpp"
 
 #include <cuda_runtime.h>
@@ -272,7 +273,7 @@ hc_partial_decode_3mix_kernel(const float* __restrict__ x, const float* __restri
 }
 
 __device__ __forceinline__ void hc_cp16(void* dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src));
+    ::basalt::kernels::cp_async<16, true>((unsigned) __cvta_generic_to_shared(dst), src);
 }
 
 // Prompt-chunk mHC partials: 3-stage cp.async 2D-tiled FP32 GEMM (BT x 24) + fused sum-of-squares per split.
@@ -313,7 +314,7 @@ hc_partial_tiled_kernel(const float* __restrict__ x, const float* __restrict__ f
     const int preload = min(ST - 1, n_stages);
     for (int stg = 0; stg < preload; ++stg) {
         issue_stage(stg, stg);
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        ::basalt::kernels::cp_async_commit();
     }
 
     float acc[RT][RN] = {};
@@ -321,14 +322,14 @@ hc_partial_tiled_kernel(const float* __restrict__ x, const float* __restrict__ f
     for (int stg = 0; stg < n_stages; ++stg) {
         const int cur = stg % ST;
         const int rem_after = min(ST - 2, (n_stages - 1) - stg);
-        if (rem_after == 1) asm volatile("cp.async.wait_group 1;" ::: "memory");
-        else asm volatile("cp.async.wait_group 0;" ::: "memory");
+        if (rem_after == 1) ::basalt::kernels::cp_async_wait<1>();
+        else ::basalt::kernels::cp_async_wait<0>();
         __syncthreads();
 
         if (stg + (ST - 1) < n_stages) {
             const int nxt = (stg + ST - 1) % ST;
             issue_stage(nxt, stg + ST - 1);
-            asm volatile("cp.async.commit_group;" ::: "memory");
+            ::basalt::kernels::cp_async_commit();
         }
 
 #pragma unroll

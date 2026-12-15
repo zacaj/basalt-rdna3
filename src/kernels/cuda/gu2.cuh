@@ -485,7 +485,7 @@ __device__ __forceinline__ void prefetch_l2(const uint8_t* p, int bytes, int tid
     (void) bytes;
     (void) tid;
 #else
-    for (int o = tid * 128; o < bytes; o += 256 * 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
+    for (int o = tid * 128; o < bytes; o += 256 * 128) ::basalt::kernels::prefetch_l2(p + o);
 #endif
 }
 

@@ -159,9 +159,14 @@ inline cudaError_t cudaInitDevice(int device, unsigned int /*deviceFlags*/, unsi
 }
 
 #if defined(__HIPCC__) || defined(__HIP_DEVICE_COMPILE__)
-// gfx1201 uses v_dot4_i32_iu8 (sudot4); sdot4 is not supported on RDNA4.
+// PTX takes shared-memory addresses as 32-bit offsets; on AMD that is the LDS address space's own pointer value.
+__device__ __forceinline__ size_t __cvta_generic_to_shared(const void* p) {
+    return (size_t) (uint32_t) (uintptr_t) (const __attribute__((address_space(3))) char*) p;
+}
+
+// gfx12 uses v_dot4_i32_iu8 (sudot4); sdot4 is not supported on RDNA4.
 __device__ __forceinline__ int __dp4a(int a, int b, int c) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__GFX11__)
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
 #else
     int res = c;

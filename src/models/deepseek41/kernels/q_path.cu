@@ -20,6 +20,7 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/q8_1_fm.cuh"
 #include "basalt/models/deepseek41/attn.hpp"

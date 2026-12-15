@@ -8,6 +8,7 @@
 // (QK = K * Q^T, PV = V^T * P). The union is built in ascending block order with a bitmap (deterministic) in place of
 // NInfer's hash table. A tile whose union exceeds the configured cap (at most ULIMIT blocks) takes NInfer's split-D
 // kernel instead, per query.
+#include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"

@@ -20,7 +20,7 @@ static_assert(kVerifyDmMaxRows * 8 <= kDmCap, "a window of the tail's rows fits 
 
 __device__ __forceinline__ unsigned long long dm_clock() {
     unsigned long long t;
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    t = ::basalt::kernels::globaltimer();
     return t;
 }
 

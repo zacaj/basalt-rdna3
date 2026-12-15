@@ -29,6 +29,7 @@
 #include <type_traits>
 
 #include "basalt/log.hpp"
+#include "basalt/kernels/ptx_compat.cuh"
 
 namespace basalt::prefill::fp4_dense {
 namespace {
@@ -270,7 +271,7 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                     for (int i = 0; i < 16; ++i) {
                         const int t = token_begin + (int) threadIdx.x * 8 + (i >> 1);
                         if (t < p.tokens)
-                            asm volatile("prefetch.global.L2 [%0];" ::"l"(reinterpret_cast<const __nv_bfloat16*>(p.dst) + (int64_t) t * p.ld + row_begin + (i & 1) * 64) : "memory");
+                            ::basalt::kernels::prefetch_l2(reinterpret_cast<const __nv_bfloat16*>(p.dst) + (int64_t) t * p.ld + row_begin + (i & 1) * 64);
                     }
                 }
             }

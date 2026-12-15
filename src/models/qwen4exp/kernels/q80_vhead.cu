@@ -1,6 +1,7 @@
 // src/models/qwen4exp/kernels/q80_vhead.cu - see include/basalt/models/qwen4exp/kernels/q80_vhead.hpp.
 //
 // Built with --use_fast_math like native_mmvq.cu, whose Q8_0 x q8_1 dot the exact rows repeat.
+#include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/doorbell.cuh"
 #include "basalt/kernels/dp4a.hpp"
@@ -67,7 +68,7 @@ __device__ __forceinline__ unsigned link_seq(const unsigned* link) {
 
 __device__ __forceinline__ unsigned long long dm_now_ns() {
     unsigned long long t;
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    t = ::basalt::kernels::globaltimer();
     return t;
 }
 

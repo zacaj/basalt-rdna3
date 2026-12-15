@@ -45,12 +45,10 @@ __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem,
             const uintptr_t src = (uintptr_t) (w + (size_t) row * row_bytes + (size_t) c * CB);
             const uintptr_t a0 = src & ~(uintptr_t) 15;
             if (k * 16 < (int) (src - a0) + CB)
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
-                             ::"r"((unsigned) __cvta_generic_to_shared(dst + r * RS + 16 * k)), "l"(a0 + 16 * k)
-                             : "memory");
+                ::basalt::kernels::cp_async<16, true>((unsigned) __cvta_generic_to_shared(dst + r * RS + 16 * k), a0 + 16 * k);
         }
     };
-    auto commit = [] { asm volatile("cp.async.commit_group;\n" ::: "memory"); };
+    auto commit = [] { ::basalt::kernels::cp_async_commit(); };
 #pragma unroll
     for (int q = 0; q < S - 1; ++q) {
         if (q < nunits) issue(q);
@@ -88,7 +86,7 @@ __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem,
                                           : 0.0f;
             }
         }
-        asm volatile("cp.async.wait_group %0;\n" ::"n"(S - 2) : "memory");
+        ::basalt::kernels::cp_async_wait<S - 2>();
         __syncthreads();   // unit u is in for every thread; the slot of unit u - 1 is free
         if (u + S - 1 < nunits) issue(u + S - 1);
         commit();
@@ -122,7 +120,7 @@ __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem,
             }
         }
     }
-    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    ::basalt::kernels::cp_async_wait<0>();
 }
 #endif
 

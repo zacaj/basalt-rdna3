@@ -3,6 +3,7 @@
 #include "dec_moe_prelude.cuh"
 #include "basalt/models/qwen4exp/kernels/pk_moe.hpp"
 #include "basalt/log.hpp"
+#include "basalt/kernels/ptx_compat.cuh"
 
 namespace basalt::kernels {
 namespace {
@@ -33,14 +34,14 @@ __device__ __forceinline__ void pk_tmax(unsigned long long* t, int slot) { atomi
 
 __device__ __forceinline__ unsigned int ld_acquire_gpu(const unsigned int* p) {
     unsigned int v;
-    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    v = ::basalt::kernels::ld_acquire_u32(p);
     return v;
 }
 __device__ __forceinline__ void st_release_gpu(unsigned int* p, unsigned int v) {
-    asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+    ::basalt::kernels::st_release_u32(p, v);
 }
 __device__ __forceinline__ void red_release_add_gpu(unsigned int* p, unsigned int v) {
-    asm volatile("red.release.gpu.global.add.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+    ::basalt::kernels::red_release_add_u32(p, %1);
 }
 
 __device__ __forceinline__ unsigned int pk_arrive(unsigned int* p) {
@@ -120,7 +121,7 @@ __global__ void __launch_bounds__(256, 2) pk_moe_kernel(PkMoeArgs a, NativeExper
     if (tr) { pk_tmin(tr, PK_T_ENTRY_MIN); pk_tmax(tr, PK_T_ENTRY_MAX); }
     const uint32_t* s_grid = gu2::stage_grid<TG>(sm.grid, tid);
     if (tid == 0 && (int) blockIdx.x * 16 < a.n_expert)   // the layer's table into L2
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ptab + blockIdx.x * 16));
+        ::basalt::kernels::prefetch_l2(a.ptab + blockIdx.x * 16);
     pdl_wait();
     if (tr) { pk_tmin(tr, PK_T_WAIT_MIN); pk_tmax(tr, PK_T_WAIT_MAX); }
     pk_plan(sm, a, tid);

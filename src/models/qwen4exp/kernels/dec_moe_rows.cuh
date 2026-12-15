@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include "basalt/kernels/ptx_compat.cuh"
 
 namespace basalt::kernels {
 namespace {
@@ -119,8 +120,8 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
             return;
         }
         if (tid < 32 && tid * 32 < a.n_expert) {   // the layer's residency rows into L2
-            asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ring.res0 + tid * 32));
-            if (a.ring.res1 != nullptr) asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ring.res1 + tid * 32));
+            ::basalt::kernels::prefetch_l2(a.ring.res0 + tid * 32);
+            if (a.ring.res1 != nullptr) ::basalt::kernels::prefetch_l2(a.ring.res1 + tid * 32);
         }
         pdl_wait();
         dm_glue_ring(a.ring, a.xq, tid);
@@ -132,7 +133,7 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
     for (int i = tid; i < a.n_expert; i += 256) s_tab[i] = 0u;
     if (tid == 0) s_dup = 0;
     if (tid == 0 && wb * 16 < a.n_expert)   // the layer's table into L2
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ptab + wb * 16));
+        ::basalt::kernels::prefetch_l2(a.ptab + wb * 16);
     const int tok = tid / a.k, warp = tid >> 5, lane = tid & 31;
     if (counted) {   // xq and the ids are out once both counts are in
         if (tid == 0) {

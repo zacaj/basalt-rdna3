@@ -4,6 +4,7 @@
 //   - 128:1 streaming compressor with additive APE[pos % 128], softmax-weighted sum, RMSNorm, YaRN RoPE, cache store
 //   - Multi-query attention over compressed blocks + sliding window with per-head attn_sink
 //   - Inverse interleaved RoPE on VHA-mixed attention output
+#include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/models/ernie55/kernels.hpp"
 
 #include "basalt/kernels/mma_f16.cuh"

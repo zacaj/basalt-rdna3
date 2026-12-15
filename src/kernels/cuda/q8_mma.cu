@@ -4,6 +4,7 @@
 // q8_schedule.cuh (Q8A16MmaSchedule) and the tile tables of src/ops/linear/split/q8/shapes/n6144_k2048.cu,
 // src/ops/linear/swiglu/q8/shapes/n12288_k2048.cu and src/ops/dynamic_grouped_conv/add/add.cpp. The output here is FP32
 // rows [token][row] in place of BF16, and the gate/up pair runs as two products.
+#include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/kernels/q8_mma.hpp"
 #include "basalt/kernels/pdl.hpp"
 
@@ -20,23 +21,18 @@ namespace {
 __device__ __forceinline__ int swizzle_xor_64(int row, int col) { return col ^ ((row & 7) << 3); }
 __device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void cp_async_cg(void* dst, const void* src, int bytes) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(bytes));
+    ::basalt::kernels::cp_async<16, true>(smem_addr(dst), src, bytes);
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void cp_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
+__device__ __forceinline__ void cp_commit() { ::basalt::kernels::cp_async_commit(); }
+__device__ __forceinline__ void cp_wait_all() { ::basalt::kernels::cp_async_wait<0>(); }
 __device__ __forceinline__ void ldmatrix_x4(unsigned& a, unsigned& b, unsigned& c, unsigned& d, unsigned addr) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(a), "=r"(b), "=r"(c), "=r"(d)
-                 : "r"(addr));
+    ::basalt::kernels::ldsm_x4(a, b, c, d, addr);
 }
 __device__ __forceinline__ void ldmatrix_x2(unsigned& a, unsigned& b, unsigned addr) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(a), "=r"(b) : "r"(addr));
+    ::basalt::kernels::ldsm_x2(a, b, addr);
 }
 __device__ __forceinline__ void mma_bf16(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-                 "{%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    ::basalt::kernels::mma_m16n8k16_bf16_acc(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
 }
 
 struct Segs {
@@ -324,7 +320,7 @@ struct SlicedStorage {
 };
 
 __device__ __forceinline__ void cp_async_ca16(void* dst, const void* src, int bytes) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(bytes));
+    ::basalt::kernels::cp_async<16, false>(smem_addr(dst), src, bytes);
 }
 __device__ __forceinline__ unsigned i8x2_bf16x2(unsigned w) {
     const __nv_bfloat162 p = __floats2bfloat162_rn((float) (int8_t) (w & 0xffu), (float) (int8_t) ((w >> 8) & 0xffu));
@@ -383,7 +379,7 @@ __global__ __launch_bounds__(S::kThreads) void q8_sliced_kernel(const __nv_bfloa
                 if constexpr (chunk_bytes == 16)
                     cp_async_cg(dst, src, 16);
                 else
-                    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(smem_addr(dst)), "l"(src));
+                    ::basalt::kernels::cp_async<8, false>(smem_addr(dst), src);
             }
         }
     };
@@ -404,7 +400,7 @@ __global__ __launch_bounds__(S::kThreads) void q8_sliced_kernel(const __nv_bfloa
             stage_codes(slot ^ 1, group_k0 + kGroupK);
             stage_x(slot ^ 1, group_k0 + kGroupK);
             cp_commit();
-            asm volatile("cp.async.wait_group 1;\n" ::);
+            ::basalt::kernels::cp_async_wait<1>();
         } else {
             cp_wait_all();
         }

@@ -14,6 +14,7 @@
 #include "basalt/ggml/ggml_common.h"
 
 #include <cstdint>
+#include "basalt/kernels/ptx_compat.cuh"
 
 namespace basalt::kernels {
 namespace {
@@ -89,7 +90,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
         const int r0 = blockIdx.x * rows, nr = min(rows, (int) L.n_embd - r0);
         const uint8_t* p = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r0 * L.d_row;
         for (int o = threadIdx.x * 128; o < nr * (int) L.d_row; o += 256 * 128)
-            asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
+            ::basalt::kernels::prefetch_l2(p + o);
         pdl_wait();
         pdl_launch_dependents();   // the tail wait may start polling the tiers once every block is past its wait
     }
@@ -328,7 +329,7 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
         const int r0 = blockIdx.x * kDownSub8Rows, nr = min(kDownSub8Rows, (int) L.n_embd - r0);
         const uint8_t* p = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r0 * L.d_row;
         for (int o = threadIdx.x * 128; o < nr * (int) L.d_row; o += 256 * 128)
-            asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
+            ::basalt::kernels::prefetch_l2(p + o);
         pdl_wait();
         pdl_launch_dependents();
     }

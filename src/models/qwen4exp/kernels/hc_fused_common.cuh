@@ -97,7 +97,7 @@ __device__ __forceinline__ void hc_q8_1_store_i8(float xi, HcQ81* __restrict__ y
 // native_quantize_q8_1's arithmetic (its file is built with --use_fast_math: approximate flush-to-zero divisions)
 __device__ __forceinline__ float div_approx_ftz(float a, float b) {
     float r;
-    asm("div.approx.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    r = ::basalt::kernels::div_approx_ftz(a, b);
     return r;
 }
 __device__ __forceinline__ void hc_q8_1_store_native(float xi, HcQ81* __restrict__ y, int ib, int lane) {
