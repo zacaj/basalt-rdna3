@@ -1,0 +1,52 @@
+[33mdiff --git a/tools/vision/CMakeLists.txt b/tools/vision/CMakeLists.txt[m
+[33mindex cb22d042a..c2d6f892e 100644[m
+[33m--- a/tools/vision/CMakeLists.txt[m
+[33m+++ b/tools/vision/CMakeLists.txt[m
+[35m@@ -31,7 +31,9 @@[m [mif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)[m
+   # the root project's `warnings` and `platform` targets, read from the one file both configurations include[m
+   include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/platform.cmake)[m
+ endif()[m
+[31m-find_package(CUDAToolkit REQUIRED)[m
+[32m+[m[32mif(NOT BASALT_BACKEND STREQUAL "HIP")[m
+[32m+[m[32m  find_package(CUDAToolkit REQUIRED)[m
+[32m+[m[32mendif()[m
+ find_package(Threads REQUIRED)[m
+ [m
+ set(VISION_ROOT ${CMAKE_CURRENT_LIST_DIR}/../..)[m
+[35m@@ -66,11 +68,21 @@[m [mendif()[m
+ target_link_libraries(vision_core PUBLIC model_file platform Threads::Threads)[m
+ [m
+ # device side[m
+[31m-add_library(vision_cuda STATIC[m
+[31m-  ${VISION_ROOT}/src/vision/encoder_cuda.cu[m
+[31m-  ${VISION_ROOT}/src/vision/vision_kernels.cu)[m
+[31m-target_include_directories(vision_cuda PUBLIC ${VISION_ROOT}/include ${VISION_ROOT}/src/vision)[m
+[31m-target_link_libraries(vision_cuda PUBLIC vision_core CUDA::cudart CUDA::cublas)[m
+[32m+[m[32mif(BASALT_BACKEND STREQUAL "HIP")[m
+[32m+[m[32m  set(_vision_cuda_sources[m
+[32m+[m[32m    ${VISION_ROOT}/src/vision/encoder_cuda.cu[m
+[32m+[m[32m    ${VISION_ROOT}/src/vision/vision_kernels.cu)[m
+[32m+[m[32m  set_source_files_properties(${_vision_cuda_sources} PROPERTIES LANGUAGE HIP)[m
+[32m+[m[32m  add_library(vision_cuda STATIC ${_vision_cuda_sources})[m
+[32m+[m[32m  target_include_directories(vision_cuda PUBLIC ${VISION_ROOT}/include ${VISION_ROOT}/src/vision ${_gpu_include_directories})[m
+[32m+[m[32m  target_link_libraries(vision_cuda PUBLIC vision_core ${_gpu_runtime_target})[m
+[32m+[m[32melse()[m
+[32m+[m[32m  add_library(vision_cuda STATIC[m
+[32m+[m[32m    ${VISION_ROOT}/src/vision/encoder_cuda.cu[m
+[32m+[m[32m    ${VISION_ROOT}/src/vision/vision_kernels.cu)[m
+[32m+[m[32m  target_include_directories(vision_cuda PUBLIC ${VISION_ROOT}/include ${VISION_ROOT}/src/vision)[m
+[32m+[m[32m  target_link_libraries(vision_cuda PUBLIC vision_core CUDA::cudart CUDA::cublas)[m
+[32m+[m[32mendif()[m
+ [m
+ add_executable(basalt-vision vision.cpp)[m
+ target_compile_definitions(basalt-vision PRIVATE BASALT_VISION_CUDA)[m
+[35m@@ -87,6 +99,9 @@[m [mendif()[m
+ if(BUILD_TESTING)[m
+   add_executable(vision_cpu_parity ${VISION_ROOT}/tests/vision/cpu_parity.cpp)[m
+   target_link_libraries(vision_cpu_parity PRIVATE vision_core)[m
+[32m+[m[32m  if(BASALT_BACKEND STREQUAL "HIP")[m
+[32m+[m[32m    set_source_files_properties(${VISION_ROOT}/tests/vision/cuda_parity.cu PROPERTIES LANGUAGE HIP)[m
+[32m+[m[32m  endif()[m
+   add_executable(vision_cuda_parity ${VISION_ROOT}/tests/vision/cuda_parity.cu)[m
+   target_link_libraries(vision_cuda_parity PRIVATE vision_cuda)[m
+   # the parity program is outside src/vision now and needs the private kernel header[m

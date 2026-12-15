@@ -1,0 +1,73 @@
+[33mdiff --git a/src/kernels/cuda/window_gemm_f8.cu b/src/kernels/cuda/window_gemm_f8.cu[m
+[33mindex 08163715c..a61ef8eda 100644[m
+[33m--- a/src/kernels/cuda/window_gemm_f8.cu[m
+[33m+++ b/src/kernels/cuda/window_gemm_f8.cu[m
+[35m@@ -6,12 +6,20 @@[m
+ [m
+ namespace basalt::kernels::wgemm::detail {[m
+ namespace {[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32mconstexpr int RS = 64, CH = 128, ST = 1, MW = 1;   // single-stage fits 64 KiB LDS (BF16 = 16,384 B, Q8 = 8,704 B)[m
+[32m+[m[32m#else[m
+ constexpr int RS = 64, CH = 128, ST = 4, MW = 1;[m
+[32m+[m[32m#endif[m
+ }[m
+ [m
+ template <int KW, int NT> Kernel make_sliced() {[m
+     // the stages change only the overlap, never the sums: two where few wide blocks stream short slices[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    constexpr int KB = 1, SST = 1;[m
+[32m+[m[32m#else[m
+     constexpr int KB = 1, SST = KW == 8 && NT <= 2 ? 2 : 1;[m
+[32m+[m[32m#endif[m
+     using SC = SlicedCfg<KW, KB, NT, SST>;[m
+     Kernel k;[m
+     k.fn = wgemm_sliced_kernel<KW, KB, NT, SST>;[m
+[35m@@ -23,24 +31,37 @@[m [mtemplate <int KW, int NT> Kernel make_sliced() {[m
+ }[m
+ [m
+ const Kernel& f8(int kw, int nt) {[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    static const Kernel k[3][3] = {{make_sliced<2, 1>(), make_sliced<2, 2>(), make_sliced<2, 4>()},[m
+[32m+[m[32m                                   {make_sliced<4, 1>(), make_sliced<4, 2>(), make_sliced<4, 4>()},[m
+[32m+[m[32m                                   {make_sliced<8, 1>(), make_sliced<8, 2>(), make_sliced<8, 4>()}};[m
+[32m+[m[32m    return k[kw > 4 ? 2 : kw > 2 ? 1 : 0][nt > 2 ? 2 : nt > 1 ? 1 : 0];[m
+[32m+[m[32m#else[m
+     static const Kernel k[3][4] = {{make_sliced<2, 1>(), make_sliced<2, 2>(), make_sliced<2, 4>(), make_sliced<2, 8>()},[m
+                                    {make_sliced<4, 1>(), make_sliced<4, 2>(), make_sliced<4, 4>(), make_sliced<4, 8>()},[m
+                                    {make_sliced<8, 1>(), make_sliced<8, 2>(), make_sliced<8, 4>(), make_sliced<8, 8>()}};[m
+     return k[kw > 4 ? 2 : kw > 2 ? 1 : 0][nt > 4 ? 3 : nt > 2 ? 2 : nt > 1 ? 1 : 0];[m
+[32m+[m[32m#endif[m
+ }[m
+ [m
+[31m-const Kernel& bf16(int nt) {[m
+[31m-    constexpr int B = (int) Format::Bf16;[m
+[31m-    static const Kernel k1 = make_kernel<B, RS, 1, CH, ST, 1, MW>(), k2 = make_kernel<B, RS, 1, CH, ST, 2, MW>(),[m
+[31m-                        k4 = make_kernel<B, RS, 1, CH, ST, 4, MW>(), k8 = make_kernel<B, RS, 1, CH, ST, 8, MW>();[m
+[32m+[m[32mtemplate <Format F> const Kernel& dense_kernel(int nt) {[m
+[32m+[m[32m    constexpr int kFmt = (int) F;[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    static const Kernel k1 = make_kernel<kFmt, RS, 1, CH, ST, 1, MW>(),[m
+[32m+[m[32m                        k2 = make_kernel<kFmt, RS, 1, CH, ST, 2, MW>(),[m
+[32m+[m[32m                        k4 = make_kernel<kFmt, RS, 1, CH, ST, 4, MW>();[m
+[32m+[m[32m    return nt > 2 ? k4 : nt > 1 ? k2 : k1;[m
+[32m+[m[32m#else[m
+[32m+[m[32m    static const Kernel k1 = make_kernel<kFmt, RS, 1, CH, ST, 1, MW>(),[m
+[32m+[m[32m                        k2 = make_kernel<kFmt, RS, 1, CH, ST, 2, MW>(),[m
+[32m+[m[32m                        k4 = make_kernel<kFmt, RS, 1, CH, ST, 4, MW>(),[m
+[32m+[m[32m                        k8 = make_kernel<kFmt, RS, 1, CH, ST, 8, MW>();[m
+     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;[m
+[32m+[m[32m#endif[m
+ }[m
+ [m
+[31m-const Kernel& q8(int nt) {[m
+[31m-    constexpr int Q = (int) Format::Q8;[m
+[31m-    static const Kernel k1 = make_kernel<Q, RS, 1, CH, ST, 1, MW>(), k2 = make_kernel<Q, RS, 1, CH, ST, 2, MW>(),[m
+[31m-                        k4 = make_kernel<Q, RS, 1, CH, ST, 4, MW>(), k8 = make_kernel<Q, RS, 1, CH, ST, 8, MW>();[m
+[31m-    return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;[m
+[31m-}[m
+[32m+[m[32mconst Kernel& bf16(int nt) { return dense_kernel<Format::Bf16>(nt); }[m
+[32m+[m
+[32m+[m[32mconst Kernel& q8(int nt) { return dense_kernel<Format::Q8>(nt); }[m
+ [m
+ }  // namespace basalt::kernels::wgemm::detail[m

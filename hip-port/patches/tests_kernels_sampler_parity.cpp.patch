@@ -1,0 +1,132 @@
+[33mdiff --git a/tests/kernels/sampler_parity.cpp b/tests/kernels/sampler_parity.cpp[m
+[33mindex de176d004..20b576fc0 100644[m
+[33m--- a/tests/kernels/sampler_parity.cpp[m
+[33m+++ b/tests/kernels/sampler_parity.cpp[m
+[35m@@ -1088,6 +1088,127 @@[m [mint drawn_parity() {[m
+                     keep_want, ok ? "" : "  FAIL");[m
+         bad += ok ? 0 : 1;[m
+     }[m
+[32m+[m[32m    // Wide-path drawn drafts: sorted general path (split=3, top_k=0/top_p=0.95, top_k=100/min_p=0.05) and sort-free[m
+[32m+[m[32m    // exact fast path (top_k=0, top_p=1.0, min_p=0.0). Use peaked logits so top ids hold >99.9% of full-vocab mass.[m
+[32m+[m[32m    {[m
+[32m+[m[32m        std::vector<float> wone((size_t) vocab, -24.0f);[m
+[32m+[m[32m        for (int i = 0; i < 6; ++i) wone[(size_t) top[i]] = boost[i] + 4.0f;[m
+[32m+[m[32m        std::vector<float> wl((size_t) rows * vocab);[m
+[32m+[m[32m        for (int t = 0; t < rows; ++t) std::copy(wone.begin(), wone.end(), wl.begin() + (size_t) t * vocab);[m
+[32m+[m[32m        float* dwl = nullptr;[m
+[32m+[m[32m        check(cudaMalloc(&dwl, wl.size() * sizeof(float)), "wide drawn logits");[m
+[32m+[m[32m        check(cudaMemcpy(dwl, wl.data(), wl.size() * sizeof(float), cudaMemcpyHostToDevice), "wide drawn upload");[m
+[32m+[m[32m        struct WCase { const char* name; int top_k; float top_p; float min_p; float temp; int split; };[m
+[32m+[m[32m        const WCase wcases[] = {[m
+[32m+[m[32m            {"wide split=3 top_k=20 top_p=0.95", 20, 0.95f, 0.0f, 0.9f, 3},[m
+[32m+[m[32m            {"wide sorted top_k=0 top_p=0.95", 0, 0.95f, 0.0f, 1.0f, 2},[m
+[32m+[m[32m            {"wide sorted top_k=100 min_p=0.05", 100, 1.0f, 0.05f, 1.0f, 2},[m
+[32m+[m[32m            {"wide nosort top_k=0 top_p=1.0", 0, 1.0f, 0.0f, 1.0f, 2},[m
+[32m+[m[32m        };[m
+[32m+[m[32m        for (const WCase& wc : wcases) {[m
+[32m+[m[32m            basalt::kernels::SamplerParams p;[m
+[32m+[m[32m            p.top_k = wc.top_k; p.top_p = wc.top_p; p.min_p = wc.min_p; p.temperature = wc.temp; p.seed = 199;[m
+[32m+[m[32m            std::vector<int> ids = qid;[m
+[32m+[m[32m            std::vector<double> pw(ids.size(), 0.0);[m
+[32m+[m[32m            for (size_t i0 = 0; i0 < ids.size(); i0 += rows) {[m
+[32m+[m[32m                std::vector<int> qq((size_t) rows, ids[0]);[m
+[32m+[m[32m                for (int t = 0; t < rows && i0 + t < ids.size(); ++t) qq[(size_t) t] = ids[i0 + t];[m
+[32m+[m[32m                std::vector<float> pr((size_t) rows);[m
+[32m+[m[32m                check(cudaMemcpy(dquery, qq.data(), rows * sizeof(int), cudaMemcpyHostToDevice), "wquery");[m
+[32m+[m[32m                basalt::kernels::sample_tokens_split(wc.split, dwl, rows, vocab, nullptr, 0, p, dout, dquery, rows, dprob, nullptr);[m
+[32m+[m[32m                check(cudaMemcpy(pr.data(), dprob, rows * sizeof(float), cudaMemcpyDeviceToHost), "wprob");[m
+[32m+[m[32m                for (int t = 0; t < rows && i0 + t < ids.size(); ++t) pw[i0 + t] = pr[(size_t) t];[m
+[32m+[m[32m            }[m
+[32m+[m[32m            double pin = 0, keep_want = 0;[m
+[32m+[m[32m            for (size_t i = 0; i < ids.size(); ++i) {[m
+[32m+[m[32m                pin += pw[i];[m
+[32m+[m[32m                if (i < qp.size()) keep_want += std::min(pw[i], (double) qp[i]);[m
+[32m+[m[32m            }[m
+[32m+[m[32m            if (pin < 0.999) { std::printf("drawn %s: ids hold only %.4f of p\n", wc.name, pin); ++bad; continue; }[m
+[32m+[m[32m            p.q_ids = dq; p.q_p = dqp; p.q_n = Q; p.drafts = dd; p.n_drawn = rows - 1;   // last row is bonus row[m
+[32m+[m[32m            const int calls = 3000;[m
+[32m+[m[32m            std::vector<double> hist(ids.size(), 0.0), bhist(ids.size(), 0.0);[m
+[32m+[m[32m            double kept = 0, other = 0, n = 0, bother = 0, bn = 0;[m
+[32m+[m[32m            std::vector<int> dr((size_t) rows), out((size_t) rows);[m
+[32m+[m[32m            for (int c = 0; c < calls; ++c) {[m
+[32m+[m[32m                for (int t = 0; t < rows; ++t) dr[(size_t) t] = qid[(size_t) qdraw(rng)];[m
+[32m+[m[32m                check(cudaMemcpy(dd, dr.data(), rows * sizeof(int), cudaMemcpyHostToDevice), "wdrafts");[m
+[32m+[m[32m                p.counter = (uint64_t) c * rows;[m
+[32m+[m[32m                basalt::kernels::sample_tokens_split(wc.split, dwl, rows, vocab, nullptr, 0, p, dout, nullptr, 0, nullptr, nullptr);[m
+[32m+[m[32m                check(cudaMemcpy(out.data(), dout, rows * sizeof(int), cudaMemcpyDeviceToHost), "wout");[m
+[32m+[m[32m                for (int t = 0; t < rows - 1; ++t) {[m
+[32m+[m[32m                    n += 1;[m
+[32m+[m[32m                    kept += out[(size_t) t] == dr[(size_t) t];[m
+[32m+[m[32m                    const auto it = std::find(ids.begin(), ids.end(), out[(size_t) t]);[m
+[32m+[m[32m                    if (it == ids.end()) other += 1;[m
+[32m+[m[32m                    else hist[(size_t) (it - ids.begin())] += 1;[m
+[32m+[m[32m                }[m
+[32m+[m[32m                {[m
+[32m+[m[32m                    bn += 1;[m
+[32m+[m[32m                    const auto it = std::find(ids.begin(), ids.end(), out[(size_t) (rows - 1)]);[m
+[32m+[m[32m                    if (it == ids.end()) bother += 1;[m
+[32m+[m[32m                    else bhist[(size_t) (it - ids.begin())] += 1;[m
+[32m+[m[32m                }[m
+[32m+[m[32m            }[m
+[32m+[m[32m            double tv = other / n, btv = bother / bn;[m
+[32m+[m[32m            for (size_t i = 0; i < ids.size(); ++i) {[m
+[32m+[m[32m                tv += std::fabs(hist[i] / n - pw[i]);[m
+[32m+[m[32m                btv += std::fabs(bhist[i] / bn - pw[i]);[m
+[32m+[m[32m            }[m
+[32m+[m[32m            tv *= 0.5; btv *= 0.5;[m
+[32m+[m[32m            const double keep = kept / n;[m
+[32m+[m[32m            const bool ok = tv < 0.012 && btv < 0.035 && std::fabs(keep - keep_want) < 0.012 && other == 0;[m
+[32m+[m[32m            std::printf("drawn: %-34s TV %.4f  bonusTV %.4f  kept %.4f (want %.4f)%s\n", wc.name, tv, btv, keep,[m
+[32m+[m[32m                        keep_want, ok ? "" : "  FAIL");[m
+[32m+[m[32m            bad += ok ? 0 : 1;[m
+[32m+[m[32m        }[m
+[32m+[m[32m        // Speed check: 8 rows, top_k=0 drawn, sorted vs sort-free (a non-null qprob with n_query 0 keeps the[m
+[32m+[m[32m        // top_p 1.0 chain on the sorted path).[m
+[32m+[m[32m        {[m
+[32m+[m[32m            cudaEvent_t e0, e1;[m
+[32m+[m[32m            cudaEventCreate(&e0); cudaEventCreate(&e1);[m
+[32m+[m[32m            basalt::kernels::SamplerParams p;[m
+[32m+[m[32m            p.top_k = 0; p.top_p = 0.95f; p.temperature = 1.0f; p.seed = 42;[m
+[32m+[m[32m            p.q_ids = dq; p.q_p = dqp; p.q_n = Q; p.drafts = dd; p.n_drawn = 7;[m
+[32m+[m[32m            for (int w = 0; w < 5; ++w) basalt::kernels::sample_tokens(dwl, 8, vocab, nullptr, 0, p, dout, nullptr);[m
+[32m+[m[32m            cudaDeviceSynchronize();[m
+[32m+[m[32m            cudaEventRecord(e0);[m
+[32m+[m[32m            for (int it = 0; it < 50; ++it) {[m
+[32m+[m[32m                p.counter = (uint64_t) it * 8;[m
+[32m+[m[32m                basalt::kernels::sample_tokens(dwl, 8, vocab, nullptr, 0, p, dout, nullptr);[m
+[32m+[m[32m            }[m
+[32m+[m[32m            cudaEventRecord(e1); cudaEventSynchronize(e1);[m
+[32m+[m[32m            float sorted95_ms = 0; cudaEventElapsedTime(&sorted95_ms, e0, e1);[m
+[32m+[m[32m            p.top_p = 1.0f;[m
+[32m+[m[32m            for (int w = 0; w < 5; ++w)[m
+[32m+[m[32m                basalt::kernels::sample_tokens_probe(dwl, 8, vocab, nullptr, 0, p, dout, nullptr, 0, dprob, nullptr);[m
+[32m+[m[32m            cudaDeviceSynchronize();[m
+[32m+[m[32m            cudaEventRecord(e0);[m
+[32m+[m[32m            for (int it = 0; it < 50; ++it) {[m
+[32m+[m[32m                p.counter = (uint64_t) it * 8;[m
+[32m+[m[32m                basalt::kernels::sample_tokens_probe(dwl, 8, vocab, nullptr, 0, p, dout, nullptr, 0, dprob, nullptr);[m
+[32m+[m[32m            }[m
+[32m+[m[32m            cudaEventRecord(e1); cudaEventSynchronize(e1);[m
+[32m+[m[32m            float sorted_ms = 0; cudaEventElapsedTime(&sorted_ms, e0, e1);[m
+[32m+[m[32m            for (int w = 0; w < 5; ++w) basalt::kernels::sample_tokens(dwl, 8, vocab, nullptr, 0, p, dout, nullptr);[m
+[32m+[m[32m            cudaDeviceSynchronize();[m
+[32m+[m[32m            cudaEventRecord(e0);[m
+[32m+[m[32m            for (int it = 0; it < 50; ++it) {[m
+[32m+[m[32m                p.counter = (uint64_t) it * 8;[m
+[32m+[m[32m                basalt::kernels::sample_tokens(dwl, 8, vocab, nullptr, 0, p, dout, nullptr);[m
+[32m+[m[32m            }[m
+[32m+[m[32m            cudaEventRecord(e1); cudaEventSynchronize(e1);[m
+[32m+[m[32m            float nosort_ms = 0; cudaEventElapsedTime(&nosort_ms, e0, e1);[m
+[32m+[m[32m            std::printf("  bench: wide sorted drawn (8 rows, n_drawn=7, top_k=0 top_p=0.95): %.1f us/call\n",[m
+[32m+[m[32m                        1000.0 * sorted95_ms / 50.0);[m
+[32m+[m[32m            std::printf("  bench: wide sorted drawn (8 rows, n_drawn=7, top_k=0 top_p=1.0): %.1f us/call\n",[m
+[32m+[m[32m                        1000.0 * sorted_ms / 50.0);[m
+[32m+[m[32m            std::printf("  bench: wide nosort drawn (8 rows, n_drawn=7, top_k=0 top_p=1.0): %.1f us/call\n",[m
+[32m+[m[32m                        1000.0 * nosort_ms / 50.0);[m
+[32m+[m[32m            cudaEventDestroy(e0); cudaEventDestroy(e1);[m
+[32m+[m[32m        }[m
+[32m+[m[32m        cudaFree(dwl);[m
+[32m+[m[32m    }[m
+     cudaFree(dl); cudaFree(dq); cudaFree(dqp); cudaFree(dd); cudaFree(dout); cudaFree(dquery); cudaFree(dprob); cudaFree(dtop);[m
+     return bad;[m
+ }[m

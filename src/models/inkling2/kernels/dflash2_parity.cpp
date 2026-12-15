@@ -1,17 +1,15 @@
 // src/models/inkling2/kernels/dflash2_parity.cpp - CPU vs GPU parity & solo/batched bit-identity tests for Inkling 2's
 // DFlash 2 block-diffusion drafter kernels (dflash2_kernels.hpp), both plain and inside PdlScope. Exit 77 without a GPU.
+#include "dflash2_parity_common.hpp"
+
 #include "basalt/core/device_copy.hpp"
-#include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
-#if !defined(BASALT_HIP)
 #include "basalt/prefill/fp4_dense.hpp"
-#endif
 #include "basalt/models/inkling2/dflash2_kernels.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
-#include "basalt/models/inkling2/tp2_comm.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -21,6 +19,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <random>
 #include <vector>
@@ -28,18 +27,6 @@
 using namespace basalt::models::inkling2;
 
 namespace {
-
-constexpr int E = kWidth;
-constexpr int kVocab = 200064;
-std::mt19937 rng(42);
-int failures = 0;
-
-std::vector<float> randn(size_t n, float s = 1.f) {
-    std::normal_distribution<float> d(0.f, s);
-    std::vector<float> v(n);
-    for (auto& x : v) x = d(rng);
-    return v;
-}
 
 uint16_t to_bf16(float f) {
     uint32_t u;
@@ -59,40 +46,6 @@ std::vector<uint16_t> bf16s(const std::vector<float>& v) {
     std::vector<uint16_t> o(v.size());
     for (size_t i = 0; i < v.size(); ++i) o[i] = to_bf16(v[i]);
     return o;
-}
-
-template <class T> T* dev(const std::vector<T>& h) {
-    T* p = nullptr;
-    cudaMalloc(&p, std::max<size_t>(h.size() * sizeof(T), 16));
-    basalt::core::device_copy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
-    return p;
-}
-
-template <class T> T* zeros(size_t n) {
-    T* p = nullptr;
-    const size_t b = std::max<size_t>(n * sizeof(T), 16);
-    cudaMalloc(&p, b);
-    cudaMemset(p, 0, b);
-    return p;
-}
-
-template <class T> std::vector<T> host(const T* d, size_t n) {
-    std::vector<T> h(n);
-    cudaDeviceSynchronize();
-    basalt::core::device_copy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost);
-    return h;
-}
-
-void check_close(const char* what, const std::vector<float>& got, const std::vector<double>& ref, double tol) {
-    double max_abs = 0, max_ref = 0;
-    for (size_t i = 0; i < got.size(); ++i) {
-        max_abs = std::max(max_abs, std::fabs((double) got[i] - ref[i]));
-        max_ref = std::max(max_ref, std::fabs(ref[i]));
-    }
-    const double rel = max_abs / std::max(max_ref, 1e-30);
-    const bool ok = rel <= tol && std::isfinite(max_abs);
-    std::printf("  %-44s max_abs=%.3e rel=%.3e %s\n", what, max_abs, rel, ok ? "PASS" : "FAIL");
-    if (!ok) ++failures;
 }
 
 void test_pack_tap_and_split_fc() {
@@ -285,7 +238,7 @@ void test_top16_and_selector() {
     uint8_t* scr_d = zeros<uint8_t>(dflash2_top16_scratch_bytes(rows, kVocab));
     int32_t* cand_d = zeros<int32_t>((size_t) rows * 2 * kDf2TopK);
     float* tail_lse_d = zeros<float>((size_t) rows * 2);
-    dflash2_top16(logits_d, nullptr, false, nullptr, rows, kVocab, cap, scr_d, cand_d, tail_lse_d, nullptr, kVocab);
+    dflash2_top16(logits_d, nullptr, false, nullptr, rows, kVocab, kVocab, cap, scr_d, cand_d, tail_lse_d, nullptr);
     const auto cand_h = host(cand_d, (size_t) rows * 2 * kDf2TopK);
     const auto tail_h = host(tail_lse_d, (size_t) rows * 2);
 
@@ -402,801 +355,144 @@ void test_top16_and_selector() {
     cudaFree(ids_d); cudaFree(ids_s); cudaFree(conf_d); cudaFree(conf_s);
 }
 
-std::vector<uint8_t> make_q8_0(const std::vector<float>& w, int rows, int K) {
-    const int nb = K / 32;
-    std::vector<uint8_t> out((size_t) rows * nb * 34);
-    for (int r = 0; r < rows; ++r) {
-        for (int b = 0; b < nb; ++b) {
-            const float* src = &w[((size_t) r * nb + b) * 32];
-            float amax = 0.f;
-            for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(src[i]));
-            const float d = amax / 127.f;
-            const __half dh = __float2half(d);
-            const float dq = __half2float(dh);
-            uint8_t* dst = &out[((size_t) r * nb + b) * 34];
-            std::memcpy(dst, &dh, 2);
-            for (int i = 0; i < 32; ++i) {
-                const int q = dq > 0.f ? (int) std::lrintf(src[i] / dq) : 0;
-                dst[2 + i] = (uint8_t) (int8_t) std::clamp(q, -127, 127);
-            }
-        }
-    }
-    return out;
-}
-
-void test_conv_gemm_pack() {
-    namespace wg = basalt::kernels::wgemm;
-    namespace nv = basalt::kernels::nvfp4p;
-    cudaStream_t st = nullptr;
-    cudaStreamCreate(&st);
-    constexpr int64_t kConvPadRows = ((kDf2Dyn + 127) / 128) * 128;   // 640
-    const int nb = E / 32;
-    auto w_f = randn((size_t) kDf2Dyn * E, 0.25f);
-    auto w_q8_h = make_q8_0(w_f, kDf2Dyn, E);
-    uint8_t* w_q8_d = dev(w_q8_h);
-    uint8_t* w_q8p_d = zeros<uint8_t>((size_t) kDf2Dyn * nb * 34);
-    uint8_t* w_fp4p_d = zeros<uint8_t>(nv::bytes(kConvPadRows, E));
-    float* w_fp4_sc_d = zeros<float>(1);
-    wg::q8_planes(w_q8_d, kDf2Dyn, E, w_q8p_d, st);
-    nv::from_q8(w_q8_d, kConvPadRows, E, w_fp4p_d, w_fp4_sc_d, st, kDf2Dyn);
-
-    auto base_h = randn(4 * E, 0.4f);
-    float* base_d = dev(base_h);
-    float* partial_d = zeros<float>((size_t) 9 * 4 * 6 * 32 * 16);
-    int32_t* tickets_d = zeros<int32_t>(9);
-
-    for (int T : {8, 16, 24}) {
-        const int count = T / kDf2Block;
-        auto xn_h = randn((size_t) T * E, 0.8f);
-        auto act_in_h = bf16s(xn_h);
-        float* xn_d = dev(xn_h);
-        uint16_t* act_in_d = dev(act_in_h);
-
-        wg::Call ref_q8;
-        ref_q8.fmt = wg::Format::Q8;
-        ref_q8.K = E;
-        ref_q8.m[0] = {w_q8p_d, kDf2Dyn, nullptr, nullptr, 0};
-        wg::Call ref_fp4;
-        ref_fp4.fmt = wg::Format::Nvfp4;
-        ref_fp4.K = E;
-        ref_fp4.m[0] = {w_fp4p_d, kConvPadRows, w_fp4_sc_d, nullptr, 0};
-        size_t pf = 0, tk = 0, pf2 = 0, tk2 = 0;
-        wg::workspace_need(ref_q8, pf, tk);
-        wg::workspace_need(ref_fp4, pf2, tk2);
-        pf = std::max(pf, pf2);
-        tk = std::max(tk, tk2);
-        float* ws_p = zeros<float>(std::max<size_t>(pf, 1));
-        int32_t* ws_t = zeros<int32_t>(std::max<size_t>(tk, 1));
-        wg::Workspace ws{ws_p, ws_t, pf, tk};
-
-        float* dyn_ref_d = zeros<float>((size_t) T * kConvPadRows);
-        float* dyn_got_d = zeros<float>((size_t) T * kDf2Dyn);
-        uint16_t* act_ref_d = zeros<uint16_t>((size_t) T * E);
-        uint16_t* act_got_d = zeros<uint16_t>((size_t) T * E);
-
-        // (1) FP4 = false (Q8) — run 3x to verify tickets reset across repeated calls
-        ref_q8.m[0].y = dyn_ref_d;
-        ref_q8.m[0].ld_y = kDf2Dyn;
-        wg::gemm(ref_q8, act_in_d, T, ws, st);
-        dflash2_conv2_pack(xn_d, dyn_ref_d, kDf2Dyn, base_d, kDf2Block, count, act_ref_d, nullptr, st);
-        for (int it = 0; it < 3; ++it) {
-            dflash2_conv_gemm_pack(w_q8p_d, nullptr, false, act_in_d, xn_d, base_d, kDf2Block, count, dyn_got_d,
-                                   kDf2Dyn, act_got_d, partial_d, tickets_d, st);
-        }
-        cudaStreamSynchronize(st);
-
-        const auto dr0 = host(dyn_ref_d, (size_t) T * kDf2Dyn);
-        const auto dg0 = host(dyn_got_d, (size_t) T * kDf2Dyn);
-        std::vector<double> dr0_post((size_t) T * 2 * kDf2ConvGroups);
-        std::vector<float> dg0_post((size_t) T * 2 * kDf2ConvGroups);
-        for (int r = 0; r < T; ++r) {
-            for (int g = 0; g < 2 * kDf2ConvGroups; ++g) {
-                dr0_post[(size_t) r * 2 * kDf2ConvGroups + g] = dr0[(size_t) r * kDf2Dyn + 2 * kDf2ConvGroups + g];
-                dg0_post[(size_t) r * 2 * kDf2ConvGroups + g] = dg0[(size_t) r * kDf2Dyn + 2 * kDf2ConvGroups + g];
-            }
-        }
-        const auto ar0_h = host(act_ref_d, (size_t) T * E), ag0_h = host(act_got_d, (size_t) T * E);
-        std::vector<double> ar0((size_t) T * E);
-        std::vector<float> ag0((size_t) T * E);
-        for (size_t i = 0; i < ar0.size(); ++i) {
-            ar0[i] = from_bf16(ar0_h[i]);
-            ag0[i] = from_bf16(ag0_h[i]);
-        }
-        char label[96];
-        std::snprintf(label, sizeof(label), "conv_gemm_pack Q8 T=%d post dyn", T);
-        check_close(label, dg0_post, dr0_post, 2e-2);
-        std::snprintf(label, sizeof(label), "conv_gemm_pack Q8 T=%d act_bf16", T);
-        check_close(label, ag0, ar0, 3e-2);
-
-        // (2) FP4 = true (NVFP4)
-        cudaMemset(dyn_ref_d, 0, (size_t) T * kConvPadRows * 4);
-        cudaMemset(dyn_got_d, 0, (size_t) T * kDf2Dyn * 4);
-        cudaMemset(act_ref_d, 0, (size_t) T * E * 2);
-        cudaMemset(act_got_d, 0, (size_t) T * E * 2);
-        ref_fp4.m[0].y = dyn_ref_d;
-        ref_fp4.m[0].ld_y = kConvPadRows;
-        wg::gemm(ref_fp4, act_in_d, T, ws, st);
-        dflash2_conv2_pack(xn_d, dyn_ref_d, kConvPadRows, base_d, kDf2Block, count, act_ref_d, nullptr, st);
-        for (int it = 0; it < 3; ++it) {
-            dflash2_conv_gemm_pack(w_fp4p_d, w_fp4_sc_d, true, act_in_d, xn_d, base_d, kDf2Block, count, dyn_got_d,
-                                   kDf2Dyn, act_got_d, partial_d, tickets_d, st);
-        }
-        cudaStreamSynchronize(st);
-
-        const auto dr1 = host(dyn_ref_d, (size_t) T * kConvPadRows);
-        const auto dg1 = host(dyn_got_d, (size_t) T * kDf2Dyn);
-        std::vector<double> dr1_post((size_t) T * 2 * kDf2ConvGroups);
-        std::vector<float> dg1_post((size_t) T * 2 * kDf2ConvGroups);
-        for (int r = 0; r < T; ++r) {
-            for (int g = 0; g < 2 * kDf2ConvGroups; ++g) {
-                dr1_post[(size_t) r * 2 * kDf2ConvGroups + g] = dr1[(size_t) r * kConvPadRows + 2 * kDf2ConvGroups + g];
-                dg1_post[(size_t) r * 2 * kDf2ConvGroups + g] = dg1[(size_t) r * kDf2Dyn + 2 * kDf2ConvGroups + g];
-            }
-        }
-        const auto ar1_h = host(act_ref_d, (size_t) T * E), ag1_h = host(act_got_d, (size_t) T * E);
-        std::vector<double> ar1((size_t) T * E);
-        std::vector<float> ag1((size_t) T * E);
-        for (size_t i = 0; i < ar1.size(); ++i) {
-            ar1[i] = from_bf16(ar1_h[i]);
-            ag1[i] = from_bf16(ag1_h[i]);
-        }
-        std::snprintf(label, sizeof(label), "conv_gemm_pack FP4 T=%d post dyn", T);
-        check_close(label, dg1_post, dr1_post, 2e-2);
-        std::snprintf(label, sizeof(label), "conv_gemm_pack FP4 T=%d act_bf16", T);
-        check_close(label, ag1, ar1, 3e-2);
-
-        cudaFree(xn_d); cudaFree(act_in_d); cudaFree(ws_p); cudaFree(ws_t);
-        cudaFree(dyn_ref_d); cudaFree(dyn_got_d); cudaFree(act_ref_d); cudaFree(act_got_d);
-    }
-
-    cudaFree(w_q8_d); cudaFree(w_q8p_d); cudaFree(w_fp4p_d); cudaFree(w_fp4_sc_d);
-    cudaFree(base_d); cudaFree(partial_d); cudaFree(tickets_d);
-    cudaStreamDestroy(st);
-}
-
-void test_top16_rescore_splits() {
-    cudaStream_t st = nullptr;
-    cudaStreamCreate(&st);
-    const int n_vocab = 65536;   // 16 chunks of 4096 -> 1024 candidates feeding 64-rescore
-    const int nb = E / 32;
+// The selector over rows whose top16 holds empty slots (id 0x7fffffff, logit -inf: fewer than 16 usable logits): it picks
+// the CPU's best real candidate, reads no codebook row for an empty slot and gives empty slots no confidence mass; a row
+// with no real candidate returns the empty id with confidence 0.
+void test_select_empty() {
+    const int n_dr = 4, small_v = 512, n_real = 10;
     const float cap = 30.0f;
-    auto head_f = randn((size_t) n_vocab * E, 0.25f);
-    auto head_q8_h = make_q8_0(head_f, n_vocab, E);
-    uint8_t* head_q8_d = dev(head_q8_h);
-
-    for (int rows : {7, 12}) {
-        auto h_f = randn((size_t) rows * E, 0.5f);
-        auto logits_h = randn((size_t) rows * n_vocab, 2.0f);
-        float* h_d = dev(h_f);
-        const size_t q81_b = basalt::kernels::native_q8_1_bytes(E, rows);
-        uint8_t* hq_d = zeros<uint8_t>(q81_b);
-        basalt::kernels::native_quantize_q8_1(h_d, hq_d, E, rows, st);
-        cudaStreamSynchronize(st);
-        const auto hq_h = host(hq_d, q81_b);
-
-        float* logits_d = dev(logits_h);
-        const size_t scr_b = dflash2_top16_scratch_bytes(rows, n_vocab);
-#if defined(BASALT_HIP)
-        void* scr_d = basalt::models::inkling2::tp2_alloc_uncached(scr_b);
-        cudaMemset(scr_d, 0, scr_b);
-#else
-        uint8_t* scr_d = zeros<uint8_t>(scr_b);
-#endif
-        int32_t* cand_d = zeros<int32_t>((size_t) rows * 2 * kDf2TopK);
-        float* tail_d = zeros<float>((size_t) rows * 2);
-
-        // Run 4 iterations back-to-back to verify done_cnt reset and cross-CTA coherence.
-        std::vector<int32_t> cand_h, cand0_h;
-        std::vector<float> tail_h, tail0_h;
-        bool rep_ok = true;
-        for (int it = 0; it < 4; ++it) {
-            dflash2_top16(logits_d, head_q8_d, false, hq_d, rows, n_vocab, cap, scr_d, cand_d, tail_d, st);
-            cudaStreamSynchronize(st);
-            cand_h = host(cand_d, (size_t) rows * 2 * kDf2TopK);
-            tail_h = host(tail_d, (size_t) rows * 2);
-            if (it == 0) {
-                cand0_h = cand_h;
-                tail0_h = tail_h;
-            } else if (cand_h != cand0_h || tail_h != tail0_h) {
-                rep_ok = false;
-            }
+    const auto pred_f = randn((size_t) small_v * kDf2Rank, 0.25f), succ_f = randn((size_t) small_v * kDf2Rank, 0.25f);
+    const auto pred_h = bf16s(pred_f), succ_h = bf16s(succ_f);
+    const auto g_h = randn((size_t) n_dr * kDf2Rank, 0.5f);
+    const auto n_of = [&](int r) { return r == n_dr - 1 ? 0 : n_real; };
+    std::vector<int32_t> cand_h((size_t) n_dr * 32);
+    for (int r = 0; r < n_dr; ++r)
+        for (int c = 0; c < kDf2TopK; ++c) {
+            const bool real = c < n_of(r);
+            cand_h[(size_t) r * 32 + c] = real ? (r * 31 + c * 13 + 5) % small_v : 0x7fffffff;
+            const float lv = real ? 3.0f - 0.5f * (float) c : -INFINITY;
+            std::memcpy(&cand_h[(size_t) r * 32 + 16 + c], &lv, 4);
         }
-
-        // Exact CPU reference: top-64 over 16 chunks' top-16, then exact Q8_0 x Q8_1 rescore.
-        const int chunks = n_vocab / 4096;
-        bool exact_ok = rep_ok;
-        std::vector<double> ref_v;
-        std::vector<float> got_v;
-        for (int r = 0; r < rows; ++r) {
-            const float* lr = &logits_h[(size_t) r * n_vocab];
-            std::vector<std::pair<float, int>> cands;
-            cands.reserve((size_t) chunks * kDf2TopK);
-            for (int c = 0; c < chunks; ++c) {
-                std::vector<int> ord(4096);
-                for (int i = 0; i < 4096; ++i) ord[i] = c * 4096 + i;
-                std::partial_sort(ord.begin(), ord.begin() + kDf2TopK, ord.end(), [&](int a, int b) {
-                    return lr[a] > lr[b] || (lr[a] == lr[b] && a < b);
-                });
-                for (int k = 0; k < kDf2TopK; ++k) cands.push_back({lr[ord[k]], ord[k]});
-            }
-            std::partial_sort(cands.begin(), cands.begin() + kDf2Rescore, cands.end(),
-                              [](const auto& a, const auto& b) {
-                                  return a.first > b.first || (a.first == b.first && a.second < b.second);
-                              });
-            const uint8_t* xr = &hq_h[(size_t) r * nb * 36];
-            std::vector<std::pair<double, int>> rescored;
-            for (int c = 0; c < kDf2Rescore; ++c) {
-                const int id = cands[c].second;
-                const uint8_t* wr = &head_q8_h[(size_t) id * nb * 34];
-                double dot = 0.0;
-                for (int b = 0; b < nb; ++b) {
-                    __half dw_h;
-                    std::memcpy(&dw_h, wr + b * 34, 2);
-                    __half dx_h;
-                    std::memcpy(&dx_h, xr + b * 36, 2);
-                    int32_t sumi = 0;
-                    for (int i = 0; i < 32; ++i) {
-                        const int8_t wq = (int8_t) wr[b * 34 + 2 + i];
-                        const int8_t xq = (int8_t) xr[b * 36 + 4 + i];
-                        sumi += (int32_t) wq * (int32_t) xq;
-                    }
-                    dot += (double) __half2float(dw_h) * (double) __half2float(dx_h) * (double) sumi;
-                }
-                rescored.push_back({dot, id});
-            }
-            std::partial_sort(rescored.begin(), rescored.begin() + kDf2TopK, rescored.end(),
-                              [](const auto& a, const auto& b) {
-                                  return a.first > b.first || (a.first == b.first && a.second < b.second);
-                              });
-            for (int k = 0; k < kDf2TopK; ++k) {
-                if (cand_h[(size_t) r * 32 + k] != rescored[k].second) exact_ok = false;
-                float gv;
-                std::memcpy(&gv, &cand_h[(size_t) r * 32 + 16 + k], 4);
-                ref_v.push_back(rescored[k].first);
-                got_v.push_back(gv);
-            }
-        }
-        char label[96];
-        std::snprintf(label, sizeof(label), "top16_rescore rows=%d exact ids & repeat", rows);
-        std::printf("  %-44s %s\n", label, exact_ok ? "PASS" : "FAIL");
-        if (!exact_ok) ++failures;
-        std::snprintf(label, sizeof(label), "top16_rescore rows=%d Q8 exact logits", rows);
-        check_close(label, got_v, ref_v, 1e-4);
-
-        cudaFree(h_d); cudaFree(hq_d); cudaFree(logits_d);
-#if defined(BASALT_HIP)
-        basalt::models::inkling2::tp2_free_dev(scr_d);
-#else
-        cudaFree(scr_d);
-#endif
-        cudaFree(cand_d); cudaFree(tail_d);
+    const std::vector<float> tail_h = {2.0f, 5.0f, 2.0f, 5.0f, 2.0f, 5.0f, 2.0f, 5.0f};
+    const std::vector<int32_t> meta_h = {17, 0};
+    uint16_t *pred_d = dev(pred_h), *succ_d = dev(succ_h);
+    float *g_d = dev(g_h), *tail_d = dev(tail_h);
+    int32_t *cand_d = dev(cand_h), *meta_d = dev(meta_h);
+    int32_t* ids_d = zeros<int32_t>(kDf2Block);
+    float* conf_d = zeros<float>(kDf2Block);
+    bool ok = true;
+    try {
+        dflash2_select(meta_d, 2, cand_d, tail_d, g_d, pred_d, succ_d, 1, n_dr, cap, ids_d, kDf2Block, conf_d, kDf2Block,
+                       nullptr);
+    } catch (const std::exception& e) {
+        std::printf("  select with empty slots: %s\n", e.what());
+        ok = false;
     }
-    cudaFree(head_q8_d);
-    cudaStreamDestroy(st);
+    const auto ids = host(ids_d, kDf2Block);
+    const auto conf = host(conf_d, kDf2Block);
+    std::vector<float> got_conf;
+    std::vector<double> ref_conf;
+    int32_t prev = meta_h[0];
+    for (int d = 0; ok && d < n_dr - 1; ++d) {
+        std::vector<double> sc;
+        double best = -INFINITY;
+        int32_t best_id = -1;
+        for (int c = 0; c < n_real; ++c) {
+            const int32_t cid = cand_h[(size_t) d * 32 + c];
+            float lv;
+            std::memcpy(&lv, &cand_h[(size_t) d * 32 + 16 + c], 4);
+            double dot = 0;
+            for (int i = 0; i < kDf2Rank; ++i)
+                dot += (double) from_bf16(pred_h[(size_t) prev * kDf2Rank + i]) * (double) g_h[(size_t) d * kDf2Rank + i] *
+                       (double) from_bf16(succ_h[(size_t) cid * kDf2Rank + i]);
+            sc.push_back(lv + dot);
+            if (lv + dot > best || (lv + dot == best && cid < best_id)) {
+                best = lv + dot;
+                best_id = cid;
+            }
+        }
+        if (ids[d] != best_id) ok = false;
+        const double top = cap * std::tanh(best / cap);
+        const double m_t = tail_h[2 * d], l_t = tail_h[2 * d + 1];
+        const double m_ref = std::max(top, m_t);
+        double z = l_t * std::exp(m_t - m_ref);
+        for (const double v : sc) z += std::exp(cap * std::tanh(v / cap) - m_ref);
+        ref_conf.push_back(std::exp(top - m_ref) / z);
+        got_conf.push_back(conf[d]);
+        prev = best_id;
+    }
+    const bool empty_ok = ids[n_dr - 1] == 0x7fffffff && conf[n_dr - 1] == 0.f;
+    std::printf("  %-44s %s\n", "select: rows with 6 empty slots of 16", ok ? "PASS" : "FAIL");
+    std::printf("  %-44s %s\n", "select: a row of 16 empty slots", empty_ok ? "PASS" : "FAIL");
+    if (!ok) ++failures;
+    if (!empty_ok) ++failures;
+    if (ok) check_close("select: conf with empty slots", got_conf, ref_conf, 1e-4);
+    cudaFree(pred_d); cudaFree(succ_d); cudaFree(g_d); cudaFree(tail_d); cudaFree(cand_d); cudaFree(meta_d);
+    cudaFree(ids_d); cudaFree(conf_d);
 }
 
-void test_gqa_window_attn_bf16() {
-    namespace bk = basalt::kernels;
-    namespace wg = basalt::kernels::wgemm;
-    cudaStream_t st = nullptr;
-    cudaStreamCreate(&st);
-    const int T = kDf2Block, n_head = kDf2Heads, n_kv = kDf2KvHeads, hd = kDf2HeadDim;
-    for (int pos : {32, 900}) {
-        const int cap = pos < 64 ? 64 : 1088;
-        const int64_t win = 1024;
-        auto q_h = randn((size_t) T * n_head * hd, 0.4f);
-        auto kv_f = randn((size_t) cap * n_kv * hd, 0.3f);
-        std::vector<uint16_t> k_h(kv_f.size()), v_h(kv_f.size());
-        for (size_t i = 0; i < kv_f.size(); ++i) {
-            k_h[i] = __half_as_ushort(__float2half(kv_f[i]));
-            v_h[i] = __half_as_ushort(__float2half(kv_f[kv_f.size() - 1 - i]));
+// The selector with a shortlist: the card holds the listed tokens' pred/succ rows, an unlisted token's row is read from
+// the whole tables in mapped host memory. Its ids and confidences bitwise those of the whole tables, with an unlisted
+// anchor and unlisted candidates among listed ones.
+void test_select_shortlist() {
+    const int n_dr = 7, V = 2048, count = 3;
+    const float cap = 30.0f;
+    const auto pred_h = bf16s(randn((size_t) V * kDf2Rank, 0.25f)), succ_h = bf16s(randn((size_t) V * kDf2Rank, 0.25f));
+    const auto g_h = randn((size_t) count * n_dr * kDf2Rank, 0.5f);
+    std::vector<int32_t> cand_h((size_t) count * n_dr * 32);
+    std::vector<float> tail_h((size_t) count * n_dr * 2);
+    for (int r = 0; r < count * n_dr; ++r) {
+        for (int c = 0; c < kDf2TopK; ++c) {
+            cand_h[(size_t) r * 32 + c] = (r * 131 + c * 97 + 11) % V;
+            const float lv = 4.0f - 0.3f * (float) c + 0.01f * (float) (r % 5);
+            std::memcpy(&cand_h[(size_t) r * 32 + 16 + c], &lv, 4);
         }
-        float *q_d = dev(q_h), *out_d = zeros<float>((size_t) T * n_head * hd);
-        uint16_t *kc_d = dev(k_h), *vc_d = dev(v_h);
-        uint16_t *bf_ref_d = zeros<uint16_t>((size_t) T * n_head * hd);
-        uint16_t *bf_got_d = zeros<uint16_t>((size_t) T * n_head * hd);
-        float* scr_d = zeros<float>(bk::gqa_decode_scratch_floats(cap, T, n_head, hd));
-        int32_t* pos_d = dev(std::vector<int32_t>{pos});
-
-        // 1. gqa_window_attn (splits_override=0)
-        bk::gqa_window_attn(q_d, kc_d, vc_d, n_head, n_kv, hd, pos, T, pos + T, win, cap, scr_d, cap, out_d, st,
-                            false, nullptr);
-        wg::pack(out_d, kDf2Q, kDf2Q, T, bf_ref_d, st);
-        bk::gqa_window_attn(q_d, kc_d, vc_d, n_head, n_kv, hd, pos, T, pos + T, win, cap, scr_d, cap, nullptr, st,
-                            false, bf_got_d);
-        cudaStreamSynchronize(st);
-        const bool ok_w = (host(bf_got_d, (size_t) T * kDf2Q) == host(bf_ref_d, (size_t) T * kDf2Q));
-        char label[96];
-        std::snprintf(label, sizeof(label), "gqa_window_attn out_bf16 pos=%d bitwise", pos);
-        std::printf("  %-44s %s\n", label, ok_w ? "PASS" : "FAIL");
-        if (!ok_w) ++failures;
-
-        // 2. gqa_window_attn_dev (splits_override=1 for gx==1 direct_out, 16 for merge)
-        const int sp_ov = pos < 64 ? 1 : 16;
-        cudaMemset(bf_ref_d, 0, (size_t) T * kDf2Q * 2);
-        cudaMemset(bf_got_d, 0, (size_t) T * kDf2Q * 2);
-        bk::gqa_window_attn_dev(q_d, kc_d, vc_d, n_head, n_kv, hd, pos_d, T, win, cap, scr_d, cap, sp_ov, nullptr,
-                                out_d, st, false, nullptr, nullptr, nullptr);
-        wg::pack(out_d, kDf2Q, kDf2Q, T, bf_ref_d, st);
-        bk::gqa_window_attn_dev(q_d, kc_d, vc_d, n_head, n_kv, hd, pos_d, T, win, cap, scr_d, cap, sp_ov, nullptr,
-                                nullptr, st, false, nullptr, nullptr, bf_got_d);
-        cudaStreamSynchronize(st);
-        const bool ok_d = (host(bf_got_d, (size_t) T * kDf2Q) == host(bf_ref_d, (size_t) T * kDf2Q));
-        std::snprintf(label, sizeof(label), "gqa_window_attn_dev out_bf16 pos=%d bitwise", pos);
-        std::printf("  %-44s %s\n", label, ok_d ? "PASS" : "FAIL");
-        if (!ok_d) ++failures;
-
-        cudaFree(q_d); cudaFree(out_d); cudaFree(kc_d); cudaFree(vc_d);
-        cudaFree(bf_ref_d); cudaFree(bf_got_d); cudaFree(scr_d); cudaFree(pos_d);
+        tail_h[(size_t) 2 * r] = 2.0f;
+        tail_h[(size_t) 2 * r + 1] = 5.0f;
     }
-    cudaStreamDestroy(st);
-}
-
-void test_tp2_layers_parity() {
-    namespace bk = basalt::kernels;
-    namespace wg = basalt::kernels::wgemm;
-    namespace nv = basalt::kernels::nvfp4p;
-
-    cudaStream_t st0 = nullptr;
-    cudaStreamCreate(&st0);
-    const int T = kDf2Block;
-    const int64_t cap = 64;
-
-    // 1. nvfp4p_split_k (wo [E][4096]) and row-split (wq [4096][E]) parity
-    {
-        auto wq_f = randn((size_t) kDf2Q * E, 0.2f);
-        auto wo_f = randn((size_t) E * kDf2Q, 0.2f);
-        auto x_f = randn((size_t) T * E, 0.7f);
-        auto q_f = randn((size_t) T * kDf2Q, 0.7f);
-        auto wq_q8_h = make_q8_0(wq_f, kDf2Q, E);
-        auto wo_q8_h = make_q8_0(wo_f, E, kDf2Q);
-        auto x_bf = bf16s(x_f);
-        auto q_bf = bf16s(q_f);
-
-        uint8_t* wq_q8_d = dev(wq_q8_h);
-        uint8_t* wo_q8_d = dev(wo_q8_h);
-        uint8_t* wq_p = zeros<uint8_t>(nv::bytes(kDf2Q, E));
-        uint8_t* wo_p = zeros<uint8_t>(nv::bytes(E, kDf2Q));
-        float* wq_sc = zeros<float>(1);
-        float* wo_sc = zeros<float>(1);
-        nv::from_q8(wq_q8_d, kDf2Q, E, wq_p, wq_sc, st0);
-        nv::from_q8(wo_q8_d, E, kDf2Q, wo_p, wo_sc, st0);
-
-        // Row-split hi copy of wq
-        const int64_t q2 = kDf2Q / 2;
-        uint8_t* wq_hi = zeros<uint8_t>(nv::bytes(q2, E));
-        const size_t half_codes = (size_t) q2 * E / 2;
-        const size_t full_sc_off = nv::scale_offset(kDf2Q, E);
-        const size_t half_sc_off = nv::scale_offset(q2, E);
-        const size_t half_scales = (size_t) q2 * E / 16;
-        cudaMemcpyAsync(wq_hi, wq_p + half_codes, half_codes, cudaMemcpyDeviceToDevice, st0);
-        cudaMemcpyAsync(wq_hi + half_sc_off, wq_p + full_sc_off + half_scales, half_scales, cudaMemcpyDeviceToDevice, st0);
-
-        // K-split lo/hi of wo
-        uint8_t* wo_lo = zeros<uint8_t>(nv::bytes(E, q2));
-        uint8_t* wo_hi = zeros<uint8_t>(nv::bytes(E, q2));
-        dflash2_nvfp4p_split_k(wo_p, E, kDf2Q, wo_lo, wo_hi, st0);
-
-        uint16_t* x_d = dev(x_bf);
-        uint16_t* q_d = dev(q_bf);
-        std::vector<uint16_t> q_lo_bf((size_t) T * q2), q_hi_bf((size_t) T * q2);
-        for (int t = 0; t < T; ++t) {
-            std::memcpy(&q_lo_bf[(size_t) t * q2], &q_bf[(size_t) t * kDf2Q], (size_t) q2 * 2);
-            std::memcpy(&q_hi_bf[(size_t) t * q2], &q_bf[(size_t) t * kDf2Q + q2], (size_t) q2 * 2);
-        }
-        uint16_t* q_lo_d = dev(q_lo_bf);
-        uint16_t* q_hi_d = dev(q_hi_bf);
-
-        size_t pf = 0, tk = 0;
-        {
-            wg::Call c;
-            c.fmt = wg::Format::Nvfp4;
-            c.K = E;
-            c.m[0].rows = kDf2Q;
-            wg::workspace_need(c, pf, tk);
-        }
-        float* ws_p = zeros<float>(std::max<size_t>(pf, 1));
-        int32_t* ws_t = zeros<int32_t>(std::max<size_t>(tk, 1));
-        wg::Workspace ws{ws_p, ws_t, pf, tk};
-
-        float* yq_full = zeros<float>((size_t) T * kDf2Q);
-        float* yq_lo = zeros<float>((size_t) T * q2);
-        float* yq_hi = zeros<float>((size_t) T * q2);
-        {
-            wg::Call cf;
-            cf.fmt = wg::Format::Nvfp4;
-            cf.K = E;
-            cf.m[0] = {wq_p, kDf2Q, wq_sc, yq_full, kDf2Q};
-            wg::gemm(cf, x_d, T, ws, st0);
-            wg::Call cl;
-            cl.fmt = wg::Format::Nvfp4;
-            cl.K = E;
-            cl.m[0] = {wq_p, q2, wq_sc, yq_lo, q2, wq_p + full_sc_off};
-            wg::gemm(cl, x_d, T, ws, st0);
-            wg::Call ch;
-            ch.fmt = wg::Format::Nvfp4;
-            ch.K = E;
-            ch.m[0] = {wq_hi, q2, wq_sc, yq_hi, q2};
-            wg::gemm(ch, x_d, T, ws, st0);
-        }
-
-        float* yo_full = zeros<float>((size_t) T * E);
-        float* yo_lo = zeros<float>((size_t) T * E);
-        float* yo_hi = zeros<float>((size_t) T * E);
-        {
-            wg::Call cf;
-            cf.fmt = wg::Format::Nvfp4;
-            cf.K = kDf2Q;
-            cf.m[0] = {wo_p, E, wo_sc, yo_full, E};
-            wg::gemm(cf, q_d, T, ws, st0);
-            wg::Call cl;
-            cl.fmt = wg::Format::Nvfp4;
-            cl.K = q2;
-            cl.m[0] = {wo_lo, E, wo_sc, yo_lo, E};
-            wg::gemm(cl, q_lo_d, T, ws, st0);
-            wg::Call ch;
-            ch.fmt = wg::Format::Nvfp4;
-            ch.K = q2;
-            ch.m[0] = {wo_hi, E, wo_sc, yo_hi, E};
-            wg::gemm(ch, q_hi_d, T, ws, st0);
-        }
-        cudaStreamSynchronize(st0);
-
-        auto yqf = host(yq_full, (size_t) T * kDf2Q);
-        auto yql = host(yq_lo, (size_t) T * q2);
-        auto yqh = host(yq_hi, (size_t) T * q2);
-        std::vector<double> ref_q(yqf.begin(), yqf.end());
-        std::vector<float> got_q((size_t) T * kDf2Q);
-        for (int t = 0; t < T; ++t) {
-            std::memcpy(&got_q[(size_t) t * kDf2Q], &yql[(size_t) t * q2], (size_t) q2 * 4);
-            std::memcpy(&got_q[(size_t) t * kDf2Q + q2], &yqh[(size_t) t * q2], (size_t) q2 * 4);
-        }
-        check_close("tp2 row-split wq (lo+hi)", got_q, ref_q, 1e-4);
-
-        auto yof = host(yo_full, (size_t) T * E);
-        auto yol = host(yo_lo, (size_t) T * E);
-        auto yoh = host(yo_hi, (size_t) T * E);
-        std::vector<double> ref_o(yof.begin(), yof.end());
-        std::vector<float> got_o(yof.size());
-        for (size_t i = 0; i < got_o.size(); ++i) got_o[i] = yol[i] + yoh[i];
-        check_close("tp2 nvfp4p_split_k wo", got_o, ref_o, 2e-3);
-
-        // 2. kv_commit_tp2_batch + kv_extract_tp2 + 16Q/4KV attention + wo_tp2 parity
-        const int prefix = 24;
-        const int q_h = kDf2Heads, kv_h = kDf2KvHeads, hd = kDf2HeadDim;
-        auto pk_f = randn((size_t) prefix * kDf2KV, 0.5f);
-        auto pv_f = randn((size_t) prefix * kDf2KV, 0.5f);
-        auto qk_q_f = randn((size_t) T * kDf2Q, 0.5f);
-        auto qk_k_f = randn((size_t) T * kDf2KV, 0.5f);
-        auto qk_v_f = randn((size_t) T * kDf2KV, 0.5f);
-        auto qn_f = randn(hd, 0.8f);
-        auto kn_f = randn(hd, 0.8f);
-        std::vector<int32_t> ppos_h(prefix);
-        for (int i = 0; i < prefix; ++i) ppos_h[i] = i;
-        std::vector<int32_t> meta_h = {0, prefix};
-
-        float *pk_d = dev(pk_f), *pv_d = dev(pv_f);
-        float *qk_q_d = dev(qk_q_f), *qk_k_d = dev(qk_k_f), *qk_v_d = dev(qk_v_f);
-        float *qn_d = dev(qn_f), *kn_d = dev(kn_f);
-        int32_t *ppos_d = dev(ppos_h), *meta_d = dev(meta_h);
-
-        uint16_t* k_full = zeros<uint16_t>((size_t) cap * kv_h * hd);
-        uint16_t* v_full = zeros<uint16_t>((size_t) cap * kv_h * hd);
-        uint16_t* k_lo = zeros<uint16_t>((size_t) cap * (kv_h / 2) * hd);
-        uint16_t* v_lo = zeros<uint16_t>((size_t) cap * (kv_h / 2) * hd);
-        uint16_t* k_hi = zeros<uint16_t>((size_t) cap * (kv_h / 2) * hd);
-        uint16_t* v_hi = zeros<uint16_t>((size_t) cap * (kv_h / 2) * hd);
-
-        DsCommitSegs sf{}, s0{}, s1{};
-        sf.k[0] = k_full; sf.v[0] = v_full;
-        s0.k[0] = k_lo;   s0.v[0] = v_lo;
-        s1.k[0] = k_hi;   s1.v[0] = v_hi;
-        dflash2_kv_commit_tp2_batch(pk_d, pv_d, kn_d, 1e-6f, 1e6f, ppos_d, prefix, sf, s0, s1, cap, st0);
-
-        uint16_t* k_lo_ex = zeros<uint16_t>((size_t) cap * (kv_h / 2) * hd);
-        uint16_t* v_lo_ex = zeros<uint16_t>((size_t) cap * (kv_h / 2) * hd);
-        uint16_t* k_hi_ex = zeros<uint16_t>((size_t) cap * (kv_h / 2) * hd);
-        uint16_t* v_hi_ex = zeros<uint16_t>((size_t) cap * (kv_h / 2) * hd);
-        dflash2_kv_extract_tp2(k_full, v_full, k_lo_ex, v_lo_ex, k_hi_ex, v_hi_ex, 0, prefix, cap, st0);
-        cudaStreamSynchronize(st0);
-        const bool ex_ok = (host(k_lo_ex, (size_t) cap * (kv_h / 2) * hd) == host(k_lo, (size_t) cap * (kv_h / 2) * hd)) &&
-                           (host(v_lo_ex, (size_t) cap * (kv_h / 2) * hd) == host(v_lo, (size_t) cap * (kv_h / 2) * hd)) &&
-                           (host(k_hi_ex, (size_t) cap * (kv_h / 2) * hd) == host(k_hi, (size_t) cap * (kv_h / 2) * hd)) &&
-                           (host(v_hi_ex, (size_t) cap * (kv_h / 2) * hd) == host(v_hi, (size_t) cap * (kv_h / 2) * hd));
-        std::printf("  %-44s %s\n", "tp2 kv_commit & kv_extract bitwise", ex_ok ? "PASS" : "FAIL");
-        if (!ex_ok) ++failures;
-
-        std::vector<float> q_lo_f((size_t) T * q2), q_hi_f((size_t) T * q2);
-        std::vector<float> k_lo_f((size_t) T * (kDf2KV / 2)), k_hi_f((size_t) T * (kDf2KV / 2));
-        std::vector<float> v_lo_f((size_t) T * (kDf2KV / 2)), v_hi_f((size_t) T * (kDf2KV / 2));
-        for (int t = 0; t < T; ++t) {
-            std::memcpy(&q_lo_f[(size_t) t * q2], &qk_q_f[(size_t) t * kDf2Q], (size_t) q2 * 4);
-            std::memcpy(&q_hi_f[(size_t) t * q2], &qk_q_f[(size_t) t * kDf2Q + q2], (size_t) q2 * 4);
-            std::memcpy(&k_lo_f[(size_t) t * (kDf2KV / 2)], &qk_k_f[(size_t) t * kDf2KV], (size_t) (kDf2KV / 2) * 4);
-            std::memcpy(&k_hi_f[(size_t) t * (kDf2KV / 2)], &qk_k_f[(size_t) t * kDf2KV + kDf2KV / 2],
-                        (size_t) (kDf2KV / 2) * 4);
-            std::memcpy(&v_lo_f[(size_t) t * (kDf2KV / 2)], &qk_v_f[(size_t) t * kDf2KV], (size_t) (kDf2KV / 2) * 4);
-            std::memcpy(&v_hi_f[(size_t) t * (kDf2KV / 2)], &qk_v_f[(size_t) t * kDf2KV + kDf2KV / 2],
-                        (size_t) (kDf2KV / 2) * 4);
-        }
-        float *qk_ql_d = dev(q_lo_f), *qk_qh_d = dev(q_hi_f);
-        float *qk_kl_d = dev(k_lo_f), *qk_kh_d = dev(k_hi_f);
-        float *qk_vl_d = dev(v_lo_f), *qk_vh_d = dev(v_hi_f);
-        float* qr_full = zeros<float>((size_t) T * kDf2Q);
-        float* qr_lo = zeros<float>((size_t) T * q2);
-        float* qr_hi = zeros<float>((size_t) T * q2);
-        DsBatchKv kvf{}, kvl{}, kvh{};
-        kvf.k[0] = k_full; kvf.v[0] = v_full;
-        kvl.k[0] = k_lo;   kvl.v[0] = v_lo;
-        kvh.k[0] = k_hi;   kvh.v[0] = v_hi;
-        dflash2_block_qk_prep_batch(qk_q_d, qk_k_d, qk_v_d, qn_d, kn_d, 1e-6f, 1e6f, meta_d, T, 1, qr_full, kvf, cap, st0);
-        dflash2_block_qk_prep_batch(qk_ql_d, qk_kl_d, qk_vl_d, qn_d, kn_d, 1e-6f, 1e6f, meta_d, T, 1, qr_lo, kvl, cap,
-                                    st0, q_h / 2, kv_h / 2);
-        dflash2_block_qk_prep_batch(qk_qh_d, qk_kh_d, qk_vh_d, qn_d, kn_d, 1e-6f, 1e6f, meta_d, T, 1, qr_hi, kvh, cap,
-                                    st0, q_h / 2, kv_h / 2);
-
-        float* att_scr = zeros<float>(bk::gqa_decode_scratch_floats(cap, T, q_h, hd));
-        uint16_t* aq_full = zeros<uint16_t>((size_t) T * kDf2Q);
-        uint16_t* aq_lo = zeros<uint16_t>((size_t) T * q2);
-        uint16_t* aq_hi = zeros<uint16_t>((size_t) T * q2);
-        bk::gqa_window_attn_dev(qr_full, k_full, v_full, q_h, kv_h, hd, meta_d + 1, T, 512, cap, att_scr, cap, 16,
-                                nullptr, nullptr, st0, false, nullptr, nullptr, aq_full);
-        bk::gqa_window_attn_dev(qr_lo, k_lo, v_lo, q_h / 2, kv_h / 2, hd, meta_d + 1, T, 512, cap, att_scr, cap, 16,
-                                nullptr, nullptr, st0, false, nullptr, nullptr, aq_lo);
-        bk::gqa_window_attn_dev(qr_hi, k_hi, v_hi, q_h / 2, kv_h / 2, hd, meta_d + 1, T, 512, cap, att_scr, cap, 16,
-                                nullptr, nullptr, st0, false, nullptr, nullptr, aq_hi);
-
-        cudaMemsetAsync(yo_full, 0, (size_t) T * E * 4, st0);
-        cudaMemsetAsync(yo_lo, 0, (size_t) T * E * 4, st0);
-        cudaMemsetAsync(yo_hi, 0, (size_t) T * E * 4, st0);
-        {
-            wg::Call cf;
-            cf.fmt = wg::Format::Nvfp4;
-            cf.K = kDf2Q;
-            cf.m[0] = {wo_p, E, wo_sc, yo_full, E};
-            wg::gemm(cf, aq_full, T, ws, st0);
-            wg::Call cl;
-            cl.fmt = wg::Format::Nvfp4;
-            cl.K = q2;
-            cl.m[0] = {wo_lo, E, wo_sc, yo_lo, E};
-            wg::gemm(cl, aq_lo, T, ws, st0);
-            wg::Call ch;
-            ch.fmt = wg::Format::Nvfp4;
-            ch.K = q2;
-            ch.m[0] = {wo_hi, E, wo_sc, yo_hi, E};
-            wg::gemm(ch, aq_hi, T, ws, st0);
-        }
-        cudaStreamSynchronize(st0);
-        auto af = host(yo_full, (size_t) T * E);
-        auto al = host(yo_lo, (size_t) T * E);
-        auto ah = host(yo_hi, (size_t) T * E);
-        std::vector<double> ref_a(af.begin(), af.end());
-        std::vector<float> got_a(af.size());
-        for (size_t i = 0; i < got_a.size(); ++i) got_a[i] = al[i] + ah[i];
-        check_close("tp2 attn (16Q/4KV + wo_tp2)", got_a, ref_a, 2e-3);
-
-        cudaFree(wq_q8_d); cudaFree(wo_q8_d); cudaFree(wq_p); cudaFree(wo_p); cudaFree(wq_sc); cudaFree(wo_sc);
-        cudaFree(wq_hi); cudaFree(wo_lo); cudaFree(wo_hi); cudaFree(x_d); cudaFree(q_d); cudaFree(q_lo_d);
-        cudaFree(q_hi_d); cudaFree(ws_p); cudaFree(ws_t); cudaFree(yq_full); cudaFree(yq_lo); cudaFree(yq_hi);
-        cudaFree(yo_full); cudaFree(yo_lo); cudaFree(yo_hi); cudaFree(pk_d); cudaFree(pv_d); cudaFree(qk_q_d);
-        cudaFree(qk_k_d); cudaFree(qk_v_d); cudaFree(qn_d); cudaFree(kn_d); cudaFree(ppos_d); cudaFree(meta_d);
-        cudaFree(k_full); cudaFree(v_full); cudaFree(k_lo); cudaFree(v_lo); cudaFree(k_hi); cudaFree(v_hi);
-        cudaFree(k_lo_ex); cudaFree(v_lo_ex); cudaFree(k_hi_ex); cudaFree(v_hi_ex);
-        cudaFree(qk_ql_d); cudaFree(qk_qh_d); cudaFree(qk_kl_d); cudaFree(qk_kh_d); cudaFree(qk_vl_d); cudaFree(qk_vh_d);
-        cudaFree(qr_full); cudaFree(qr_lo); cudaFree(qr_hi); cudaFree(att_scr);
-        cudaFree(aq_full); cudaFree(aq_lo); cudaFree(aq_hi);
+    const std::vector<int32_t> meta_h = {1999, 0, 8, 0, 1500, 0};   // slots 0 and 2 start from unlisted anchors, slot 1 a listed one
+    std::vector<int32_t> col((size_t) V, -1), ids_list;
+    for (int t = 0; t < V; t += 2)
+        if (t != 1999 && t != 1500 && t % 6 != 4) ids_list.push_back(t);   // even tokens, a third of them left out
+    std::vector<uint16_t> pred_s(ids_list.size() * kDf2Rank), succ_s(ids_list.size() * kDf2Rank);
+    for (size_t c = 0; c < ids_list.size(); ++c) {
+        col[(size_t) ids_list[c]] = (int32_t) c;
+        std::memcpy(&pred_s[c * kDf2Rank], &pred_h[(size_t) ids_list[c] * kDf2Rank], kDf2Rank * 2);
+        std::memcpy(&succ_s[c * kDf2Rank], &succ_h[(size_t) ids_list[c] * kDf2Rank], kDf2Rank * 2);
     }
-
-    // 3. Cross-GPU tp2_push_z + tp2_ar_conv2_add_norm_pack + tp2_ar_conv2_add (with HIP graph capture, 5 iterations)
-    int n_dev = 0, c01 = 0, c10 = 0;
-    cudaGetDeviceCount(&n_dev);
-    if (n_dev >= 2 && cudaDeviceCanAccessPeer(&c01, 0, 1) == cudaSuccess &&
-        cudaDeviceCanAccessPeer(&c10, 1, 0) == cudaSuccess && c01 && c10) {
-        (void) cudaSetDevice(0);
-        (void) cudaDeviceEnablePeerAccess(1, 0);
-        (void) cudaGetLastError();
-        (void) cudaSetDevice(1);
-        (void) cudaDeviceEnablePeerAccess(0, 0);
-        (void) cudaGetLastError();
-        (void) cudaSetDevice(0);
-
-        auto x0_h = randn((size_t) T * E, 0.5f);
-        auto z0_h = randn((size_t) T * E, 0.5f);
-        auto z1_h = randn((size_t) T * E, 0.5f);
-        auto dyn_h = randn((size_t) T * kDf2Dyn, 0.2f);
-        auto base_h = randn(4 * E, 0.3f);
-        auto nw_h = randn(E, 0.8f);
-        std::vector<float> z_sum_h((size_t) T * E);
-        for (size_t i = 0; i < z_sum_h.size(); ++i) z_sum_h[i] = z0_h[i] + z1_h[i];
-
-        float *x_ref = dev(x0_h), *z_ref = dev(z_sum_h), *dyn_ref = dev(dyn_h), *base_ref = dev(base_h),
-              *nw_ref = dev(nw_h), *xn_ref = zeros<float>((size_t) T * E);
-        uint16_t* act_ref = zeros<uint16_t>((size_t) T * E);
-        dflash2_conv2_add_norm_pack(z_ref, dyn_ref, kDf2Dyn, base_ref, T, 1, x_ref, nw_ref, 1e-6f, act_ref, xn_ref, st0);
-        dflash2_conv2_add(z_ref, dyn_ref, kDf2Dyn, base_ref, T, 1, x_ref, st0);
-        cudaStreamSynchronize(st0);
-        auto x_ref_h = host(x_ref, (size_t) T * E);
-        auto xn_ref_h = host(xn_ref, (size_t) T * E);
-        auto act_ref_h = host(act_ref, (size_t) T * E);
-
-        // GPU 0 buffers
-        float *x0_d = dev(x0_h), *z0_d = dev(z0_h), *dyn0_d = dev(dyn_h), *base0_d = dev(base_h), *nw0_d = dev(nw_h),
-              *xn0_d = zeros<float>((size_t) T * E);
-        uint16_t* act0_d = zeros<uint16_t>((size_t) T * E);
-        uint32_t *f10 = static_cast<uint32_t*>(tp2_alloc_uncached(64)), *s0s = zeros<uint32_t>(4),
-                 *s0w = zeros<uint32_t>(4);
-        cudaMemset(f10, 0, 64);
-        float* az0[4];
-        for (int i = 0; i < 4; ++i) az0[i] = static_cast<float*>(tp2_alloc_uncached((size_t) T * E * 4));
-
-        // GPU 1 buffers
-        cudaSetDevice(1);
-        cudaStream_t st1 = nullptr;
-        cudaStreamCreate(&st1);
-        float *x1_d = dev(x0_h), *z1_d = dev(z1_h), *dyn1_d = dev(dyn_h), *base1_d = dev(base_h), *nw1_d = dev(nw_h),
-              *xn1_d = zeros<float>((size_t) T * E);
-        uint16_t* act1_d = zeros<uint16_t>((size_t) T * E);
-        uint32_t *f01 = static_cast<uint32_t*>(tp2_alloc_uncached(64)), *s1s = zeros<uint32_t>(4),
-                 *s1w = zeros<uint32_t>(4);
-        cudaMemset(f01, 0, 64);
-        float* az1[4];
-        for (int i = 0; i < 4; ++i) az1[i] = static_cast<float*>(tp2_alloc_uncached((size_t) T * E * 4));
-
-        cudaGraph_t g0 = nullptr, g1 = nullptr;
-        cudaGraphExec_t ge0 = nullptr, ge1 = nullptr;
-        cudaStreamBeginCapture(st1, cudaStreamCaptureModeThreadLocal);
-        dflash2_tp2_push_z(z1_d, az0, T, s1s, f10, false, st1);
-        dflash2_tp2_ar_conv2_add_norm_pack(z1_d, az1, s1w, f01, dyn1_d, kDf2Dyn, base1_d, T, 1, x1_d, nw1_d, 1e-6f,
-                                           act1_d, xn1_d, st1);
-        dflash2_tp2_push_z(z1_d, az0, T, s1s, f10, false, st1);
-        dflash2_tp2_ar_conv2_add(z1_d, az1, s1w, f01, dyn1_d, kDf2Dyn, base1_d, T, 1, x1_d, st1);
-        cudaStreamEndCapture(st1, &g1);
-        cudaGraphInstantiateWithFlags(&ge1, g1, 0);
-        cudaGraphDestroy(g1);
-
-        cudaSetDevice(0);
-        cudaStreamBeginCapture(st0, cudaStreamCaptureModeThreadLocal);
-        dflash2_tp2_push_z(z0_d, az1, T, s0s, f01, false, st0);
-        dflash2_tp2_ar_conv2_add_norm_pack(z0_d, az0, s0w, f10, dyn0_d, kDf2Dyn, base0_d, T, 1, x0_d, nw0_d, 1e-6f,
-                                           act0_d, xn0_d, st0);
-        dflash2_tp2_push_z(z0_d, az1, T, s0s, f01, false, st0);
-        dflash2_tp2_ar_conv2_add(z0_d, az0, s0w, f10, dyn0_d, kDf2Dyn, base0_d, T, 1, x0_d, st0);
-        cudaStreamEndCapture(st0, &g0);
-        cudaGraphInstantiateWithFlags(&ge0, g0, 0);
-        cudaGraphDestroy(g0);
-
-        bool ar_ok = true;
-        for (int it = 0; it < 5; ++it) {
-            cudaMemcpyAsync(x0_d, x0_h.data(), (size_t) T * E * 4, cudaMemcpyHostToDevice, st0);
-            cudaSetDevice(1);
-            cudaMemcpyAsync(x1_d, x0_h.data(), (size_t) T * E * 4, cudaMemcpyHostToDevice, st1);
-            cudaGraphLaunch(ge1, st1);
-            cudaSetDevice(0);
-            cudaGraphLaunch(ge0, st0);
-            cudaStreamSynchronize(st0);
-            cudaSetDevice(1);
-            cudaStreamSynchronize(st1);
-            auto x1_got = host(x1_d, (size_t) T * E);
-            auto xn1_got = host(xn1_d, (size_t) T * E);
-            auto act1_got = host(act1_d, (size_t) T * E);
-            cudaSetDevice(0);
-            auto x0_got = host(x0_d, (size_t) T * E);
-            auto xn0_got = host(xn0_d, (size_t) T * E);
-            auto act0_got = host(act0_d, (size_t) T * E);
-            if (x0_got != x_ref_h || x1_got != x_ref_h || xn0_got != xn_ref_h || xn1_got != xn_ref_h ||
-                act0_got != act_ref_h || act1_got != act_ref_h) {
-                ar_ok = false;
-            }
-        }
-        std::printf("  %-44s %s\n", "tp2 P2P push+AR graph (5 iters)", ar_ok ? "PASS" : "FAIL");
-        if (!ar_ok) ++failures;
-
-        cudaGraphExecDestroy(ge0);
-        cudaFree(x_ref); cudaFree(z_ref); cudaFree(dyn_ref); cudaFree(base_ref); cudaFree(nw_ref);
-        cudaFree(xn_ref); cudaFree(act_ref);
-        cudaFree(x0_d); cudaFree(z0_d); cudaFree(dyn0_d); cudaFree(base0_d); cudaFree(nw0_d); cudaFree(xn0_d);
-        cudaFree(act0_d); cudaFree(s0s); cudaFree(s0w); tp2_free_dev(f10);
-        for (int i = 0; i < 4; ++i) tp2_free_dev(az0[i]);
-
-        cudaSetDevice(1);
-        cudaGraphExecDestroy(ge1);
-        cudaStreamDestroy(st1);
-        cudaFree(x1_d); cudaFree(z1_d); cudaFree(dyn1_d); cudaFree(base1_d); cudaFree(nw1_d); cudaFree(xn1_d);
-        cudaFree(act1_d); cudaFree(s1s); cudaFree(s1w); tp2_free_dev(f01);
-        for (int i = 0; i < 4; ++i) tp2_free_dev(az1[i]);
-        cudaSetDevice(0);
-    }
-
-    cudaStreamDestroy(st0);
+    uint16_t *pred_d = dev(pred_h), *succ_d = dev(succ_h), *pred_sd = dev(pred_s), *succ_sd = dev(succ_s);
+    void *pred_host = nullptr, *succ_host = nullptr, *pred_view = nullptr, *succ_view = nullptr;
+    cudaHostAlloc(&pred_host, pred_h.size() * 2, cudaHostAllocMapped);
+    cudaHostAlloc(&succ_host, succ_h.size() * 2, cudaHostAllocMapped);
+    std::memcpy(pred_host, pred_h.data(), pred_h.size() * 2);
+    std::memcpy(succ_host, succ_h.data(), succ_h.size() * 2);
+    cudaHostGetDevicePointer(&pred_view, pred_host, 0);
+    cudaHostGetDevicePointer(&succ_view, succ_host, 0);
+    float *g_d = dev(g_h), *tail_d = dev(tail_h);
+    int32_t *cand_d = dev(cand_h), *meta_d = dev(meta_h), *col_d = dev(col);
+    int32_t* ids_a = zeros<int32_t>((size_t) count * kDf2Block);
+    int32_t* ids_b = zeros<int32_t>((size_t) count * kDf2Block);
+    float* conf_a = zeros<float>((size_t) count * kDf2Block);
+    float* conf_b = zeros<float>((size_t) count * kDf2Block);
+    dflash2_select(meta_d, 2, cand_d, tail_d, g_d, pred_d, succ_d, count, n_dr, cap, ids_a, kDf2Block, conf_a, kDf2Block,
+                   nullptr);
+    dflash2_select(meta_d, 2, cand_d, tail_d, g_d, pred_sd, succ_sd, count, n_dr, cap, ids_b, kDf2Block, conf_b, kDf2Block,
+                   nullptr, col_d, static_cast<const uint16_t*>(pred_view), static_cast<const uint16_t*>(succ_view));
+    const auto ia = host(ids_a, (size_t) count * kDf2Block), ib = host(ids_b, (size_t) count * kDf2Block);
+    const auto ca = host(conf_a, (size_t) count * kDf2Block), cb = host(conf_b, (size_t) count * kDf2Block);
+    bool listed_unlisted = false;
+    for (int r = 0; r < count * n_dr; ++r)
+        for (int c = 0; c < kDf2TopK; ++c) listed_unlisted |= col[(size_t) cand_h[(size_t) r * 32 + c]] < 0;
+    const bool ok = ia == ib && std::memcmp(ca.data(), cb.data(), ca.size() * 4) == 0 && listed_unlisted;
+    std::printf("  %-44s %s\n", "select shortlist: ids + conf vs whole tables", ok ? "bitwise PASS" : "FAIL");
+    if (!ok) ++failures;
+    cudaFree(pred_d); cudaFree(succ_d); cudaFree(pred_sd); cudaFree(succ_sd); cudaFree(g_d); cudaFree(tail_d);
+    cudaFree(cand_d); cudaFree(meta_d); cudaFree(col_d); cudaFree(ids_a); cudaFree(ids_b); cudaFree(conf_a); cudaFree(conf_b);
+    cudaFreeHost(pred_host); cudaFreeHost(succ_host);
 }
 
 }  // namespace
 
-#if defined(BASALT_HIP)
-void test_conv_gemm_dynamic_block() {
-    namespace wg = basalt::kernels::wgemm;
-    namespace nv = basalt::kernels::nvfp4p;
-    cudaStream_t st = nullptr;
-    cudaStreamCreate(&st);
-    constexpr int64_t kConvPadRows = ((kDf2Dyn + 127) / 128) * 128;
-    const int block = 5, count = 10, T = block * count;   // 50 rows (>32, non-8 block)
-    auto w_f = randn((size_t) kDf2Dyn * E, 0.25f);
-    auto w_q8_h = make_q8_0(w_f, kDf2Dyn, E);
-    uint8_t* w_q8_d = dev(w_q8_h);
-    uint8_t* w_fp4p_d = zeros<uint8_t>(nv::bytes(kConvPadRows, E));
-    float* w_fp4_sc_d = zeros<float>(1);
-    nv::from_q8(w_q8_d, kConvPadRows, E, w_fp4p_d, w_fp4_sc_d, st, kDf2Dyn);
-
-    auto base_h = randn(4 * E, 0.4f);
-    auto xn_h = randn((size_t) T * E, 0.8f);
-    auto act_in_h = bf16s(xn_h);
-    float* base_d = dev(base_h);
-    float* xn_d = dev(xn_h);
-    uint16_t* act_in_d = dev(act_in_h);
-    float* partial_d = zeros<float>((size_t) 9 * 4 * 6 * 32 * 16);
-    int32_t* tickets_d = zeros<int32_t>(9);
-
-    wg::Call ref_fp4;
-    ref_fp4.fmt = wg::Format::Nvfp4;
-    ref_fp4.K = E;
-    ref_fp4.m[0] = {w_fp4p_d, kConvPadRows, w_fp4_sc_d, nullptr, 0};
-    size_t pf = 0, tk = 0;
-    wg::workspace_need(ref_fp4, pf, tk);
-    float* ws_p = zeros<float>(std::max<size_t>(pf, 1));
-    int32_t* ws_t = zeros<int32_t>(std::max<size_t>(tk, 1));
-    wg::Workspace ws{ws_p, ws_t, pf, tk};
-
-    float* dyn_ref_d = zeros<float>((size_t) T * kConvPadRows);
-    float* dyn_got_d = zeros<float>((size_t) T * kDf2Dyn);
-    uint16_t* act_ref_d = zeros<uint16_t>((size_t) T * E);
-    uint16_t* act_got_d = zeros<uint16_t>((size_t) T * E);
-    ref_fp4.m[0].y = dyn_ref_d;
-    ref_fp4.m[0].ld_y = kConvPadRows;
-    wg::gemm(ref_fp4, act_in_d, T, ws, st);
-    dflash2_conv2_pack(xn_d, dyn_ref_d, kConvPadRows, base_d, block, count, act_ref_d, nullptr, st);
-    dflash2_conv_gemm_pack(w_fp4p_d, w_fp4_sc_d, true, act_in_d, xn_d, base_d, block, count, dyn_got_d, kDf2Dyn,
-                           act_got_d, partial_d, tickets_d, st);
-    cudaStreamSynchronize(st);
-
-    const auto ar_h = host(act_ref_d, (size_t) T * E), ag_h = host(act_got_d, (size_t) T * E);
-    std::vector<double> ar((size_t) T * E);
-    std::vector<float> ag((size_t) T * E);
-    for (size_t i = 0; i < ar.size(); ++i) {
-        ar[i] = from_bf16(ar_h[i]);
-        ag[i] = from_bf16(ag_h[i]);
-    }
-    check_close("conv_gemm_pack FP4 dyn blk=5 count=10", ag, ar, 3e-2);
-
-    // Also check padded-stride top16 (`ld_logits = 200064 > n_vocab = 200058`).
-    constexpr int n_vocab = 200058, ld = 200064, rows = 4;
-    auto logits_pad = randn((size_t) rows * ld, 2.0f);
-    std::vector<float> logits_tight((size_t) rows * n_vocab);
-    for (int r = 0; r < rows; ++r)
-        std::memcpy(&logits_tight[(size_t) r * n_vocab], &logits_pad[(size_t) r * ld], n_vocab * sizeof(float));
-    float* lp_d = dev(logits_pad);
-    float* lt_d = dev(logits_tight);
-    void* scr_d = basalt::models::inkling2::tp2_alloc_uncached(dflash2_top16_scratch_bytes(rows, n_vocab));
-    cudaMemset(scr_d, 0, dflash2_top16_scratch_bytes(rows, n_vocab));
-    int32_t* cp_d = zeros<int32_t>((size_t) rows * 2 * kDf2TopK);
-    int32_t* ct_d = zeros<int32_t>((size_t) rows * 2 * kDf2TopK);
-    float* tp_d = zeros<float>((size_t) rows * 2);
-    float* tt_d = zeros<float>((size_t) rows * 2);
-    dflash2_top16(lp_d, nullptr, false, nullptr, rows, n_vocab, 30.f, scr_d, cp_d, tp_d, st, ld);
-    dflash2_top16(lt_d, nullptr, false, nullptr, rows, n_vocab, 30.f, scr_d, ct_d, tt_d, st, n_vocab);
-    cudaStreamSynchronize(st);
-    const bool ld_ok = (host(cp_d, (size_t) rows * 2 * kDf2TopK) == host(ct_d, (size_t) rows * 2 * kDf2TopK)) &&
-                       (host(tp_d, (size_t) rows * 2) == host(tt_d, (size_t) rows * 2));
-    std::printf("  %-44s %s\n", "top16 ld_logits=200064 vs 200058 bitwise", ld_ok ? "PASS" : "FAIL");
-    if (!ld_ok) ++failures;
-
-    cudaFree(lp_d); cudaFree(lt_d); basalt::models::inkling2::tp2_free_dev(scr_d);
-    cudaFree(cp_d); cudaFree(ct_d); cudaFree(tp_d); cudaFree(tt_d);
-    cudaFree(w_q8_d); cudaFree(w_fp4p_d); cudaFree(w_fp4_sc_d);
-    cudaFree(base_d); cudaFree(xn_d); cudaFree(act_in_d); cudaFree(partial_d); cudaFree(tickets_d);
-    cudaFree(ws_p); cudaFree(ws_t); cudaFree(dyn_ref_d); cudaFree(dyn_got_d); cudaFree(act_ref_d); cudaFree(act_got_d);
-    cudaStreamDestroy(st);
-}
-#else
 // The batched drafter's head screen on the FP4 block-scaled tensor cores (fp4_dense over the head's NVFP4 planes, the
 // normed draft rows rounded to NVFP4): against double sums over the Q8 head it was made from (the screen hands its top
 // candidates to dflash2_top16, which rescores them on the Q8 head), and a row's logits bitwise the same in calls of 1, 64
@@ -1275,7 +571,6 @@ void test_head_screen(bool bench) {
         }
     }
 }
-#endif
 
 int main(int argc, char** argv) {
     int count = 0;
@@ -1286,17 +581,13 @@ int main(int argc, char** argv) {
     std::printf("inkling2_dflash2_parity:\n");
     test_pack_tap_and_split_fc();
     test_conv2_and_qk_prep();
+    const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
     test_top16_and_selector();
-    test_conv_gemm_pack();
-    test_top16_rescore_splits();
-    test_gqa_window_attn_bf16();
-    test_tp2_layers_parity();
-#if defined(BASALT_HIP)
-    (void) argc;
-    (void) argv;
-    test_conv_gemm_dynamic_block();
-#else
-    test_head_screen(argc > 1 && std::string(argv[1]) == "--bench");
-#endif
+    test_top16_rescore(bench);
+    test_top16_cutoffs();
+    test_top16_shortlist(bench);
+    test_select_shortlist();
+    test_select_empty();
+    test_head_screen(bench);
     return failures ? 1 : 0;
 }

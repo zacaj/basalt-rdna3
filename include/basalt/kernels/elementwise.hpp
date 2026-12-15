@@ -81,7 +81,7 @@ void silu_inplace(float* x, int64_t n, void* stream);
 /// which); this one does not, and the same `sqrt(cols)`-sized argument applies to getting it wrong.
 void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, float eps, void* stream);
 
-/// Plan v0.3 P3 token graph: one thread spins until the host-written `*d_flag` equals the ring value `*d_seq`
+/// Token graph: one thread spins until the host-written `*d_flag` equals the ring value `*d_seq`
 /// (both mapped pinned memory), then fences so everything the host wrote before the flag is visible to the
 /// nodes that follow.  Captured once per layer between `pre[l]` and the parts copy; it is what lets one graph
 /// hold the whole token (a handoff needs no driver call).
@@ -110,8 +110,12 @@ void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t
                       const int32_t* count = nullptr);
 void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
                            const int32_t* count, void* stream);
+/// Accumulates `acc[tok[r]] += w[pair[r]] * rows[r]` for `r` in `[0, rows_n)` (`width` floats per row, multiple of 4).
+/// The caller must ensure `tok[0..rows_n)` has no duplicates so writes need no atomics.
+void accum_weighted_rows(float* acc, const float* rows, const int32_t* tok, const float* w, const int32_t* pair,
+                         int64_t rows_n, int64_t width, void* stream);
 
-/// Plan v0.3 P3: the doorbell's payload and its ring in ONE kernel.  Copies `x` (n floats), `ids` and `weights`
+/// The doorbell's payload and its ring in ONE kernel.  Copies `x` (n floats), `ids` and `weights`
 /// (k each) into the mapped host regions, fences, and increments the mapped sequence number - replacing three
 /// device-to-host memcpy nodes (copy-engine operations in the middle of the layer chain) and the ring kernel.
 void doorbell_publish(const float* x, const int32_t* ids, const float* weights, int64_t n, int64_t k, float* x_out,
@@ -119,11 +123,24 @@ void doorbell_publish(const float* x, const int32_t* ids, const float* weights, 
 void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert, int64_t n, int64_t k,
                           float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream);
 
-/// Plan v0.3 P3: copy `n` int32 from mapped pinned host memory into device memory with a kernel (the QSA
+/// Copy `n` int32 from mapped pinned host memory into device memory with a kernel (the QSA
 /// per-token step and positions), instead of a host-to-device memcpy node in the middle of a layer.
 void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* stream);
 /// Three such copies in one launch (sizes n0, n1, n2; a size may be 0).
 void copy_i32x3_from_mapped(int32_t* d0, const int32_t* s0, int64_t n0, int32_t* d1, const int32_t* s1, int64_t n1,
                             int32_t* d2, const int32_t* s2, int64_t n2, void* stream);
+/// Up to kMappedSegs such copies in one launch, every word read by its own thread at once (a read of mapped memory
+/// crosses the link: the launch costs one round trip, not one per segment).
+inline constexpr int kMappedSegs = 6;
+struct MappedSegs {
+    int32_t* dst[kMappedSegs];
+    const int32_t* src[kMappedSegs];
+    int n[kMappedSegs];
+    int count = 0;
+    void add(int32_t* d, const int32_t* s, int64_t k) {
+        dst[count] = d; src[count] = s; n[count] = (int) k; ++count;
+    }
+};
+void copy_i32_segs_from_mapped(const MappedSegs& s, void* stream);
 
 }  // namespace basalt::kernels

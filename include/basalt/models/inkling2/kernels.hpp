@@ -7,6 +7,7 @@
 // depends on how many rows share its call or where it sits among them. `stream` may be null (the call then synchronises).
 #pragma once
 
+#include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/window_segs.hpp"
 
@@ -19,12 +20,20 @@ constexpr int kWidth = 2304;        ///< the hidden width the kernels are built 
 constexpr int kHeads = 24;          ///< query heads
 constexpr int kKvHeads = 8;         ///< key/value heads
 constexpr int kHeadDim = 128;
+constexpr int kKvInt8RowBytes = (kHeadDim + 4 + 15) & ~15;   ///< INT8 values and two fp16 scales, zero-padded to 16 bytes
+constexpr int kKvNvfp4RowBytes = (kHeadDim / 2 + kHeadDim / 16 + 15) & ~15;   ///< E2M1 codes and eight E4M3 scales, zero-padded to 16 bytes
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr int kv_cache_row_bytes(bool fp8, bool int8, bool nvfp4 = false) {
+    return nvfp4 ? kKvNvfp4RowBytes : fp8 ? kHeadDim : int8 ? kKvInt8RowBytes : 2 * kHeadDim;
+}
 constexpr int kRel = 16;            ///< relative state per head
 constexpr int kExtent = 1024;       ///< distances the relative bias covers (also the window)
 constexpr int kConv = 4;            ///< short convolution taps
 constexpr int kMaxMix = 6;          ///< states one mix reads: the finished blocks and the partial
-constexpr int kDecodeRows = 16;     ///< rows of one conversation's decode window
-constexpr int kBatchRows = 320;     ///< rows of a batched decode window across conversations (64 slots x 5)
+constexpr int kDecodeRows = 16;      ///< rows of one conversation's decode window
+constexpr int kBatchRows = 320;      ///< rows of a batched decode window across conversations (64 slots x 5)
 constexpr int kMaxPairs = 8 * kBatchRows;   ///< routed (row, expert) pairs of a visit at most
 constexpr int kConvRing = kDecodeRows + kConv - 1;   ///< positions a convolution ring keeps: a window's rows and the 3 before it
 constexpr int kMaxStreams = 4;      ///< loop controllers one call runs side by side
@@ -52,89 +61,38 @@ void attnres_mix(const MixStates& st, const float* queries, int n_q, int rows, f
 
 // ---- loop controllers -------------------------------------------------------------------------------------------------
 
-/// out = (1 - tanh f) dest + tanh g msg with [g | f] = up_s . (down_s . [rms(dest) | rms(msg)]) and helpers.
+/// pair[r] = [rms(dest[r]) | rms(msg[r])] (unweighted, eps 1e-6): the controller's [2 kWidth] input.
 void ctrl_pair_norm(const float* dest, const float* msg, int rows, float* pair, void* stream);
 /// out[r] = (1 - tanh(f[r])) dest[r] + tanh(g[r]) msg[r], with gf[r] = [g | f] (2 kWidth). `out` may be `dest`.
 void ctrl_blend(const float* dest, const float* msg, const float* gf, int rows, float* out, void* stream);
 
-#if defined(BASALT_HIP)
-/// Compute all 4 pass messages at once from `s0`, `s1` and `queries[4][kWidth]`, writing `out[q][rows][kWidth]`
-/// and each query's inverse RMS `inv_out[q][rows]` in a single kernel launch.
-void msg_mix_all4_inv(const float* s0, const float* s1, const float* queries, int rows, float eps, float* out,
-                      int64_t out_stride, float* inv_out, int64_t inv_stride, void* stream);
-/// Block-attention residual mix plus inverse RMS per output `inv_out[q][rows]` (`n_q == 1` or `3`).
-void attnres_mix_inv(const MixStates& st, const float* queries, int n_q, int rows, float eps, float* out,
-                     int64_t out_stride, float* inv_out, int64_t inv_stride, void* stream);
-/// Fused block-attention residual mix -> RMSNorm -> clamped FP16 (`xh_out[q * fp16_stride + r * kWidth]`),
-/// optionally writing unquantized normed FP32 to `f32_out` (for `n_q == 1`, e.g. FFN router input).
-void attnres_mix_norm_fp16(const MixStates& st, const float* queries, int n_q, const float* n0, const float* n1,
-                           const float* n2, int rows, float eps, uint16_t* xh_out, int64_t fp16_stride,
-                           float* f32_out, void* stream);
-/// Single-pass RMSNorm -> clamped FP16 `xh_out[rows][kWidth]` (and optional FP32 `f32_out`).
-void rms_norm_to_fp16(const float* x, const float* norm_w, int rows, float eps, uint16_t* xh_out, float* f32_out,
-                      void* stream);
-/// Fused attn_gate -> clamped FP16 (`xh_out[rows][out_dim]`).
-void attn_gate_to_fp16(const float* attn, const float* yq, int rows, uint16_t* xh_out, void* stream,
-                       int kv_heads = kKvHeads);
-/// Fused block-attention residual mix -> RMSNorm -> Q8_SoA (`xq_out[q * q_stride + r * kWidth]`, `xd_out[q * d_stride + r * 72]`).
-void attnres_mix_norm_q8(const MixStates& st, const float* queries, int n_q, const float* n0, const float* n1,
-                         const float* n2, int rows, float eps, int8_t* xq_out, int64_t q_stride, uint16_t* xd_out,
-                         int64_t d_stride, float* f32_out, void* stream);
-/// Single-pass RMSNorm -> Q8_SoA (`xq_out[rows][kWidth]`, `xd_out[rows][72]`, optional `f32_out`).
-void rms_norm_to_q8(const float* x, const float* norm_w, int rows, float eps, int8_t* xq_out, uint16_t* xd_out,
-                    float* f32_out, void* stream);
-/// Fused attn_gate -> Q8_SoA (`xq_out[rows][out_dim]`, `xd_out[rows][out_dim/32]`).
-void attn_gate_to_q8(const float* attn, const float* yq, int rows, int8_t* xq_out, uint16_t* xd_out, void* stream,
-                     int kv_heads = kKvHeads);
-/// Fused block-attention residual mix -> RMSNorm -> row-scaled E4M3 FP8 (`x_fp8[rows][kWidth]`, `x_scale[rows] = amax/448`) + optional `f32_out`.
-void attnres_mix_norm_fp8(const MixStates& st, const float* queries, const float* norm_w, int rows, float eps,
-                          uint8_t* x_fp8, float* x_scale, float* f32_out, void* stream);
-/// Multi-query block-attention residual mix -> RMSNorm -> row-scaled E4M3 FP8 (`n_q == 1` or `3`).
-void attnres_mix_norm_fp8(const MixStates& st, const float* queries, int n_q, const float* n0, const float* n1,
-                          const float* n2, int rows, float eps, uint8_t* x_fp8, int64_t fp8_stride,
-                          float* x_scale, int64_t scale_stride, float* f32_out, void* stream);
-/// Single-pass RMSNorm -> row-scaled E4M3 FP8 (`x_fp8[rows][kWidth]`, `x_scale[rows]`) + optional `f32_out`.
-void rms_norm_to_fp8(const float* x, const float* norm_w, int rows, float eps, uint8_t* x_fp8, float* x_scale,
-                     float* f32_out, void* stream);
-/// Fused attn_gate -> row-scaled E4M3 FP8 (`x_fp8[rows][out_dim]`, `x_scale[rows]`).
-void attn_gate_to_fp8(const float* attn, const float* yq, int rows, uint8_t* x_fp8, float* x_scale, void* stream,
-                      int kv_heads = kKvHeads);
-/// Fused controller pair-norm + down BF16 WMMA projection: `hid[rows][rank]`.
-void ctrl_down_pair_wmma(const float* dest, const float* msg, const float* inv_d, const float* inv_m,
-                         const uint16_t* down_w, float* hid, int rows, int rank, void* stream);
-/// Fused controller up BF16 WMMA (`gf_w[2*kWidth][rank]`) + fast tanh blend directly into `out` (may alias `dest`).
-void ctrl_up_blend(const float* hid, const uint16_t* gf_w, const float* dest, const float* msg, float* out,
-                   int rows, int rank, void* stream);
-/// Compute softmax mix weights `[8][w_stride]` (`w0[0..3]`, `w1[0..3]`), exact inverse RMS `[4][inv_stride]`, and
-/// only stream 3's materialized message `msg3_out[rows][kWidth]` from `s0`, `s1`.
-void msg_mix_weights_s3(const float* s0, const float* s1, const float* queries, int rows, float eps, float* w_out,
-                        int64_t w_stride, float* inv_out, int64_t inv_stride, float* msg3_out, void* stream);
-/// 3-stream fused controller pair-norm + down BF16 WMMA writing `hid_out[j * hid_stride + r * rank]`.
-void ctrl_down_3stream_wmma(const float* dest0, const float* dest1, const float* dest2, bool same_dest,
-                            const float* bank0, const float* bank1, const float* inv_d, int64_t inv_d_stride,
-                            const float* w_msg, int64_t w_stride, const float* inv_m, int64_t inv_m_stride,
-                            const uint16_t* down_w0, const uint16_t* down_w1, const uint16_t* down_w2, float* hid_out,
-                            int64_t hid_stride, int rows, int rank, void* stream);
-/// 3-stream fused controller up BF16 WMMA + inline bank mix blend + RMSNorm directly into clamped FP16 `xh_out`.
-void ctrl_up_blend_norm_3stream_fp16(const float* hid, int64_t hid_stride, const uint16_t* gf_w0,
-                                     const uint16_t* gf_w1, const uint16_t* gf_w2, const float* dest0,
-                                     const float* dest1, const float* dest2, bool same_dest, const float* bank0,
-                                     const float* bank1, const float* w_msg, int64_t w_stride, const float* wn0,
-                                     const float* wn1, const float* wn2, float eps, uint16_t* xh_out,
-                                     int64_t xh_stride, int rows, int rank, void* stream);
-/// 3-stream fused controller up BF16 WMMA + inline bank mix blend + RMSNorm directly into row-scaled FP8 `x_fp8`.
-void ctrl_up_blend_norm_3stream_fp8(const float* hid, int64_t hid_stride, const uint16_t* gf_w0,
-                                    const uint16_t* gf_w1, const uint16_t* gf_w2, const float* dest0,
-                                    const float* dest1, const float* dest2, bool same_dest, const float* bank0,
-                                    const float* bank1, const float* w_msg, int64_t w_stride, const float* wn0,
-                                    const float* wn1, const float* wn2, float eps, uint8_t* x_fp8,
-                                    int64_t fp8_stride, float* x_scale, int64_t scale_stride, int rows,
-                                    int rank, void* stream);
-/// Single-stream fused controller up BF16 WMMA + fast tanh blend + RMSNorm directly into row-scaled FP8 + `f32_out`.
-void ctrl_up_blend_norm_fp8(const float* hid, const uint16_t* gf_w, const float* dest, const float* msg,
-                            const float* norm_w, float eps, uint8_t* x_fp8, float* x_scale, float* f32_out,
-                            int rows, int rank, void* stream);
+// ---- batch windows ----------------------------------------------------------------------------------------------------
+
+/// One conversation's caches of a visit in a batch window: what its rows read and write in place of the arguments' own.
+struct SegCaches {
+    void* k = nullptr;
+    void* v = nullptr;
+    float* k_ring = nullptr;
+    float* v_ring = nullptr;
+    float* a_ring = nullptr;
+    float* m_ring = nullptr;
+};
+/// A decode window of several conversations (docs/architecture/batching.md): segment i's rows (at.row0[i]..) take c[i]'s caches,
+/// and a row's convolutions read only the rows of its own segment before it. at.n = 0 (the default): one conversation, the
+/// arguments' own caches. Every row gives the bits it gives in its conversation's own call.
+struct Segments {
+    basalt::kernels::WindowSegs at;
+    const basalt::kernels::WindowSegs* at_d = nullptr;
+    int n_segs = 0;
+    int max_seg_rows = 0;
+    SegCaches c[basalt::kernels::kWindowSegsMax];
+};
+#if defined(__CUDACC__)
+__host__ __device__
 #endif
+inline const basalt::kernels::WindowSegs& seg_table(const Segments& s) {
+    return s.at_d ? *s.at_d : s.at;
+}
 
 // ---- attention ---------------------------------------------------------------------------------------------------------
 
@@ -156,18 +114,14 @@ struct AttnPrep {
     float* v_ring = nullptr;
     void* k_cache = nullptr;           ///< [cap][kKvHeads][kHeadDim], position p in cell p % cap; fp16 or E4M3 (fp8 set)
     void* v_cache = nullptr;
-#if defined(BASALT_HIP)
-    float* k_ring_hi = nullptr;        ///< Optional split-KV heads 4..7 conv ring [kConvRing][kv_heads/2 * kHeadDim]
-    float* v_ring_hi = nullptr;
-    void* k_cache_hi = nullptr;        ///< Optional split-KV heads 4..7 cache [cap][kv_heads/2][kHeadDim]
-    void* v_cache_hi = nullptr;
-#endif
     int64_t cap = 0;
     bool fp8 = false;                  ///< unit-scale E4M3 codes (keys are clipped and values normed, so they fit)
+    bool int8 = false;                 ///< symmetric INT8 codes with two per-row FP16 scales
+    bool nvfp4 = false;                ///< E2M1 codes with an E4M3 scale per 16 channels; keys (and queries) Hadamard-rotated
     float* q = nullptr;                ///< out: the clipped (and scaled) queries [rows][kHeads][kHeadDim]
     float* r = nullptr;                ///< out: the relative states [rows][kHeads][kRel]
     float* sink = nullptr;             ///< out: [rows][kHeads]
-    int kv_heads = kKvHeads;           ///< active KV heads (kKvHeads on 1 GPU, kKvHeads/2 on TP2 shard)
+    Segments seg;                      ///< a batch window's (decode_prepare only): each segment's caches and rings
 };
 /// Convolves the window's keys and values (positions before the window read from the rings, below position 0 zero),
 /// clips the keys, norms the values, writes both to the cache, and prepares q, r and the sinks. Then the rings take the
@@ -185,27 +139,38 @@ struct AttnArgs {
     const void* v_cache = nullptr;
     int64_t cap = 0;                   ///< the cache's cells (a ring when window is set)
     bool fp8 = false;
+    bool int8 = false;
+    bool nvfp4 = false;
     int window = 0;                    ///< > 0: keys at distance < window only (the cache is then a ring of cap >= window + rows)
     float scale = 0.08838834764831845f;
     const float* gate = nullptr;       ///< set: the output is gated by sigmoid(gate[r * gate_ld + h * kHeadDim + d])
     int64_t gate_ld = 0;
     void* q8 = nullptr;                ///< set: the (gated) output also as q8_1 blocks, [rows][kHeads * kHeadDim / 32]
-    int kv_heads = kKvHeads;           ///< active KV heads (kKvHeads on 1 GPU, kKvHeads/2 on TP2 shard)
+    Segments seg;                      ///< a batch window's: each segment's caches
+    int64_t min_full_keys = 0;          ///< proven lower bound for all rows, or zero; skips the shallow split launch
 };
+/// The kernels' shared-memory opt-ins are per device (a layer split runs them on two cards): the current device's index
+/// into their flags, below kOptInDevices.
+constexpr int kOptInDevices = 64;
+int opt_in_device();
+
+constexpr int kMmaDeepMinKeys = 32 * 1024;  ///< first key count using the full-cache INT8 MMA arithmetic
+
 /// Bytes of scratch attention_decode needs for `rows` rows over at most `max_keys` keys.
-size_t attention_decode_scratch(int rows, int64_t max_keys, int kv_heads = kKvHeads);
-/// Pre-initializes per-device dynamic shared memory attributes for attention_decode (safe before HIP graph capture).
-void attention_decode_init_device();
+size_t attention_decode_scratch(int rows, int64_t max_keys);
 /// out[r][h] = sum_j softmax_j(scale q.k_j + bias(pos_r - pos_j)) v_j over the keys at positions <= pos_r (and within the
 /// window), with exp(sink[r][h]) beside them in the softmax's denominator. `max_keys` bounds the keys any row reads (it
 /// sizes the launch only: a row's keys split in slices fixed by its own key count). `out` may be null when q8 is set.
 void attention_decode(const AttnArgs& a, int rows, int64_t max_keys, void* scratch, float* out, void* stream);
 
-#if !defined(BASALT_HIP)
 /// Initialize the INT8 MMA plans and the INT8 slice count for the current device during model load.
 void attention_decode_int8_init();
 
-enum class Int8MmaPlan { Auto, TwoStageRing, ThreeStageRing, OneStagePingPong, NarrowRing, Direct };
+/// RegisterRing, RegisterPingPong: a window's tiles staged through registers, without and with a second V tile; SharedRing:
+/// the shared raw-copy ring plan a window of its rows takes where no register plan serves (forced plans: parity and bench).
+enum class Int8MmaPlan {
+    Auto, TwoStageRing, ThreeStageRing, OneStagePingPong, NarrowRing, Direct, RegisterRing, RegisterPingPong, SharedRing
+};
 /// Auto: the shard model; Previous: the halving rule the model falls back to.
 enum class Int8MmaShards { Auto, Previous };
 struct Int8MmaPlanInfo {
@@ -215,6 +180,7 @@ struct Int8MmaPlanInfo {
     int shards = 0, blocks = 0, slots = 0;
     int busy = 0;       ///< the blocks that hold a slice of the row at max_keys
     double units = 0.;  ///< that row's modeled time in slice times of one block
+    int prime_span = 0; ///< keys between the tiles consecutive shards copy before the preparation's wait (0: no priming)
 };
 
 /// Parity and microbenchmark entry point. Returns false if a forced MMA plan cannot run on this device. shard_count > 0
@@ -228,10 +194,9 @@ int attention_decode_int8_slices();
 /// Parity only: set the current device's INT8 slice count, within the rule's range. Call it only with no attention work in
 /// flight on the device and no captured graph that will replay, and set the card's own count back before serving.
 void attention_decode_int8_test_set_slices(int slices);
-#endif
 
 /// out[r] = attn[r] * sigmoid(yq[r][kOffGate..]), the attention output gated by its own row's gate projection.
-void attn_gate(const float* attn, const float* yq, int rows, float* out, void* stream, int kv_heads = kKvHeads);
+void attn_gate(const float* attn, const float* yq, int rows, float* out, void* stream, int64_t yq_ld = kProjQ);
 
 // ---- the sublayers' output convolutions --------------------------------------------------------------------------------
 
@@ -243,7 +208,6 @@ void post_conv(const float* x, const int32_t* pos, const float* taps, float* rin
 
 // ---- experts -----------------------------------------------------------------------------------------------------------
 
-#if !defined(BASALT_HIP)
 /// Doorbell words in mapped host memory, accessed atomically at system scope. The rows' release publishes a visit's MLP
 /// input rows and their shape under a nonzero publication number, so the host can quantize them before the choices come;
 /// `rows_ack` (the host's release, after its last read of them) hands the buffer back, and the next publication waits for
@@ -281,64 +245,30 @@ void moe_cpu_ring(const int32_t* ids, int rows, int k, const unsigned long long*
 /// visit's `seq`, or take nothing if abort is seen first. Visits sharing a sequence run ring and merge in order.
 void moe_cpu_merge(const int32_t* ids, int rows, int k, const unsigned long long* blobs, const float* cpu, float* output,
                    uint32_t* tally, void* stream, CpuBell* bell = nullptr, const uint32_t* seq = nullptr);
-#endif
 
-/// The grouped expert kernel's plan from the router's choices: group g is an expert on the card (its blob at blobs[e], a
-/// device address; 0 when it is not on the card) and its entries are the (row, slot) pairs that chose it, in row order;
-/// an entry writes row r * k + slot of the output. A pair whose expert is not on the card is left out (the caller
-/// supplies its row). ptr [k rows], start [k rows + 2], n_groups [1], dst and tok [k rows]. rows * k <= 1024. With
-/// `tally` [n_expert], each expert on the card adds its pairs to its entry (the console's expert map).
-void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned long long* blobs, unsigned long long* ptr,
-              int32_t* start, int32_t* n_groups, int32_t* dst, int32_t* tok, void* stream, uint32_t* tally = nullptr,
-              unsigned long long* rec_blobs = nullptr, int32_t* rec_n = nullptr);
-#if !defined(BASALT_HIP)
+/// Fused sigmoid router selection + moe_plan (basalt/kernels/expert_plan.hpp) for decode windows (n_expert == 128, rows <= kDecodeRows): bitwise equal to
+/// router_select + moe_plan without intermediate HBM round-trip or shared atomicAdd.
 void router_select_plan(const float* logits, const float* bias, int rows, int k, int n_expert, float weight_scale,
                         int32_t* ids, float* weights, const unsigned long long* blobs, unsigned long long* ptr,
                         int32_t* start, int32_t* n_groups, int32_t* dst, int32_t* tok, void* stream,
                         uint32_t* tally = nullptr, unsigned long long* rec_blobs = nullptr, int32_t* rec_n = nullptr);
+constexpr int kAheadExperts = basalt::kernels::kPlanAhead;   ///< the groups of a visit moe_plan records (rec_blobs, rec_n) for the next window
+/// The lookups of a window's first `rows` rows (the rows it keeps): for each of `visits` visits, ids[v][r][j] (row r of at
+/// most `row_stride`, k choices) adds 1 to tally[layer[v] * n_expert + id]. One block a visit.
 void heat_fold(const int32_t* ids, const int32_t* layer, int visits, int row_stride, int rows, int k, int n_expert,
                uint32_t* tally, void* stream);
-#endif
-#if defined(BASALT_HIP)
-/// Returns the EP2 LPT load-balance bias percentage (`BASALT_EP2_BIAS_PCT`, default 100, range 50..200).
-int ep2_bias_pct();
-/// Replicated dynamic-balanced EP2 decode planner: counts experts, assigns used experts across ranks 0/1 using
-/// greedy LPT (cost 24 + count, deterministic ascending tie-break), writes 512-bit `owner_mask` (16 uint32s), and
-/// builds grouped plan containing only `rank`'s owned experts.
-void moe_plan_ep2_balanced(const int32_t* ids, int rows, int k, int n_expert, const unsigned long long* blobs, int rank,
-                           unsigned long long* ptr, int32_t* start, int32_t* n_groups, int32_t* dst, int32_t* tok,
-                           uint32_t* owner_mask, void* stream, uint32_t* tally = nullptr,
-                           unsigned long long* rec_blobs = nullptr, int32_t* rec_n = nullptr);
-/// Fused router (E=2304, N=128 sigmoid + bias top-k, 1..16 rows) and replicated dynamic-balanced EP2 planner.
-void router_moe_plan_ep2_balanced(const float* x, const float* gate, const float* bias, int rows, int k, int n_expert,
-                                  float weight_scale, const unsigned long long* blobs, int rank, float* logits,
-                                  int32_t* ids, float* rw, unsigned long long* ptr, int32_t* start, int32_t* n_groups,
-                                  int32_t* dst, int32_t* tok, uint32_t* owner_mask, int32_t* done_cnt, void* stream,
-                                  uint32_t* tally = nullptr, unsigned long long* rec_blobs = nullptr,
-                                  int32_t* rec_n = nullptr, float moe_tail_tau = 0.0f,
-                                  int moe_tail_rank = 5, float moe_singleton_tau = 0.0f,
-                                  const uint16_t* gate_bf16 = nullptr);
-/// Packs F32 router weights `[n_expert][n_embd]` to BF16 shadow weights `[n_expert][n_embd]` (round-to-nearest-even).
-void router_pack_bf16_hip(const float* gate_f32, uint16_t* gate_bf16, int n_expert, int n_embd, void* stream);
-#endif
-constexpr int kAheadExperts = 8;   ///< the groups of a visit moe_plan records (rec_blobs, rec_n) for the next window
 /// Requests into L2 the first `bytes` of each of the *n blobs (moe_plan's record of a visit), 32 blocks each keeping one
 /// 128 KiB step in flight: run on a side stream while the glue before the experts runs; reads only.
 void expert_read_ahead(const unsigned long long* blobs, const int32_t* n, uint64_t bytes, void* stream);
+/// Reads [p, p + bytes) once through L2 with `blocks` blocks of 256 threads: a matrix the next kernel reads, while the card
+/// would otherwise wait. Nothing keeps the lines in L2 afterwards. Writes nothing but, at most, the word at `sink`.
+void l2_fill(const void* p, uint64_t bytes, int blocks, uint32_t* sink, void* stream);
 /// Requests into L2 the first `bytes` of the blobs of the distinct experts among ids[0..n) (blobs[e]: expert e's device
-/// address; a guess at a visit's experts), by 16-byte loads over every block: run on a side stream while the attention and the glue
+/// address, 0 when it is not on the card: skipped; a guess at a visit's experts), by 16-byte loads over every block: run on a side stream while the attention and the glue
 /// before the experts run. Reads only; `sink` (4 bytes) is written on a 2^-32 chance so the loads are kept.
 void expert_prefetch(const int32_t* ids, int n, const unsigned long long* blobs, uint64_t bytes, uint32_t* sink, void* stream);
 /// y[r] = sum_slot w[r][slot] * out[r * k + slot] in slot order (fp32).
-void moe_combine(const float* out, const float* w, int rows, int k, float* y, void* stream);
-/// EP2 partial combine: sums only slots owned by `rank` (according to `owner_mask` if set, else `(eid & 1) == rank`).
-void moe_combine_ep2(const float* out, const float* w, const int32_t* ids, int rows, int k, int rank, float* y, void* stream,
-                     const uint32_t* owner_mask = nullptr);
-#if defined(BASALT_HIP)
-void moe_combine_fp16(const uint16_t* out_fp16, const float* w, int rows, int k, float* y, void* stream);
-void moe_combine_ep2_fp16(const uint16_t* out_fp16, const float* w, const int32_t* ids, int rows, int k, int rank,
-                          float* y, void* stream, const uint32_t* owner_mask = nullptr);
-#endif
+void moe_combine(const float* out, const float* w, int rows, int k, float* y, void* stream, const int32_t* ids = nullptr);
 
 // ---- a decode window's fused glue (kernels/glue.cu): at most kDecodeRows rows --------------------------------------------
 //
@@ -347,16 +277,15 @@ void moe_combine_ep2_fp16(const uint16_t* out_fp16, const float* w, const int32_
 // (row r at r * width / 32 blocks of 36 bytes: an fp16 scale and sum, 32 int8).
 
 /// Mixes, then norms: output j is the mix of `st` scored by query j (queries + j * kWidth), or the last state as it is
-/// when `queries` is null; then its RMS norm with norm[j] (eps) rounded to q8_1 at q8[j] (skipped when q8[j] is null),
-/// and normed rows in fp32 at norm_out_arr[j] when set (or output 0 at norm_out when set). With `mix_out` set the mixes
-/// are written there instead (output j's row r at mix_out + j * out_stride + r * kWidth) and nothing is normed.
+/// when `queries` is null; then its RMS norm with norm[j] (eps) rounded to q8_1 at q8[j], and output 0's
+/// normed rows in fp32 at norm_out when set. With `mix_out` set the mixes are written there instead (output j's row r at
+/// mix_out + j * out_stride + r * kWidth) and nothing is normed.
 struct MixNorm {
     MixStates st;
     const float* queries = nullptr;
     const float* norm[3] = {};
     void* q8[3] = {};
     float* norm_out = nullptr;
-    float* norm_out_arr[3] = {};
     float eps = 1e-6f;
     float* mix_out = nullptr;
     int64_t out_stride = 0;
@@ -378,44 +307,10 @@ struct MixNorm {
 /// n_out: 1 to 3, or any number with mix_out (the messages of a whole pass).
 void mix_norm(const MixNorm& a, int n_out, int rows, void* stream);
 
-/// Parameters for fusing 128-expert router GEMV + Top-K + EP1/EP2 LPT MoE planner into decode glue kernels (HIP).
-/// `done_cnt` must point to at least 2 zero-initialized `int32_t` words (`[0]` router arrival, `[1]` `nrm_ready`
-/// arrival; both are self-resetting for hipGraph replay safety).
-struct RouterFuseArgs {
-    const float* gate = nullptr;                 ///< [128][2304] router weight matrix (F32)
-    const float* bias = nullptr;                 ///< [128] optional router bias (F32)
-    int k = 8;                                   ///< top-k experts per token (<= 16)
-    float weight_scale = 1.f;                    ///< expert routing weight scale
-    const unsigned long long* blobs = nullptr;   ///< [128] expert device blob pointers
-    int rank = -1;                               ///< -1: 1-GPU (EP1); 0 or 1: TP2 replicated-balanced EP2
-    float* logits = nullptr;                     ///< [rows][128] scratch logits
-    int32_t* ids = nullptr;                      ///< [rows][k] output selected expert ids
-    float* rw = nullptr;                         ///< [rows][k] output normalized weights
-    unsigned long long* ptr = nullptr;           ///< [rows*k] grouped plan expert pointers
-    int32_t* start = nullptr;                    ///< [rows*k + 2] grouped plan offsets
-    int32_t* n_groups = nullptr;                 ///< [1] grouped plan group count
-    int32_t* dst = nullptr;                      ///< [rows*k] grouped plan entry -> pair idx
-    int32_t* tok = nullptr;                      ///< [rows*k] grouped plan entry -> token idx
-    uint32_t* owner_mask = nullptr;              ///< [16] optional EP2 512-bit owner mask
-    int32_t* done_cnt = nullptr;                 ///< [2] zero-init CTA arrival counters (self-resetting)
-    uint32_t* tally = nullptr;                   ///< [128] optional expert lookup tally
-    unsigned long long* rec_blobs = nullptr;     ///< optional read-ahead blobs
-    int32_t* rec_n = nullptr;                    ///< optional read-ahead count
-    int bias_pct = 0;                            ///< EP2 LPT bias % (<= 0 -> read BASALT_EP2_BIAS_PCT)
-    float moe_tail_tau = 0.0f;                   ///< Opt-in MoE tail skip threshold (rank >= moe_tail_rank, w[r] < tau * w[0]; 0=off)
-    int moe_tail_rank = 5;                       ///< Minimum 0-based rank eligible for tail/singleton pruning (1..k, default 5)
-    float moe_singleton_tau = 0.0f;              ///< Opt-in singleton-only MoE pruning threshold (rows >= 2, cnt==1, rank >= moe_tail_rank; 0=off)
-    const uint16_t* gate_bf16 = nullptr;         ///< Optional BF16 shadow router weight [128][2304]
-};
-
 /// Up to kMaxStreams loop controllers over the same rows: stream s blends dest[s] with msg[s] (rows at r * kWidth),
 /// out = (1 - tanh f) dest + tanh g msg with [g | f] = up_s . (down_s . [rms(dest) | rms(msg)]), then norms the blend with
-/// norm[s] (eps) into q8_1 at q8[s] (skipped when q8[s] is null) and fp32 at norm_out_arr[s] (or stream 0 at norm_out) when
-/// set. down_s is BF16 [rank][2 kWidth], up_s BF16 [2 kWidth][rank] (the gain rows, then the forget rows). `scratch`:
-/// ctrl_scratch_floats. When `fuse_mix` is true, Stage 0 computes `mix_in` (`mix_n_in` inputs: 1 for SWA shared dest or
-/// `streams` for Full per-stream dest, writing `mix_in.mix_out` with `mix_in.out_stride`) inline before Stage 1.
-/// When `fuse_router` is true (with `streams == 1` on HIP), Stage 4 runs the fused 128-expert router + EP1/EP2 planner
-/// directly on GL2-hot `norm_out` without a separate kernel launch.
+/// norm[s] (eps) into q8_1 at q8[s]; stream 0's normed rows also in fp32 at norm_out when set. down_s is BF16
+/// [rank][2 kWidth], up_s BF16 [2 kWidth][rank] (the gain rows, then the forget rows). `scratch`: ctrl_scratch_floats.
 struct CtrlArgs {
     const float* dest[kMaxStreams] = {};
     const float* msg[kMaxStreams] = {};
@@ -426,15 +321,9 @@ struct CtrlArgs {
     void* xh = nullptr;                ///< set: stream 0's normed rows go here in the experts' layout instead of q8[0]
     bool xh_bf16 = false;
     float* norm_out = nullptr;
-    float* norm_out_arr[kMaxStreams] = {};
     float* scratch = nullptr;
     int rank = 0;
     float eps = 1e-6f;
-    MixNorm mix_in = {};
-    int mix_n_in = 0;
-    bool fuse_mix = false;
-    RouterFuseArgs router = {};
-    bool fuse_router = false;
 };
 size_t ctrl_scratch_floats(int rank);
 void controllers(const CtrlArgs& a, int streams, int rows, void* stream);
@@ -442,40 +331,10 @@ void controllers(const CtrlArgs& a, int streams, int rows, void* stream);
 /// attn_prepare for a decode window: a block per row and key/value head.
 void decode_prepare(const AttnPrep& a, int rows, void* stream);
 
-#if defined(BASALT_HIP)
-/// Multi-slot batched attention preparation descriptor (up to `kDecodeRows` total rows).
-struct BatchAttnPrep {
-    AttnPrep base;
-    float* k_ring[kDecodeRows] = {};
-    float* v_ring[kDecodeRows] = {};
-    void* k_cache[kDecodeRows] = {};
-    void* v_cache[kDecodeRows] = {};
-    int64_t cap[kDecodeRows] = {};
-    uint8_t slot_off[kDecodeRows] = {};
-    uint8_t slot_of[kDecodeRows] = {};
-    uint8_t row_in_slot[kDecodeRows] = {};
-};
-/// Batched `decode_prepare` across multiple slots in one kernel launch.
-void decode_prepare_batch(const BatchAttnPrep& bp, int total_rows, void* stream);
-
-/// Multi-slot batched decode attention descriptor (`n_slots` slots packed into `total_rows <= kDecodeRows`).
-struct BatchAttnArgs {
-    AttnArgs base;
-    const void* k_cache[kDecodeRows] = {};
-    const void* v_cache[kDecodeRows] = {};
-    int64_t cap[kDecodeRows] = {};
-    int64_t max_keys[kDecodeRows] = {};
-    uint8_t slot_off[kDecodeRows] = {};
-    uint8_t slot_rows[kDecodeRows] = {};
-    int n_slots = 0;
-};
-/// Batched `attention_decode` across `ba.n_slots` (single fused 3D launch when co-resident, else per-slot fallback).
-void attention_decode_batch(const BatchAttnArgs& ba, int total_rows, void* scratch, float* out, void* stream);
-#endif
-
 /// A decode window's attention from its projections: decode_prepare(pa) then attention_decode(a) into a.q8 (which must be
 /// set; a's q, r and sink are pa's outputs), the same bits. A window of up to 3 rows whose keys split in at most 8 slices
-/// (max_keys up to 1024) runs as one kernel: a cluster of blocks a row and key/value head prepares, attends and merges.
+/// (max_keys up to 1024) runs as one kernel: a cluster of blocks a row and key/value head prepares, attends and merges. A
+/// batch window (pa.seg and a.seg set alike) keeps the two calls.
 void attention_window(const AttnPrep& pa, const AttnArgs& a, int rows, int64_t max_keys, void* scratch, void* stream);
 
 /// After the attention's output projection: its convolution over `o` (the ring for the positions before the window) plus
@@ -495,19 +354,13 @@ struct PostAttn {
     const float* query = nullptr;
     const float* norm = nullptr;
     float eps = 1e-6f;
-    void* q8 = nullptr;
     void* xh = nullptr;
     bool xh_bf16 = false;              ///< expert_input's type for the layer
     float* norm_out = nullptr;
     float* mix_out = nullptr;
+    Segments seg;                      ///< a batch window's: each segment's ring (a_ring)
 };
 void post_attn(const PostAttn& a, int rows, void* stream);
-#if defined(BASALT_HIP)
-/// Single-GPU fused 64-CTA `post_attn` + 128-expert router + EP1 `moe_plan` (`a.mix_out` must be null, `a.norm_out` set).
-/// CTAs `0..rows-1` compute `post_attn` + `a.norm_out` (SCOPE_AGENT) + optional `a.q8`, while CTAs `rows..63` preload
-/// their 2 router rows into VGPRs; then all 64 CTAs compute router logits + last-CTA Top-K / EP1 plan.
-void post_attn_router_hip(const PostAttn& a, const RouterFuseArgs& r, int rows, void* stream);
-#endif
 
 /// The experts' sum of each row (w[r][slot] * rows[r * k + slot], an fma chain in slot order), its convolution (the ring
 /// for the positions before the window) plus `resid` into `out`: the finish experts_down runs as its rows come in.
@@ -521,19 +374,10 @@ struct MoeFinish {
     const float* resid = nullptr;
     float* out = nullptr;
     float* tap = nullptr;              ///< set: the output rows also here (the drafter's copy of the next visit's input)
+    Segments seg;                      ///< a batch window's: each segment's ring (m_ring)
 };
-void moe_finish(const MoeFinish& a, int rows, void* stream);
-#if defined(BASALT_HIP)
-/// Single-GPU fused `moe_finish(mf)` + next-visit `mix_norm(mn)` (1 block/row, 768 threads).
-/// Any `mn.st.s[i]` matching `mf.out` reads the in-register `moe_finish` output directly (also written to `mf.out`/`mf.tap`).
-/// Supports `n_out` in [1, 3] with `mn.q8[q]` and/or `mn.norm_out_arr[q]` (or `mn.norm_out` for q == 0), or `mn.mix_out`.
-void moe_finish_mix_norm_hip(const MoeFinish& mf, const MixNorm& mn, int n_out, int rows, void* stream);
-#endif
-/// Decode post-conv + residual after an external EP2 AllReduce has already produced `moe_full` [rows][kWidth].
-void moe_post_conv_decode(const float* moe_full, const int32_t* pos, const float* taps, float* ring, const float* resid,
-                          int rows, float* out, float* tap, void* stream);
 
-// ---- experts (kernels/experts.cu, CUDA-only) ---------------------------------------------------------------------------
+// ---- experts (kernels/experts.cu) ----------------------------------------------------------------------------------------
 //
 // A visit's routed experts on tensor cores: gate/up with the SwiGLU, then down, whose blocks also run the finish
 // (MoeFinish) of each segment once its rows are all in. The MLP input comes as expert_input rows: f16 when the layer's
@@ -542,7 +386,6 @@ void moe_post_conv_decode(const float* moe_full, const int32_t* pos, const float
 
 /// The activation rows' element type of a layer whose experts are `type`: true for bf16.
 constexpr bool expert_input_bf16(int type) { return type == 46; }
-#if !defined(BASALT_HIP)
 /// Bytes of the experts' scratch for `pairs` (row, slot) pairs: the down's input rows.
 size_t expert_h_bytes(int pairs, int64_t n_ff);
 /// Ints of the finish tickets (zeroed once; each call leaves them zero).
@@ -568,7 +411,6 @@ void experts_down(const ExpertCall& e, const MoeFinish& f, int rows, void* strea
 /// merge), then experts_finish runs the finish.
 void experts_down_rows(const ExpertCall& e, const MoeFinish& f, int rows, void* stream);
 void experts_finish(const ExpertCall& e, const MoeFinish& f, int rows, void* stream);
-#endif
 
 // ---- head --------------------------------------------------------------------------------------------------------------
 

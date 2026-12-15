@@ -25,9 +25,7 @@
 
 #include <cuda_runtime.h>
 
-#include <array>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -37,10 +35,9 @@ namespace basalt::models::inkling2 {
 struct Dflash2Layer {
     void *wq = nullptr, *wk = nullptr, *wv = nullptr, *wo = nullptr;          ///< NVFP4 planes (commit & block wgemm)
     void *gate = nullptr, *up = nullptr, *down = nullptr;                      ///< NVFP4 planes (block wgemm)
-    void *wo_tp2 = nullptr, *down_tp2 = nullptr;                               ///< K-split NVFP4 planes for DEV0 TP2 layers
-    float* fp4_scale = nullptr;                                                ///< [9]: q, k, v, o, gate, up, down, conv_a, conv_f
+    float* fp4_scale = nullptr;                                                ///< [7]: q, k, v, o, gate, up, down
     void *wk_q8 = nullptr, *wv_q8 = nullptr;                                   ///< Q8_0 (prompt MMQ)
-    void *conv_a = nullptr, *conv_f = nullptr;                                 ///< NVFP4 or Q8 planes [576][2304]
+    void *conv_a = nullptr, *conv_f = nullptr;                                 ///< Q8 planes [576][2304]
     float *base_a = nullptr, *base_f = nullptr;                                ///< F32 [2][2][2304]
     float *attn_norm = nullptr, *post_norm = nullptr;                          ///< F32 [2304]
     float *q_norm = nullptr, *k_norm = nullptr;                                ///< F32 [128]
@@ -50,11 +47,6 @@ class Dflash2Weights {
 public:
     ~Dflash2Weights();
     model::Result finish(const void* head, const uint16_t* embedding, const float* embed_norm, float target_eps, void* stream);
-#if defined(BASALT_HIP)
-    model::Result init_peer(int dev0, int dev1);
-    bool peer_ready() const { return peer_dev_ >= 0 && peer_head_fp4_ != nullptr && peer_head_fp4_scale_ != nullptr; }
-    bool tp2_layers_ready() const { return peer_ready() && tp2_layers_ && peer_layer_.size() == (size_t) geo.n_layers; }
-#endif
     uint64_t bytes() const { return bytes_; }
 
     Dflash2Geometry geo;
@@ -65,11 +57,16 @@ public:
     void* fc_p = nullptr;                ///< [2304][9216] Q8 planes (Tensor Core wgemm decode/batch commit)
     float *hidden_norm = nullptr, *norm = nullptr, *mask = nullptr;
     uint16_t *sel_h = nullptr, *pred = nullptr, *succ = nullptr;
-    void* head_fp4 = nullptr;            ///< NVFP4 planes [head_fp4_rows][2304] (padded to 128-row tiles, zero past n_vocab)
+    void* head_fp4 = nullptr;            ///< the drafter's NVFP4 head planes [head_rows][2304], rows past head_cols zero
     float* head_fp4_scale = nullptr;
-    int head_fp4_rows = 0;               ///< n_vocab rounded up to whole 128-row tiles
-    bool conv_fp4 = false;               ///< true when conv_a/conv_f are converted to NVFP4 planes
-    const void* head = nullptr;          ///< target's Q8 head (exact rescoring of top candidates)
+    int64_t head_rows = 0;               ///< head_cols rounded up to whole 128-row tiles
+    int head_cols = 0;                   ///< the head's scored columns: n_vocab, or the shortlist's size (--draft-vocab)
+    int32_t* head_map = nullptr;         ///< with a shortlist: column -> token id [head_cols] (device), else null
+    std::vector<int32_t> head_ids;       ///< the shortlist's token ids in column order (host), empty without one
+    int32_t* col_of = nullptr;           ///< with a shortlist: token -> its row in `pred`/`succ` [n_vocab] or -1 (device)
+    const uint16_t* pred_all = nullptr;  ///< with a shortlist: the whole selector tables in mapped host memory (device
+    const uint16_t* succ_all = nullptr;  ///< pointers), read for a token the shortlist does not hold
+    const void* head = nullptr;          ///< target's Q8 head (q8_planes at runtime after InklingModel::finish)
     const uint16_t* embedding = nullptr; ///< target's BF16 embedding rows (mapped host memory)
     const float* embed_norm = nullptr;   ///< target's F32 embedding RMSNorm weights
 
@@ -80,54 +77,32 @@ public:
         int32_t* ring_bounds = nullptr;  ///< {0, ring_cells}
         float *x = nullptr, *xn = nullptr, *z = nullptr, *dyn = nullptr;
         float *q = nullptr, *qr = nullptr, *attn = nullptr, *att_scr = nullptr;
-        void *act_a = nullptr, *act_conv = nullptr, *act_q = nullptr, *act_h = nullptr;
+        void *act_a = nullptr, *act_q = nullptr, *act_h = nullptr;
         basalt::kernels::wgemm::Workspace ws;
         float *logits = nullptr, *g = nullptr, *tail_lse = nullptr;
         void *hq = nullptr, *top_scr = nullptr;
         int32_t* cand = nullptr;
+        float *hd = nullptr, *head_gs = nullptr;   ///< with a shortlist: the normed draft rows (fp32) and their NVFP4 scales
+        void* head_act = nullptr;                  ///< with a shortlist: the draft rows as NVFP4 activations
     };
     const SharedScratch* ensure_shared_scratch(std::string& err) const;
 
 private:
     mutable SharedScratch shared_scr_;
-#if defined(BASALT_HIP)
-    struct PeerScratch {
-        void* act_unc = nullptr;
-        void* act_cached = nullptr;
-        float* logits = nullptr;
-        basalt::kernels::wgemm::Workspace ws;
-        int64_t att_cells = 0;
-        float *x = nullptr, *xn = nullptr, *z = nullptr, *dyn = nullptr;
-        float *q = nullptr, *kb = nullptr, *vb = nullptr, *qr = nullptr, *att_scr = nullptr;
-        void *act_a = nullptr, *act_conv = nullptr, *act_q = nullptr, *act_h = nullptr;
-    };
-    int peer_dev_ = -1;
-    int head_split_ = 0;
-    int head_chunks0_ = 0;
-    int head_total_chunks_ = 0;
-    int head_vocab1_ = 0;
-    int head_fp4_rows1_ = 0;
-    void* peer_head_fp4_ = nullptr;
-    float* peer_head_fp4_scale_ = nullptr;
-    bool tp2_layers_ = false;
-    std::vector<Dflash2Layer> peer_layer_;
-    const uint16_t* peer_embedding_ = nullptr;
-    float *peer_mask_ = nullptr, *peer_embed_norm_ = nullptr, *peer_norm_ = nullptr;
-    mutable PeerScratch peer_scr_;
-    std::vector<void*> unc_allocs_;
-    std::vector<void*> peer_allocs_;
-    std::vector<void*> peer_unc_allocs_;
-#endif
     friend class Dflash2Hook;
-    friend class Dflash2Batch;
     friend model::Result dflash2_plan(const Pack&, core::LoadPlan&, int, int, std::unique_ptr<Dflash2Weights>&);
     void* dev(size_t bytes, bool& ok);
     std::vector<void*> allocs_;
+    std::vector<void*> host_allocs_;     ///< pinned host buffers (the whole selector tables with a shortlist)
+    uint16_t *pred_host_ = nullptr, *succ_host_ = nullptr;
     uint64_t bytes_ = 0;
     bool finished_ = false;
 };
 
 model::Result dflash2_plan(const Pack& pack, core::LoadPlan& reads, int file, int device, std::unique_ptr<Dflash2Weights>& out);
+/// --draft-vocab FILE | none: the token shortlist the drafter's head and selector keep (most used first); unset = the
+/// engine's data/draft-vocab/inkling2-dflash2.txt when it ships one.
+std::string& dflash2_vocab_file();
 uint64_t dflash2_session_bytes(const Pack& pack);
 /// The KV pool bytes one session's rings back for `positions` positions (granules of `gran`).
 uint64_t dflash2_pool_bytes(const Pack& pack, int64_t positions, uint64_t gran);
@@ -138,19 +113,7 @@ class Dflash2Hook {
 public:
     ~Dflash2Hook();
     bool init(const Dflash2Weights* w, const Geometry& g, int64_t context, int tap_rows, float* tap, std::string& err);
-#if defined(BASALT_HIP)
-    bool attach_peer(int dev0, int peer_dev, void* peer_stream, std::string& err);
-    void set_peer_launcher(DsparkHook::PeerLaunchFn fn, void* ctx) {
-        peer_launcher_ = fn;
-        peer_launcher_ctx_ = ctx;
-    }
-    bool peer_ready() const {
-        return dev0_ >= 0 && peer_dev_ >= 0 && peer_stream_ != nullptr && w_ != nullptr && w_->peer_ready();
-    }
-    bool tp2_layers_ready() const { return peer_ready() && tp2_layers_ && w_->tp2_layers_ready(); }
-#endif
     bool on() const { return w_ != nullptr; }
-    const Dflash2Weights* weights() const { return w_; }
     int slot_of_visit(int visit) const;
     float* tap(int slot) const { return tap_ + (size_t) slot * tap_rows_ * kWidth; }
     float* tap_base() const { return tap_; }
@@ -161,9 +124,7 @@ public:
     }
     void commit(const int32_t* pos_d, int rows, void* stream, int row0 = 0);
     void commit_prompt(const int32_t* pos_d, int rows, basalt::prefill::mmq::Context& mmq,
-                       const DsparkHook::PromptScratch& s, void* stream, int64_t pos0 = 0, int64_t prompt_end = 0);
-    void commit_prompt_window(const int32_t* pos_d, int64_t pos0, int rows, int row0, int64_t prompt_end, void* stream);
-    int64_t ring_capacity() const { return w_ ? cache_[0].cap : 0; }
+                       const DsparkHook::PromptScratch& s, void* stream);
     void note(int64_t pos0, int rows);
     model::Result draft_begin(int32_t anchor, int64_t pos, int n, void* stream);
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, void* stream);
@@ -192,14 +153,8 @@ private:
         int64_t cap = 0;
     };
     void* dev(size_t bytes, bool& ok);
-    void stage(int k, int n, void* stream, bool use_peer = false, bool use_tp2 = false);
-#if defined(BASALT_HIP)
-    void stage_peer_head(int n, void* peer_stream);
-    void stage_peer_tp2(int n, void* peer_stream, bool block_win = false, int64_t pos = 0, int64_t win = 0);
-    void sync_peer_kv(void* stream);
-#endif
+    void stage(int k, int n, void* stream);
     bool stage_graph(int k, int n, void* stream);
-    bool full_graph(int n, void* stream);
 
     const Dflash2Weights* w_ = nullptr;
     std::vector<void*> allocs_, pinned_;
@@ -218,29 +173,6 @@ private:
     float *conf_h_ = nullptr, *conf_d_ = nullptr;
     cudaGraphExec_t g_stage_[kDf2MaxLayers] = {};
     cudaGraphExec_t g_head_[kDf2Block] = {};
-    cudaGraphExec_t g_full_[kDf2Block] = {};
-#if defined(BASALT_HIP)
-    int dev0_ = 0, peer_dev_ = -1;
-    void* peer_stream_ = nullptr;
-    DsparkHook::PeerLaunchFn peer_launcher_ = nullptr;
-    void* peer_launcher_ctx_ = nullptr;
-    uint32_t *flag_0to1_ = nullptr, *flag_1to0_ = nullptr;
-    uint32_t *seq_0_sig_ = nullptr, *seq_0_wait_ = nullptr;
-    uint32_t *seq_1_sig_ = nullptr, *seq_1_wait_ = nullptr;
-    bool tp2_layers_ = false;
-    bool peer_kv_dirty_ = false;
-    std::vector<Cache> dev0_tp2_cache_, peer_cache_;
-    int32_t* peer_meta_d_ = nullptr;
-    void* kv_evt_ = nullptr;
-    float* ar_z_unc_0_[4] = {};
-    float* ar_z_unc_1_[4] = {};
-    uint32_t *ar_flag_0to1_ = nullptr, *ar_flag_1to0_ = nullptr;
-    uint32_t *ar_seq_0_sig_ = nullptr, *ar_seq_0_wait_ = nullptr;
-    uint32_t *ar_seq_1_sig_ = nullptr, *ar_seq_1_wait_ = nullptr;
-    cudaGraphExec_t g_peer_head_[kDf2Block] = {};
-    cudaGraphExec_t g_peer_full_[kDf2Block] = {};
-    std::vector<void*> unc_allocs_, peer_allocs_, peer_unc_allocs_;
-#endif
     bool graphs_ = true;
 
     int64_t lo_ = 0, hi_ = 0;
@@ -251,9 +183,6 @@ private:
 
 class Dflash2Batch {
 public:
-    static constexpr int kChunkSlots = 8;
-    static constexpr int kHeadDrafts = 4;
-    static constexpr int kMaxHeadRows = basalt::kernels::kWindowSegsMax * kHeadDrafts;
     ~Dflash2Batch();
     bool init(const Dflash2Weights* w, int max_sessions, int max_rows, int tap_rows, float* tap, std::string& err);
     bool on() const { return w_ != nullptr; }
@@ -275,53 +204,22 @@ private:
     void *c_tap_bf16_ = nullptr, *c_act_ = nullptr;
     float *c_raw_ = nullptr, *c_kb_ = nullptr, *c_vb_ = nullptr;
 
-    // block scratch for every slot's whole block (up to 64 slots); head takes up to kHeadDrafts rows/slot/pass
-    static constexpr size_t kMaxBatchGraphs = 64;
-    struct BatchGraphKey {
-        int B = 0, n_max = 0;
-        bool use_peer = false;
-        std::array<uintptr_t, basalt::kernels::kWindowSegsMax> hooks{};
-        bool operator<(const BatchGraphKey& o) const {
-            return std::tie(B, n_max, use_peer, hooks) < std::tie(o.B, o.n_max, o.use_peer, o.hooks);
-        }
-    };
-    void stage_pass(int B, int n_max, Dflash2Hook* const* act, const int64_t* act_pos, Dflash2Hook* peer_hk,
-                    bool use_peer, bool for_graph, void* stream);
-#if defined(BASALT_HIP)
-    void stage_peer_head(int d_rows, Dflash2Hook* peer_hk, void* peer_stream);
-#endif
-    bool pass_graph(int B, int n_max, Dflash2Hook* const* act, const int64_t* act_pos, Dflash2Hook* peer_hk,
-                    bool use_peer, void* stream);
-
+    // block scratch for every slot's whole block; the head takes up to kHeadDrafts draft rows a slot a pass
+    static constexpr int kHeadDrafts = 4;
     float *x_ = nullptr, *xn_ = nullptr, *z_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *kb_ = nullptr, *vb_ = nullptr;
     float *qr_ = nullptr, *attn_ = nullptr, *att_scr_ = nullptr;
-    void *act_a_ = nullptr, *act_conv_ = nullptr, *act_q_ = nullptr, *act_h_ = nullptr;
-#if !defined(BASALT_HIP)
+    void *act_a_ = nullptr, *act_h_ = nullptr;
     void* a4_ = nullptr;                            // a draft pass's rows as FP4 activation planes
     float *gs4_ = nullptr, *amax4_ = nullptr;       // their token scales; the SwiGLU rows' largest values
-#endif
     basalt::kernels::wgemm::Workspace ws_;
     float *logits_ = nullptr, *g_ = nullptr, *tail_lse_ = nullptr;
-#if !defined(BASALT_HIP)
     float *hd_ = nullptr, *head_gs_ = nullptr;   // the head's normed draft rows and their FP4 token scales
-    void* head_act_ = nullptr;
-#endif
-    void *hq_ = nullptr, *top_scr_ = nullptr;
+    void *hq_ = nullptr, *top_scr_ = nullptr, *head_act_ = nullptr;
     int32_t *cand_ = nullptr, *meta_d_ = nullptr, *meta_h_ = nullptr;
     int32_t *ids_d_ = nullptr, *ids_h_ = nullptr;
     float *conf_d_ = nullptr, *conf_h_ = nullptr;
     void* sync_stream_ = nullptr;
     bool synced_ = true;
-    bool graphs_ = true;
-    std::map<BatchGraphKey, cudaGraphExec_t> g_batch_;
-    std::vector<BatchGraphKey> g_batch_order_;
-#if defined(BASALT_HIP)
-    std::vector<void*> unc_allocs_;
-    cudaGraphExec_t g_peer_head_[kMaxHeadRows + 1] = {};
-    int peer_dev_sync_ = -1;
-    int dev0_sync_ = 0;
-    void* peer_stream_sync_ = nullptr;
-#endif
 };
 
 }  // namespace basalt::models::inkling2

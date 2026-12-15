@@ -53,7 +53,7 @@ int run(DraftPolicy& p, float stated, float q, int rounds, double (*c)(int)) {
 }
 }  // namespace
 
-int main() {
+int run_draft_policy_test() {
     std::printf("draft_policy_test\n");
     {
         DraftPolicy p(6);
@@ -218,57 +218,35 @@ int main() {
         }
         check(same, "untimed: the picks do not depend on the round times");
     }
-    {   // lookup_beats_single: strong long matches beat 1-token decode; rejected matches stop beating it
-        DraftPolicy p(8);
-        check(p.lookup_beats_single(7, 8) && p.lookup_rate(8) >= 0.85,
-              "lookup_beats_single: prior long match beats 1-token decode");
-        for (int i = 0; i < 40; ++i) p.observe(true, 8, 0, 8, cost(8));
-        check(p.lookup_rate(8) < 0.85 && !p.lookup_beats_single(7, 8),
-              "lookup_beats_single: rejected matches drop below 0.85 and stop beating 1-token decode");
+    {   // resident vs spilled prior: on-card placement flattens unmeasured row cost; spilled matches the CPU-spilled shape
+        DraftPolicy def(DraftPolicy::kMaxT), res(DraftPolicy::kMaxT, 0.03, true, 0.0);
+        DraftPolicy spilled(DraftPolicy::kMaxT, 0.03, true, 0.45);
+        bool exact = true;
+        for (int t = 1; t <= DraftPolicy::kMaxT; ++t) exact = exact && def.cost_ms(t) == spilled.cost_ms(t);
+        check(exact, "spill prior: spilled off-card share matches the CPU-spilled shape");
+        check(res.cost_ms(1) == def.cost_ms(1) && res.cost_ms(8) < spilled.cost_ms(8),
+              "spill prior: on-card placement has a flatter unmeasured row cost than spilled");
+        const float block[4] = {0.78f, 0.50f, 0.81f, 0.97f};
+        check(res.window(block, 4) > spilled.window(block, 4),
+              "spill prior: non-monotonic block drafts take a wider window when resident");
+        const int learned = run(res, 0.6f, 0.6f, 300, ds_cost);
+        check(learned <= 3, "spill prior: measured round times still govern once observed");
     }
-    {   // position-group and regime separation: pos>=2 high acceptance does not inflate pos=0; stochastic regime does not pollute greedy
-        DraftPolicy p(8);
-        const float ch[5] = {0.92f, 0.92f, 0.92f, 0.92f, 0.92f};
-        for (int i = 0; i < 60; ++i) {
-            p.observe_window(ch, 5, (i % 2 == 0) ? 0 : 4, ds_cost(5));
+    {
+        // observe_cost calibrates window cost ratios without altering drafter confidence bins.
+        DraftPolicy p(16, 0.03, true, 0.0), cold(16, 0.03, true, 0.0);
+        const double q0 = p.chance_rate(0.05f);
+        cold.observe_cost(1, 12.0);
+        p.observe_cost(1, 12.0);
+        for (int i = 0; i < 24; ++i) {
+            p.observe_cost(1, 12.0);
+            p.observe_cost(3, 12.4);
+            p.observe_cost(8, 13.1);
         }
-        check(p.chance_rate(0.92f, 2) > p.chance_rate(0.92f, 0) + 0.15,
-              "position groups: pos>=2 streak learns higher rate than pos=0");
-        p.set_regime(2);
-        for (int i = 0; i < 40; ++i) p.observe_window(ch, 3, 0, ds_cost(3));
-        const double r_stoch = p.chance_rate(0.92f, 0);
-        p.set_regime(0);
-        const double r_greedy = p.chance_rate(0.92f, 0);
-        check(r_greedy > r_stoch + 0.25, "regimes: stochastic rejections do not pollute greedy regime");
-    }
-    {   // DFlash 2 verify+draft curve (T=1 ~8.2ms -> T=8 ~15.4ms): unmeasured T=1 stays calibrated and non-greedy prose picks T>=2
-        auto df2_cost = [](int t) {
-            static constexpr double c[9] = {0.0, 8.23, 9.45, 10.47, 11.38, 12.58, 13.52, 14.30, 15.35};
-            return c[t];
-        };
-        DraftPolicy p(8);
-        p.set_regime(0);
-        const float struct_ch[7] = {0.97f, 0.97f, 0.97f, 0.97f, 0.97f, 0.97f, 0.97f};
-        for (int i = 0; i < 100; ++i) {
-            const int t = p.window(struct_ch, 7);
-            p.observe_window(struct_ch, t, t - 1, df2_cost(t));
-        }
-        p.set_regime(1);
-        const float prose_ch[7] = {0.62f, 0.48f, 0.42f, 0.36f, 0.32f, 0.28f, 0.25f};
-        std::mt19937 rng(42);
-        std::uniform_real_distribution<float> u(0.0f, 1.0f);
-        const float true_q[7] = {0.48f, 0.36f, 0.30f, 0.25f, 0.22f, 0.20f, 0.18f};
-        int t1_count = 0, ge2_count = 0;
-        for (int i = 0; i < 150; ++i) {
-            const int t = p.window(prose_ch, 7);
-            if (t == 1) ++t1_count;
-            else ++ge2_count;
-            int a = 0;
-            while (a < t - 1 && u(rng) < true_q[a]) ++a;
-            p.observe_window(prose_ch, t, a, df2_cost(t));
-        }
-        check(p.cost_ms(1) > 7.5 && p.cost_ms(1) < 9.2, "dflash2: unmeasured T=1 cost stays close to 8.2ms");
-        check(ge2_count > 130 && t1_count < 15, "dflash2: non-greedy medium-temp prose keeps speculative windows T>=2");
+        check(p.cost_ms(8) / p.cost_ms(1) < cold.cost_ms(8) / cold.cost_ms(1) &&
+                  p.cost_ms(8) < p.cost_ms(1) * 1.25,
+              "observe_cost: learns flat resident cost curve across early windows");
+        check(p.chance_rate(0.05f) == q0, "observe_cost: leaves drafter confidence bins untouched");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

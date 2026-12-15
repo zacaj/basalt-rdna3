@@ -1,0 +1,734 @@
+[33mdiff --git a/src/kernels/cuda/dense_ops.cu b/src/kernels/cuda/dense_ops.cu[m
+[33mindex 5c7454d81..6b4363733 100644[m
+[33m--- a/src/kernels/cuda/dense_ops.cu[m
+[33m+++ b/src/kernels/cuda/dense_ops.cu[m
+[35m@@ -1,11 +1,14 @@[m
+ // src/kernels/cuda/dense_ops.cu - see include/basalt/kernels/dense_ops.hpp.[m
+[32m+[m[32m#include "basalt/kernels/bf16_bits.hpp"[m
+ #include "basalt/kernels/dense_ops.hpp"[m
+ #include "basalt/kernels/gqa_attn.hpp"[m
+ #include "basalt/kernels/kv_fp4.cuh"[m
+ #include "basalt/kernels/pdl.hpp"[m
+ #include "philox.cuh"[m
+ [m
+[32m+[m[32m#if !defined(__HIP_PLATFORM_AMD__)[m
+ #include <cooperative_groups.h>[m
+[32m+[m[32m#endif[m
+ #include <cuda_bf16.h>[m
+ #include <cuda_fp16.h>[m
+ #include <cuda_fp8.h>[m
+[35m@@ -13,6 +16,7 @@[m
+ [m
+ #include <cmath>[m
+ #include <cstdlib>[m
+[32m+[m[32m#include <stdexcept>[m
+ #include "basalt/log.hpp"[m
+ [m
+ namespace basalt::kernels {[m
+[35m@@ -33,6 +37,14 @@[m [m__device__ __forceinline__ float warp_sum(float v) {[m
+     return v;[m
+ }[m
+ [m
+[32m+[m[32m__device__ __forceinline__ void lds_barrier() {[m
+[32m+[m[32m#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)[m
+[32m+[m[32m    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait 0xffff" ::: "memory");[m
+[32m+[m[32m#else[m
+[32m+[m[32m    __syncthreads();[m
+[32m+[m[32m#endif[m
+[32m+[m[32m}[m
+[32m+[m
+ // sum over the block (blockDim.x a multiple of 32, at most 1024); every thread gets the total[m
+ __device__ __forceinline__ float block_sum(float v, float* red) {[m
+     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;[m
+[35m@@ -112,6 +124,7 @@[m [m__global__ void swiglu_scaled_kernel(const float* g, const float* u, const float[m
+ // y[t][n] = sum_k x[t][k] w[n][k], x fp32, w BF16, on tf32 tensor cores (mma m16n8k8): a warp per 16 rows x 48 outputs.[m
+ // x is split into two tf32 terms (hi + lo: about fp32's precision; BF16 weights are exact in tf32), fp32 accumulation.  In each 8-value step thread c's k-slots c and[m
+ // c + 4 take values 2c and 2c + 1, so its loads are contiguous pairs (the sum is the same dot product).[m
+[32m+[m[32m#if !defined(__HIP_PLATFORM_AMD__)[m
+ constexpr int RD_T = 16, RD_N = 48;[m
+ __device__ __forceinline__ unsigned tf32_of(float f) {[m
+     unsigned r;[m
+[35m@@ -222,6 +235,558 @@[m [m__global__ void __launch_bounds__(32 * RT_W) bf16_rows_dot_tiles_kernel(const fl[m
+         if (t < T && n < N) y[t * N + n] = acc[i];[m
+     }[m
+ }[m
+[32m+[m[32m#else[m
+[32m+[m[32m__global__ void __launch_bounds__(128) bf16_rows_dot_hip_kernel(const float* __restrict__ x,[m
+[32m+[m[32m                                                                 const uint16_t* __restrict__ w,[m
+[32m+[m[32m                                                                 float* __restrict__ y, int64_t T, int64_t N,[m
+[32m+[m[32m                                                                 int64_t K) {[m
+[32m+[m[32m    const int warp = (int) (threadIdx.x >> 5);[m
+[32m+[m[32m    const int lane = (int) (threadIdx.x & 31);[m
+[32m+[m[32m    const int64_t t = (int64_t) blockIdx.x;[m
+[32m+[m[32m    const int64_t n = (int64_t) blockIdx.y * 4 + warp;[m
+[32m+[m[32m    if (t >= T || n >= N) return;[m
+[32m+[m[32m    const float* xr = x + t * K;[m
+[32m+[m[32m    const uint16_t* wr = w + n * K;[m
+[32m+[m[32m    float acc = 0.0f;[m
+[32m+[m[32m    for (int64_t k = lane; k < K; k += 32) {[m
+[32m+[m[32m        acc = fmaf(xr[k], __uint_as_float(static_cast<uint32_t>(wr[k]) << 16), acc);[m
+[32m+[m[32m    }[m
+[32m+[m[32m    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);[m
+[32m+[m[32m    if (lane == 0) y[t * N + n] = acc;[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32m__global__ void __launch_bounds__(128) bf16_rows_dot_wmma_gfx12_kernel(const float* __restrict__ x,[m
+[32m+[m[32m                                                                        const uint16_t* __restrict__ w,[m
+[32m+[m[32m                                                                        float* __restrict__ y, int64_t T, int64_t N,[m
+[32m+[m[32m                                                                        int64_t K) {[m
+[32m+[m[32m    using bf16x8_t = short __attribute__((ext_vector_type(8)));[m
+[32m+[m[32m    using f32x8_t = float __attribute__((ext_vector_type(8)));[m
+[32m+[m[32m    constexpr int BM = 32, BN = 64, BK = 64, LD = 72;[m
+[32m+[m[32m    __shared__ __align__(16) uint16_t sX_hi[BM][LD], sX_lo[BM][LD], sW[BN][LD];[m
+[32m+[m
+[32m+[m[32m    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;[m
+[32m+[m[32m    const int l16 = lane & 15, hi_l = lane >> 4;[m
+[32m+[m[32m    const int wm = warp >> 1, wn = warp & 1;[m
+[32m+[m[32m    const int64_t t0 = (int64_t) blockIdx.x * BM, n0 = (int64_t) blockIdx.y * BN;[m
+[32m+[m[32m    const bool fast_x = (((uintptr_t) x & 15u) == 0u) && ((K & 3) == 0);[m
+[32m+[m[32m    const bool fast_w = (((uintptr_t) w & 15u) == 0u) && ((K & 7) == 0);[m
+[32m+[m
+[32m+[m[32m    f32x8_t acc[2];[m
+[32m+[m[32m    acc[0] = f32x8_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};[m
+[32m+[m[32m    acc[1] = f32x8_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};[m
+[32m+[m
+[32m+[m[32m    for (int64_t k0 = 0; k0 < K; k0 += BK) {[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m        for (int c = 0; c < 4; ++c) {[m
+[32m+[m[32m            const int idx4 = c * 128 + tid;[m
+[32m+[m[32m            const int r = idx4 >> 4, col4 = (idx4 & 15) << 2;[m
+[32m+[m[32m            const int64_t gr = t0 + r, gk = k0 + col4;[m
+[32m+[m[32m            float xv[4] = {0.f, 0.f, 0.f, 0.f};[m
+[32m+[m[32m            if (fast_x && gr < T && gk + 4 <= K) {[m
+[32m+[m[32m                const float4 v4 = *reinterpret_cast<const float4*>(x + gr * K + gk);[m
+[32m+[m[32m                xv[0] = v4.x; xv[1] = v4.y; xv[2] = v4.z; xv[3] = v4.w;[m
+[32m+[m[32m            } else if (gr < T && gk < K) {[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m                for (int q = 0; q < 4; ++q)[m
+[32m+[m[32m                    if (gk + q < K) xv[q] = x[gr * K + gk + q];[m
+[32m+[m[32m            }[m
+[32m+[m[32m            uint16_t hq[4], lq[4];[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m            for (int q = 0; q < 4; ++q) {[m
+[32m+[m[32m                const uint16_t hb = bf16_from_f32(xv[q]);[m
+[32m+[m[32m                hq[q] = hb;[m
+[32m+[m[32m                lq[q] = bf16_from_f32(xv[q] - f32_from_bf16(hb));[m
+[32m+[m[32m            }[m
+[32m+[m[32m            *reinterpret_cast<uint2*>(&sX_hi[r][col4]) = *reinterpret_cast<const uint2*>(hq);[m
+[32m+[m[32m            *reinterpret_cast<uint2*>(&sX_lo[r][col4]) = *reinterpret_cast<const uint2*>(lq);[m
+[32m+[m[32m        }[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m        for (int c = 0; c < 4; ++c) {[m
+[32m+[m[32m            const int idx8 = c * 128 + tid;[m
+[32m+[m[32m            const int r = idx8 >> 3, col8 = (idx8 & 7) << 3;[m
+[32m+[m[32m            const int64_t gn = n0 + r, gk = k0 + col8;[m
+[32m+[m[32m            uint4 wv = make_uint4(0u, 0u, 0u, 0u);[m
+[32m+[m[32m            if (fast_w && gn < N && gk + 8 <= K) {[m
+[32m+[m[32m                wv = *reinterpret_cast<const uint4*>(w + gn * K + gk);[m
+[32m+[m[32m            } else if (gn < N && gk < K) {[m
+[32m+[m[32m                uint16_t wt[8] = {};[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m                for (int q = 0; q < 8; ++q)[m
+[32m+[m[32m                    if (gk + q < K) wt[q] = w[gn * K + gk + q];[m
+[32m+[m[32m                wv = *reinterpret_cast<const uint4*>(wt);[m
+[32m+[m[32m            }[m
+[32m+[m[32m            *reinterpret_cast<uint4*>(&sW[r][col8]) = wv;[m
+[32m+[m[32m        }[m
+[32m+[m[32m        __syncthreads();[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m        for (int ks = 0; ks < 4; ++ks) {[m
+[32m+[m[32m            const int k_off = ks * 16 + hi_l * 8;[m
+[32m+[m[32m            const uint4 va_lo = *reinterpret_cast<const uint4*>(&sX_lo[wm * 16 + l16][k_off]);[m
+[32m+[m[32m            const uint4 va_hi = *reinterpret_cast<const uint4*>(&sX_hi[wm * 16 + l16][k_off]);[m
+[32m+[m[32m            const bf16x8_t af_lo = __builtin_bit_cast(bf16x8_t, va_lo);[m
+[32m+[m[32m            const bf16x8_t af_hi = __builtin_bit_cast(bf16x8_t, va_hi);[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m            for (int in = 0; in < 2; ++in) {[m
+[32m+[m[32m                const uint4 vb = *reinterpret_cast<const uint4*>(&sW[wn * 32 + in * 16 + l16][k_off]);[m
+[32m+[m[32m                const bf16x8_t bf = __builtin_bit_cast(bf16x8_t, vb);[m
+[32m+[m[32m                acc[in] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af_lo, bf, acc[in]);[m
+[32m+[m[32m                acc[in] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af_hi, bf, acc[in]);[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m        __syncthreads();[m
+[32m+[m[32m    }[m
+[32m+[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m    for (int in = 0; in < 2; ++in) {[m
+[32m+[m[32m        const int64_t gn = n0 + wn * 32 + in * 16 + l16;[m
+[32m+[m[32m        if (gn < N) {[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m            for (int e = 0; e < 8; ++e) {[m
+[32m+[m[32m                const int64_t gm = t0 + wm * 16 + hi_l * 8 + e;[m
+[32m+[m[32m                if (gm < T) y[gm * N + gn] = acc[in][e];[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32m__global__ void __launch_bounds__(128) bf16_rows_dot_small_n_wmma_gfx12_kernel(const float* __restrict__ x,[m
+[32m+[m[32m                                                                                const uint16_t* __restrict__ w,[m
+[32m+[m[32m                                                                                float* __restrict__ y, int64_t T,[m
+[32m+[m[32m                                                                                int64_t N, int64_t K) {[m
+[32m+[m[32m    using bf16x8_t = short __attribute__((ext_vector_type(8)));[m
+[32m+[m[32m    using f32x8_t = float __attribute__((ext_vector_type(8)));[m
+[32m+[m[32m    constexpr int BM = 16, BN = 16, BK = 64, LD = 72;[m
+[32m+[m[32m    union Smem {[m
+[32m+[m[32m        struct {[m
+[32m+[m[32m            uint16_t x_hi[BM][LD];[m
+[32m+[m[32m            uint16_t x_lo[BM][LD];[m
+[32m+[m[32m            uint16_t w[BN][LD];[m
+[32m+[m[32m        } k;[m
+[32m+[m[32m        float out[4][BM][24];[m
+[32m+[m[32m    };[m
+[32m+[m[32m    __shared__ __align__(16) Smem sm;[m
+[32m+[m
+[32m+[m[32m    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;[m
+[32m+[m[32m    const int l16 = lane & 15, hi_l = lane >> 4;[m
+[32m+[m[32m    const int64_t t0 = (int64_t) blockIdx.x * BM, n0 = (int64_t) blockIdx.y * BN;[m
+[32m+[m[32m    const bool fast_x = (((uintptr_t) x & 15u) == 0u) && ((K & 3) == 0);[m
+[32m+[m[32m    const bool fast_w = (((uintptr_t) w & 15u) == 0u) && ((K & 7) == 0);[m
+[32m+[m
+[32m+[m[32m    f32x8_t acc{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};[m
+[32m+[m
+[32m+[m[32m    for (int64_t k0 = 0; k0 < K; k0 += BK) {[m
+[32m+[m[32m        // 16 * 64 / 4 = 256 float4s -> 128 threads x 2 chunks[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m        for (int c = 0; c < 2; ++c) {[m
+[32m+[m[32m            const int idx4 = c * 128 + tid;[m
+[32m+[m[32m            const int r = idx4 >> 4, col4 = (idx4 & 15) << 2;[m
+[32m+[m[32m            const int64_t gr = t0 + r, gk = k0 + col4;[m
+[32m+[m[32m            float xv[4] = {0.f, 0.f, 0.f, 0.f};[m
+[32m+[m[32m            if (fast_x && gr < T && gk + 4 <= K) {[m
+[32m+[m[32m                const float4 v4 = *reinterpret_cast<const float4*>(x + gr * K + gk);[m
+[32m+[m[32m                xv[0] = v4.x; xv[1] = v4.y; xv[2] = v4.z; xv[3] = v4.w;[m
+[32m+[m[32m            } else if (gr < T && gk < K) {[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m                for (int q = 0; q < 4; ++q)[m
+[32m+[m[32m                    if (gk + q < K) xv[q] = x[gr * K + gk + q];[m
+[32m+[m[32m            }[m
+[32m+[m[32m            uint16_t hq[4], lq[4];[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m            for (int q = 0; q < 4; ++q) {[m
+[32m+[m[32m                const uint16_t hb = bf16_from_f32(xv[q]);[m
+[32m+[m[32m                hq[q] = hb;[m
+[32m+[m[32m                lq[q] = bf16_from_f32(xv[q] - f32_from_bf16(hb));[m
+[32m+[m[32m            }[m
+[32m+[m[32m            *reinterpret_cast<uint2*>(&sm.k.x_hi[r][col4]) = *reinterpret_cast<const uint2*>(hq);[m
+[32m+[m[32m            *reinterpret_cast<uint2*>(&sm.k.x_lo[r][col4]) = *reinterpret_cast<const uint2*>(lq);[m
+[32m+[m[32m        }[m
+[32m+[m[32m        // 16 * 64 / 8 = 128 uint4s -> 128 threads x 1 chunk[m
+[32m+[m[32m        {[m
+[32m+[m[32m            const int r = tid >> 3, col8 = (tid & 7) << 3;[m
+[32m+[m[32m            const int64_t gn = n0 + r, gk = k0 + col8;[m
+[32m+[m[32m            uint4 wv = make_uint4(0u, 0u, 0u, 0u);[m
+[32m+[m[32m            if (fast_w && gn < N && gk + 8 <= K) {[m
+[32m+[m[32m                wv = *reinterpret_cast<const uint4*>(w + gn * K + gk);[m
+[32m+[m[32m            } else if (gn < N && gk < K) {[m
+[32m+[m[32m                uint16_t wt[8] = {};[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m                for (int q = 0; q < 8; ++q)[m
+[32m+[m[32m                    if (gk + q < K) wt[q] = w[gn * K + gk + q];[m
+[32m+[m[32m                wv = *reinterpret_cast<const uint4*>(wt);[m
+[32m+[m[32m            }[m
+[32m+[m[32m            *reinterpret_cast<uint4*>(&sm.k.w[r][col8]) = wv;[m
+[32m+[m[32m        }[m
+[32m+[m[32m        __syncthreads();[m
+[32m+[m[32m        const int k_off = warp * 16 + hi_l * 8;[m
+[32m+[m[32m        const bf16x8_t af_lo = __builtin_bit_cast(bf16x8_t, *reinterpret_cast<const uint4*>(&sm.k.x_lo[l16][k_off]));[m
+[32m+[m[32m        const bf16x8_t af_hi = __builtin_bit_cast(bf16x8_t, *reinterpret_cast<const uint4*>(&sm.k.x_hi[l16][k_off]));[m
+[32m+[m[32m        const bf16x8_t bf = __builtin_bit_cast(bf16x8_t, *reinterpret_cast<const uint4*>(&sm.k.w[l16][k_off]));[m
+[32m+[m[32m        acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af_lo, bf, acc);[m
+[32m+[m[32m        acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af_hi, bf, acc);[m
+[32m+[m[32m        __syncthreads();[m
+[32m+[m[32m    }[m
+[32m+[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m    for (int e = 0; e < 8; ++e) sm.out[warp][hi_l * 8 + e][l16] = acc[e];[m
+[32m+[m[32m    __syncthreads();[m
+[32m+[m
+[32m+[m[32m    for (int i = tid; i < BM * BN; i += 128) {[m
+[32m+[m[32m        const int rm = i >> 4, rn = i & 15;[m
+[32m+[m[32m        const int64_t gm = t0 + rm, gn = n0 + rn;[m
+[32m+[m[32m        if (gm < T && gn < N) {[m
+[32m+[m[32m            y[gm * N + gn] = sm.out[0][rm][rn] + sm.out[1][rm][rn] + sm.out[2][rm][rn] + sm.out[3][rm][rn];[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32m__global__ void __launch_bounds__(256, 2) f32_rows_dot_bf16_wmma_kernel(const float* __restrict__ x,[m
+[32m+[m[32m                                                                        const float* __restrict__ w,[m
+[32m+[m[32m                                                                        float* __restrict__ y,[m
+[32m+[m[32m                                                                        int64_t T, int64_t N, int64_t K) {[m
+[32m+[m[32m    using bf16x8_t = short __attribute__((ext_vector_type(8)));[m
+[32m+[m[32m    using f32x8_t = float __attribute__((ext_vector_type(8)));[m
+[32m+[m[32m    constexpr int BM = 64, BN = 64, BK = 32, LD = 40;[m
+[32m+[m[32m    __shared__ __align__(16) uint16_t x_hi[BM][LD], x_lo[BM][LD], w_hi[BN][LD], w_lo[BN][LD];[m
+[32m+[m
+[32m+[m[32m    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;[m
+[32m+[m[32m    const int l16 = lane & 15, hi_l = lane >> 4;[m
+[32m+[m[32m    const int wm = warp >> 1, wn = warp & 1;[m
+[32m+[m[32m    const int64_t t0 = (int64_t) blockIdx.x * BM, n0 = (int64_t) blockIdx.y * BN;[m
+[32m+[m[32m    const bool fast_x = (((uintptr_t) x & 15u) == 0u) && ((K & 3) == 0);[m
+[32m+[m[32m    const bool fast_w = (((uintptr_t) w & 15u) == 0u) && ((K & 3) == 0);[m
+[32m+[m
+[32m+[m[32m    f32x8_t acc[2] = {[m
+[32m+[m[32m        {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f},[m
+[32m+[m[32m        {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f},[m
+[32m+[m[32m    };[m
+[32m+[m
+[32m+[m[32m    for (int64_t k0 = 0; k0 < K; k0 += BK) {[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m        for (int c = 0; c < 2; ++c) {[m
+[32m+[m[32m            const int idx4 = c * 256 + tid;[m
+[32m+[m[32m            const int r = idx4 >> 3, col4 = (idx4 & 7) << 2;[m
+[32m+[m[32m            const int64_t gk = k0 + col4;[m
+[32m+[m
+[32m+[m[32m            const int64_t gr = t0 + r;[m
+[32m+[m[32m            float xv[4] = {0.f, 0.f, 0.f, 0.f};[m
+[32m+[m[32m            if (fast_x && gr < T && gk + 4 <= K) {[m
+[32m+[m[32m                const float4 v4 = *reinterpret_cast<const float4*>(x + gr * K + gk);[m
+[32m+[m[32m                xv[0] = v4.x; xv[1] = v4.y; xv[2] = v4.z; xv[3] = v4.w;[m
+[32m+[m[32m            } else if (gr < T && gk < K) {[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m                for (int q = 0; q < 4; ++q)[m
+[32m+[m[32m                    if (gk + q < K) xv[q] = x[gr * K + gk + q];[m
+[32m+[m[32m            }[m
+[32m+[m[32m            uint16_t hq[4], lq[4];[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m            for (int q = 0; q < 4; ++q) {[m
+[32m+[m[32m                const uint16_t hb = bf16_from_f32(xv[q]);[m
+[32m+[m[32m                hq[q] = hb;[m
+[32m+[m[32m                lq[q] = bf16_from_f32(xv[q] - f32_from_bf16(hb));[m
+[32m+[m[32m            }[m
+[32m+[m[32m            *reinterpret_cast<uint2*>(&x_hi[r][col4]) = *reinterpret_cast<const uint2*>(hq);[m
+[32m+[m[32m            *reinterpret_cast<uint2*>(&x_lo[r][col4]) = *reinterpret_cast<const uint2*>(lq);[m
+[32m+[m
+[32m+[m[32m            const int64_t gn = n0 + r;[m
+[32m+[m[32m            float wv[4] = {0.f, 0.f, 0.f, 0.f};[m
+[32m+[m[32m            if (fast_w && gn < N && gk + 4 <= K) {[m
+[32m+[m[32m                const float4 u4 = *reinterpret_cast<const float4*>(w + gn * K + gk);[m
+[32m+[m[32m                wv[0] = u4.x; wv[1] = u4.y; wv[2] = u4.z; wv[3] = u4.w;[m
+[32m+[m[32m            } else if (gn < N && gk < K) {[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m                for (int q = 0; q < 4; ++q)[m
+[32m+[m[32m                    if (gk + q < K) wv[q] = w[gn * K + gk + q];[m
+[32m+[m[32m            }[m
+[32m+[m[32m            uint16_t wh[4], wl[4];[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m            for (int q = 0; q < 4; ++q) {[m
+[32m+[m[32m                const uint16_t hb = bf16_from_f32(wv[q]);[m
+[32m+[m[32m                wh[q] = hb;[m
+[32m+[m[32m                wl[q] = bf16_from_f32(wv[q] - f32_from_bf16(hb));[m
+[32m+[m[32m            }[m
+[32m+[m[32m            *reinterpret_cast<uint2*>(&w_hi[r][col4]) = *reinterpret_cast<const uint2*>(wh);[m
+[32m+[m[32m            *reinterpret_cast<uint2*>(&w_lo[r][col4]) = *reinterpret_cast<const uint2*>(wl);[m
+[32m+[m[32m        }[m
+[32m+[m[32m        lds_barrier();[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m        for (int ks = 0; ks < 2; ++ks) {[m
+[32m+[m[32m            const int k_off = ks * 16 + hi_l * 8;[m
+[32m+[m[32m            const bf16x8_t ax_lo = __builtin_bit_cast(bf16x8_t, *reinterpret_cast<const uint4*>(&x_lo[wm * 16 + l16][k_off]));[m
+[32m+[m[32m            const bf16x8_t ax_hi = __builtin_bit_cast(bf16x8_t, *reinterpret_cast<const uint4*>(&x_hi[wm * 16 + l16][k_off]));[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m            for (int in = 0; in < 2; ++in) {[m
+[32m+[m[32m                const int rw = wn * 32 + in * 16 + l16;[m
+[32m+[m[32m                const bf16x8_t bw_lo = __builtin_bit_cast(bf16x8_t, *reinterpret_cast<const uint4*>(&w_lo[rw][k_off]));[m
+[32m+[m[32m                const bf16x8_t bw_hi = __builtin_bit_cast(bf16x8_t, *reinterpret_cast<const uint4*>(&w_hi[rw][k_off]));[m
+[32m+[m[32m                acc[in] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(ax_lo, bw_hi, acc[in]);[m
+[32m+[m[32m                acc[in] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(ax_hi, bw_lo, acc[in]);[m
+[32m+[m[32m                acc[in] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(ax_hi, bw_hi, acc[in]);[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m        lds_barrier();[m
+[32m+[m[32m    }[m
+[32m+[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m    for (int in = 0; in < 2; ++in) {[m
+[32m+[m[32m        const int64_t gn = n0 + wn * 32 + in * 16 + l16;[m
+[32m+[m[32m        if (gn < N) {[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m            for (int e = 0; e < 8; ++e) {[m
+[32m+[m[32m                const int64_t gm = t0 + wm * 16 + hi_l * 8 + e;[m
+[32m+[m[32m                if (gm < T) y[gm * N + gn] = acc[in][e];[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32m__global__ void __launch_bounds__(256, 10)[m
+[32m+[m[32mf32_rows_dot_bf16_wmma_32x64x64_kernel(const float* __restrict__ x, const float* __restrict__ w,[m
+[32m+[m[32m                                       float* __restrict__ y, int64_t T, int64_t N, int64_t K) {[m
+[32m+[m[32m    if (T <= 0 || N <= 0 || K < 64) return;[m
+[32m+[m[32m    __shared__ alignas(16) uint16_t x_hi[32][64];[m
+[32m+[m[32m    __shared__ alignas(16) uint16_t x_lo[32][64];[m
+[32m+[m[32m    __shared__ alignas(16) uint16_t w_hi[64][64];[m
+[32m+[m[32m    __shared__ alignas(16) uint16_t w_lo[64][64];[m
+[32m+[m
+[32m+[m[32m    const int64_t t0 = (int64_t) blockIdx.x * 32;[m
+[32m+[m[32m    const int64_t n0 = (int64_t) blockIdx.y * 64;[m
+[32m+[m[32m    const int tid = (int) threadIdx.x;[m
+[32m+[m[32m    const int warp_id = tid >> 5;[m
+[32m+[m[32m    const int lane = tid & 31;[m
+[32m+[m[32m    const int wm = warp_id >> 2;[m
+[32m+[m[32m    const int wn = warp_id & 3;[m
+[32m+[m[32m    const int l16 = lane & 15;[m
+[32m+[m[32m    const int hi_l = lane >> 4;[m
+[32m+[m
+[32m+[m[32m    const int r0 = tid >> 4;[m
+[32m+[m[32m    const int col4 = (tid & 15) * 4;[m
+[32m+[m
+[32m+[m[32m    const int64_t t_c0 = (t0 + r0 < T) ? (t0 + r0) : (T - 1);[m
+[32m+[m[32m    const int64_t t_c1 = (t0 + r0 + 16 < T) ? (t0 + r0 + 16) : (T - 1);[m
+[32m+[m[32m    const bool tx0_ok = (t0 + r0) < T;[m
+[32m+[m[32m    const bool tx1_ok = (t0 + r0 + 16) < T;[m
+[32m+[m[32m    const float* px0 = x + t_c0 * K + col4;[m
+[32m+[m[32m    const float* px1 = x + t_c1 * K + col4;[m
+[32m+[m
+[32m+[m[32m    const int64_t n_c0 = (n0 + r0 < N) ? (n0 + r0) : (N - 1);[m
+[32m+[m[32m    const int64_t n_c1 = (n0 + r0 + 16 < N) ? (n0 + r0 + 16) : (N - 1);[m
+[32m+[m[32m    const int64_t n_c2 = (n0 + r0 + 32 < N) ? (n0 + r0 + 32) : (N - 1);[m
+[32m+[m[32m    const int64_t n_c3 = (n0 + r0 + 48 < N) ? (n0 + r0 + 48) : (N - 1);[m
+[32m+[m[32m    const bool nw0_ok = (n0 + r0) < N;[m
+[32m+[m[32m    const bool nw1_ok = (n0 + r0 + 16) < N;[m
+[32m+[m[32m    const bool nw2_ok = (n0 + r0 + 32) < N;[m
+[32m+[m[32m    const bool nw3_ok = (n0 + r0 + 48) < N;[m
+[32m+[m[32m    const float* pw0 = w + n_c0 * K + col4;[m
+[32m+[m[32m    const float* pw1 = w + n_c1 * K + col4;[m
+[32m+[m[32m    const float* pw2 = w + n_c2 * K + col4;[m
+[32m+[m[32m    const float* pw3 = w + n_c3 * K + col4;[m
+[32m+[m
+[32m+[m[32m    auto swz = [](int row, int col) -> int {[m
+[32m+[m[32m        return col ^ (((row & 7) ^ ((row >> 3) & 1)) << 3);[m
+[32m+[m[32m    };[m
+[32m+[m[32m    auto stage = [&](float4 vx0, float4 vx1, float4 vw0, float4 vw1, float4 vw2, float4 vw3) {[m
+[32m+[m[32m        auto pack_store = [&](uint16_t (*hi)[64], uint16_t (*lo)[64], int row, float4 v, bool ok) {[m
+[32m+[m[32m            const float f[4] = {[m
+[32m+[m[32m                ok ? v.x : 0.0f,[m
+[32m+[m[32m                ok ? v.y : 0.0f,[m
+[32m+[m[32m                ok ? v.z : 0.0f,[m
+[32m+[m[32m                ok ? v.w : 0.0f,[m
+[32m+[m[32m            };[m
+[32m+[m[32m            uint16_t h[4], l[4];[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m            for (int i = 0; i < 4; ++i) {[m
+[32m+[m[32m                const uint16_t hb = bf16_from_f32(f[i]);[m
+[32m+[m[32m                const float rem = f[i] - f32_from_bf16(hb);[m
+[32m+[m[32m                h[i] = hb;[m
+[32m+[m[32m                l[i] = bf16_from_f32(rem);[m
+[32m+[m[32m            }[m
+[32m+[m[32m            const int sc = swz(row, col4);[m
+[32m+[m[32m            *reinterpret_cast<uint2*>(&hi[row][sc]) = *reinterpret_cast<const uint2*>(h);[m
+[32m+[m[32m            *reinterpret_cast<uint2*>(&lo[row][sc]) = *reinterpret_cast<const uint2*>(l);[m
+[32m+[m[32m        };[m
+[32m+[m[32m        pack_store(x_hi, x_lo, r0, vx0, tx0_ok);[m
+[32m+[m[32m        pack_store(x_hi, x_lo, r0 + 16, vx1, tx1_ok);[m
+[32m+[m[32m        pack_store(w_hi, w_lo, r0, vw0, nw0_ok);[m
+[32m+[m[32m        pack_store(w_hi, w_lo, r0 + 16, vw1, nw1_ok);[m
+[32m+[m[32m        pack_store(w_hi, w_lo, r0 + 32, vw2, nw2_ok);[m
+[32m+[m[32m        pack_store(w_hi, w_lo, r0 + 48, vw3, nw3_ok);[m
+[32m+[m[32m    };[m
+[32m+[m
+[32m+[m[32m    float4 vx0 = *reinterpret_cast<const float4*>(px0);[m
+[32m+[m[32m    float4 vx1 = *reinterpret_cast<const float4*>(px1);[m
+[32m+[m[32m    float4 vw0 = *reinterpret_cast<const float4*>(pw0);[m
+[32m+[m[32m    float4 vw1 = *reinterpret_cast<const float4*>(pw1);[m
+[32m+[m[32m    float4 vw2 = *reinterpret_cast<const float4*>(pw2);[m
+[32m+[m[32m    float4 vw3 = *reinterpret_cast<const float4*>(pw3);[m
+[32m+[m[32m    stage(vx0, vx1, vw0, vw1, vw2, vw3);[m
+[32m+[m[32m    lds_barrier();[m
+[32m+[m
+[32m+[m[32m    using bf16x8_t = short __attribute__((ext_vector_type(8)));[m
+[32m+[m[32m    using f32x8_local_t = float __attribute__((ext_vector_type(8)));[m
+[32m+[m[32m    f32x8_local_t acc = {};[m
+[32m+[m
+[32m+[m[32m    const int rx = wm * 16 + l16;[m
+[32m+[m[32m    const int rw = wn * 16 + l16;[m
+[32m+[m[32m    for (int64_t k0 = 0; k0 < K; k0 += 64) {[m
+[32m+[m[32m        const bool has_next = __builtin_amdgcn_readfirstlane((int) (k0 + 64 < K)) != 0;[m
+[32m+[m[32m        float4 nx0, nx1, nw0, nw1, nw2, nw3;[m
+[32m+[m[32m        if (has_next) {[m
+[32m+[m[32m            nx0 = *reinterpret_cast<const float4*>(px0 + 64);[m
+[32m+[m[32m            nx1 = *reinterpret_cast<const float4*>(px1 + 64);[m
+[32m+[m[32m            nw0 = *reinterpret_cast<const float4*>(pw0 + 64);[m
+[32m+[m[32m            nw1 = *reinterpret_cast<const float4*>(pw1 + 64);[m
+[32m+[m[32m            nw2 = *reinterpret_cast<const float4*>(pw2 + 64);[m
+[32m+[m[32m            nw3 = *reinterpret_cast<const float4*>(pw3 + 64);[m
+[32m+[m[32m            px0 += 64;[m
+[32m+[m[32m            px1 += 64;[m
+[32m+[m[32m            pw0 += 64;[m
+[32m+[m[32m            pw1 += 64;[m
+[32m+[m[32m            pw2 += 64;[m
+[32m+[m[32m            pw3 += 64;[m
+[32m+[m[32m        }[m
+[32m+[m[32m        __builtin_amdgcn_sched_barrier(0);[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m        for (int ks = 0; ks < 4; ++ks) {[m
+[32m+[m[32m            const int k_off = ks * 16 + hi_l * 8;[m
+[32m+[m[32m            const int scx = swz(rx, k_off);[m
+[32m+[m[32m            const int scw = swz(rw, k_off);[m
+[32m+[m[32m            const bf16x8_t ax_lo = __builtin_bit_cast(bf16x8_t, *reinterpret_cast<const uint4*>(&x_lo[rx][scx]));[m
+[32m+[m[32m            const bf16x8_t ax_hi = __builtin_bit_cast(bf16x8_t, *reinterpret_cast<const uint4*>(&x_hi[rx][scx]));[m
+[32m+[m[32m            const bf16x8_t bw_lo = __builtin_bit_cast(bf16x8_t, *reinterpret_cast<const uint4*>(&w_lo[rw][scw]));[m
+[32m+[m[32m            const bf16x8_t bw_hi = __builtin_bit_cast(bf16x8_t, *reinterpret_cast<const uint4*>(&w_hi[rw][scw]));[m
+[32m+[m[32m            acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(ax_lo, bw_hi, acc);[m
+[32m+[m[32m            acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(ax_hi, bw_lo, acc);[m
+[32m+[m[32m            acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(ax_hi, bw_hi, acc);[m
+[32m+[m[32m        }[m
+[32m+[m[32m        if (has_next) {[m
+[32m+[m[32m            lds_barrier();[m
+[32m+[m[32m            stage(nx0, nx1, nw0, nw1, nw2, nw3);[m
+[32m+[m[32m            lds_barrier();[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m
+[32m+[m[32m    const int64_t gn = n0 + wn * 16 + l16;[m
+[32m+[m[32m    if (gn < N) {[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m        for (int e = 0; e < 8; ++e) {[m
+[32m+[m[32m            const int64_t gm = t0 + wm * 16 + hi_l * 8 + e;[m
+[32m+[m[32m            if (gm < T) y[gm * N + gn] = acc[e];[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32m__global__ void __launch_bounds__(256, 2) fp8_rows_dot_f32w_n128_kernel([m
+[32m+[m[32m        const uint8_t* __restrict__ x_fp8, const float* __restrict__ x_scale,[m
+[32m+[m[32m        const float* __restrict__ w, float* __restrict__ y, int64_t T, int64_t N, int64_t K) {[m
+[32m+[m[32m    using bf16x8_t = short __attribute__((ext_vector_type(8)));[m
+[32m+[m[32m    using f32x8_t = float __attribute__((ext_vector_type(8)));[m
+[32m+[m[32m    constexpr int BM = 32, BN = 128, BK = 32, LD = 40;[m
+[32m+[m[32m    __shared__ __align__(16) uint16_t sX[BM][LD], sWh[BN][LD], sWl[BN][LD];[m
+[32m+[m[32m    __shared__ float sXd[BM];[m
+[32m+[m
+[32m+[m[32m    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;[m
+[32m+[m[32m    const int l16 = lane & 15, hi_l = lane >> 4;[m
+[32m+[m[32m    const int wm = warp >> 2, wn = warp & 3;   // 2 warps M (16 rows each), 4 warps N (32 cols each)[m
+[32m+[m[32m    const int64_t t0 = (int64_t) blockIdx.x * BM, n0 = (int64_t) blockIdx.y * BN;[m
+[32m+[m[32m    const bool fast_x = (((uintptr_t) x_fp8 & 3u) == 0u) && ((K & 3) == 0);[m
+[32m+[m[32m    const bool fast_w = (((uintptr_t) w & 15u) == 0u) && ((K & 3) == 0);[m
+[32m+[m
+[32m+[m[32m    f32x8_t acc[2] = {};[m
+[32m+[m
+[32m+[m[32m    for (int64_t k0 = 0; k0 < K; k0 += BK) {[m
+[32m+[m[32m        {[m
+[32m+[m[32m            const int r = tid >> 3, col4 = (tid & 7) << 2;[m
+[32m+[m[32m            const int64_t gr = t0 + r, gk = k0 + col4;[m
+[32m+[m[32m            uint32_t pk = 0u;[m
+[32m+[m[32m            if (fast_x && gr < T && gk + 4 <= K) {[m
+[32m+[m[32m                pk = *reinterpret_cast<const uint32_t*>(x_fp8 + gr * K + gk);[m
+[32m+[m[32m            } else if (gr < T && gk < K) {[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m                for (int q = 0; q < 4; ++q)[m
+[32m+[m[32m                    if (gk + q < K) pk |= static_cast<uint32_t>(x_fp8[gr * K + gk + q]) << (q * 8);[m
+[32m+[m[32m            }[m
+[32m+[m[32m            const auto f01 = __builtin_amdgcn_cvt_pk_f32_fp8(pk, false);[m
+[32m+[m[32m            const auto f23 = __builtin_amdgcn_cvt_pk_f32_fp8(pk, true);[m
+[32m+[m[32m            const uint16_t xq[4] = {[m
+[32m+[m[32m                bf16_from_f32(f01[0]), bf16_from_f32(f01[1]), bf16_from_f32(f23[0]), bf16_from_f32(f23[1])};[m
+[32m+[m[32m            *reinterpret_cast<uint2*>(&sX[r][col4]) = *reinterpret_cast<const uint2*>(xq);[m
+[32m+[m[32m        }[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m        for (int c = 0; c < 4; ++c) {[m
+[32m+[m[32m            const int idx4 = c * 256 + tid;[m
+[32m+[m[32m            const int r = idx4 >> 3, col4 = (idx4 & 7) << 2;[m
+[32m+[m[32m            const int64_t gn = n0 + r, gk = k0 + col4;[m
+[32m+[m[32m            float wv[4] = {0.f, 0.f, 0.f, 0.f};[m
+[32m+[m[32m            if (fast_w && gn < N && gk + 4 <= K) {[m
+[32m+[m[32m                const float4 u4 = *reinterpret_cast<const float4*>(w + gn * K + gk);[m
+[32m+[m[32m                wv[0] = u4.x; wv[1] = u4.y; wv[2] = u4.z; wv[3] = u4.w;[m
+[32m+[m[32m            } else if (gn < N && gk < K) {[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m                for (int q = 0; q < 4; ++q)[m
+[32m+[m[32m                    if (gk + q < K) wv[q] = w[gn * K + gk + q];[m
+[32m+[m[32m            }[m
+[32m+[m[32m            uint16_t wh[4], wl[4];[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m            for (int q = 0; q < 4; ++q) {[m
+[32m+[m[32m                const uint16_t hb = bf16_from_f32(wv[q]);[m
+[32m+[m[32m                wh[q] = hb;[m
+[32m+[m[32m                wl[q] = bf16_from_f32(wv[q] - f32_from_bf16(hb));[m
+[32m+[m[32m            }[m
+[32m+[m[32m            *reinterpret_cast<uint2*>(&sWh[r][col4]) = *reinterpret_cast<const uint2*>(wh);[m
+[32m+[m[32m            *reinterpret_cast<uint2*>(&sWl[r][col4]) = *reinterpret_cast<const uint2*>(wl);[m
+[32m+[m[32m        }[m
+[32m+[m[32m        __syncthreads();[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m        for (int ks = 0; ks < 2; ++ks) {[m
+[32m+[m[32m            const int k_off = ks * 16 + hi_l * 8;[m
+[32m+[m[32m            const bf16x8_t ax = __builtin_bit_cast(bf16x8_t, *reinterpret_cast<const uint4*>(&sX[wm * 16 + l16][k_off]));[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m            for (int in = 0; in < 2; ++in) {[m
+[32m+[m[32m                const int rw = wn * 32 + in * 16 + l16;[m
+[32m+[m[32m                const bf16x8_t bw_lo = __builtin_bit_cast(bf16x8_t, *reinterpret_cast<const uint4*>(&sWl[rw][k_off]));[m
+[32m+[m[32m                const bf16x8_t bw_hi = __builtin_bit_cast(bf16x8_t, *reinterpret_cast<const uint4*>(&sWh[rw][k_off]));[m
+[32m+[m[32m                acc[in] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(ax, bw_lo, acc[in]);[m
+[32m+[m[32m                acc[in] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(ax, bw_hi, acc[in]);[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m        __syncthreads();[m
+[32m+[m[32m    }[m
+[32m+[m
+[32m+[m[32m    if (tid < BM) sXd[tid] = (t0 + tid < T) ? x_scale[t0 + tid] : 0.f;[m
+[32m+[m[32m    __syncthreads();[m
+[32m+[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m    for (int in = 0; in < 2; ++in) {[m
+[32m+[m[32m        const int64_t gn = n0 + wn * 32 + in * 16 + l16;[m
+[32m+[m[32m        if (gn < N) {[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m            for (int e = 0; e < 8; ++e) {[m
+[32m+[m[32m                const int lm = wm * 16 + hi_l * 8 + e;[m
+[32m+[m[32m                const int64_t gm = t0 + lm;[m
+[32m+[m[32m                if (gm < T) y[gm * N + gn] = acc[in][e] * sXd[lm];[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32m__global__ void __launch_bounds__(128) fp8_rows_dot_f32w_fallback_kernel([m
+[32m+[m[32m        const uint8_t* __restrict__ x_fp8, const float* __restrict__ x_scale,[m
+[32m+[m[32m        const float* __restrict__ w, float* __restrict__ y, int64_t T, int64_t N, int64_t K) {[m
+[32m+[m[32m    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);[m
+[32m+[m[32m    const int64_t t = (int64_t) blockIdx.x, n = (int64_t) blockIdx.y * 4 + warp;[m
+[32m+[m[32m    if (t >= T || n >= N) return;[m
+[32m+[m[32m    const uint8_t* xr = x_fp8 + t * K;[m
+[32m+[m[32m    const float* wr = w + n * K;[m
+[32m+[m[32m    float acc = 0.0f;[m
+[32m+[m[32m    for (int64_t k = lane; k < K; k += 32) {[m
+[32m+[m[32m        const float xf = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<uint32_t>(xr[k]), false)[0];[m
+[32m+[m[32m        acc = fmaf(xf, wr[k], acc);[m
+[32m+[m[32m    }[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);[m
+[32m+[m[32m    if (lane == 0) y[t * N + n] = acc * x_scale[t];[m
+[32m+[m[32m}[m
+[32m+[m[32m#endif[m
+ [m
+ // y[t][n] = sum_k x[t][k] w[n][k] in fp32: a block of 128 threads per 32 rows x 64 outputs, K in steps of 16 through shared[m
+ // memory (both tiles k-major), each thread 4 rows x 4 outputs. Every output sums its products in k order, so a row's result[m
+[35m@@ -367,6 +932,7 @@[m [m__global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restri[m
+ // of a block read the same weights, so those come from L1.[m
+ // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES - its[m
+ // bf16_gdn_gating_proj_gemm_mma fuses the same gating into the a/b projection's epilogue over a split K.[m
+[32m+[m[32m#if !defined(__HIP_PLATFORM_AMD__)[m
+ constexpr int GP_AHEAD = 1;   // K / GP_S must be a multiple of 32 GP_AHEAD[m
+ constexpr int GP_HV = 48, GP_S = 8, GP_TT = 64, GP_LD = 2 * GP_HV + 8, GP_NF = 2 * GP_HV / 8;[m
+ // In: FP32 x (two BF16 terms) or BF16 x (exact: one term)[m
+[35m@@ -476,6 +1042,7 @@[m [m__global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)[m
+     }[m
+     cluster.sync();   // no block leaves while another still reads its partial sums[m
+ }[m
+[32m+[m[32m#endif[m
+ [m
+ // Block (row t, head j): j < n_head a query head, else a key/value head; one thread per head dim.[m
+ __device__ __forceinline__ float ldf(const float* p) { return *p; }[m
+[35m@@ -823,6 +1390,20 @@[m [mvoid swiglu_scaled(const float* g, const float* u, const float* sg, const float*[m
+ void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64_t N, int64_t K, void* stream, bool tiles) {[m
+     if (T <= 0) return;[m
+     if (K % 8 != 0) { basalt::log::error("basalt", "bf16_rows_dot: K %lld", (long long) K); std::exit(1); }[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    (void) tiles;[m
+[32m+[m[32m    if (N <= 64 && K >= 512 && K % 64 == 0) {[m
+[32m+[m[32m        bf16_rows_dot_small_n_wmma_gfx12_kernel<<<dim3((unsigned) ((T + 15) / 16), (unsigned) ((N + 15) / 16)), 128, 0,[m
+[32m+[m[32m                                                  (cudaStream_t) stream>>>(x, w, y, T, N, K);[m
+[32m+[m[32m    } else if (K % 16 == 0) {[m
+[32m+[m[32m        bf16_rows_dot_wmma_gfx12_kernel<<<dim3((unsigned) ((T + 31) / 32), (unsigned) ((N + 63) / 64)), 128, 0,[m
+[32m+[m[32m                                          (cudaStream_t) stream>>>(x, w, y, T, N, K);[m
+[32m+[m[32m    } else {[m
+[32m+[m[32m        bf16_rows_dot_hip_kernel<<<dim3((unsigned) T, (unsigned) ((N + 3) / 4)), 128, 0, (cudaStream_t) stream>>>([m
+[32m+[m[32m            x, w, y, T, N, K);[m
+[32m+[m[32m    }[m
+[32m+[m[32m    check("bf16_rows_dot");[m
+[32m+[m[32m#else[m
+     if (tiles && N <= 64 && K >= 1024 && K % RT_KC == 0) {   // few outputs over a long K: a warp per 8 outputs, x staged once[m
+         bf16_rows_dot_tiles_kernel<<<dim3((unsigned) ((T + RD_T - 1) / RD_T), (unsigned) ((N + 8 * RT_W - 1) / (8 * RT_W))), 32 * RT_W, 0,[m
+                                      (cudaStream_t) stream>>>(x, w, y, T, N, K);[m
+[35m@@ -832,11 +1413,29 @@[m [mvoid bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64[m
+     bf16_rows_dot_kernel<<<dim3((unsigned) ((T + RD_T - 1) / RD_T), (unsigned) ((N + RD_N - 1) / RD_N)), 32, 0,[m
+                            (cudaStream_t) stream>>>(x, w, y, T, N, K);[m
+     check("bf16_rows_dot");[m
+[32m+[m[32m#endif[m
+ }[m
+ [m
+ void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N, int64_t K, void* stream) {[m
+[31m-    if (T <= 0) return;[m
+[32m+[m[32m    if (T <= 0 || N <= 0) return;[m
+     if (K % FD_K != 0) { basalt::log::error("basalt", "f32_rows_dot: K %lld", (long long) K); std::exit(1); }[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    if (T >= 256 && N <= 256 && K >= 64 && (K % 64) == 0 &&[m
+[32m+[m[32m        (((uintptr_t) x & 15u) == 0u) && (((uintptr_t) w & 15u) == 0u)) {[m
+[32m+[m[32m        f32_rows_dot_bf16_wmma_32x64x64_kernel<<<dim3((unsigned) ((T + 31) / 32), (unsigned) ((N + 63) / 64)), 256, 0,[m
+[32m+[m[32m                                                (cudaStream_t) stream>>>(x, w, y, T, N, K);[m
+[32m+[m[32m        check("f32_rows_dot");[m
+[32m+[m[32m        return;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    if (T >= 32 && K % 32 == 0) {[m
+[32m+[m[32m        f32_rows_dot_bf16_wmma_kernel<<<dim3((unsigned) ((T + 63) / 64), (unsigned) ((N + 63) / 64)), 256, 0,[m
+[32m+[m[32m                                        (cudaStream_t) stream>>>(x, w, y, T, N, K);[m
+[32m+[m[32m        check("f32_rows_dot");[m
+[32m+[m[32m        return;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    f32_rows_dot_kernel<<<dim3((unsigned) ((T + FD_T - 1) / FD_T), (unsigned) ((N + FD_N - 1) / FD_N)), 128, 0,[m
+[32m+[m[32m                          (cudaStream_t) stream>>>(x, w, y, T, N, K);[m
+[32m+[m[32m#else[m
+     if (K % 32 == 0 && (((uintptr_t) x | (uintptr_t) w) & 15) == 0) {[m
+         if (T < 1024) {[m
+             f32_rows_dot_cpasync_kernel<16, 32, 32, 3, 8, 8, 6>[m
+[35m@@ -852,11 +1451,32 @@[m [mvoid f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N[m
+         f32_rows_dot_kernel<<<dim3((unsigned) ((T + FD_T - 1) / FD_T), (unsigned) ((N + FD_N - 1) / FD_N)), 128, 0,[m
+                               (cudaStream_t) stream>>>(x, w, y, T, N, K);[m
+     }[m
+[32m+[m[32m#endif[m
+     check("f32_rows_dot");[m
+ }[m
+ [m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32mvoid fp8_rows_dot_f32w(const uint8_t* x_fp8, const float* x_scale, const float* w, float* y, int64_t T, int64_t N,[m
+[32m+[m[32m                       int64_t K, void* stream) {[m
+[32m+[m[32m    if (T <= 0 || N <= 0) return;[m
+[32m+[m[32m    if (T >= 16 && K >= 32 && (K % 32) == 0) {[m
+[32m+[m[32m        fp8_rows_dot_f32w_n128_kernel<<<dim3((unsigned) ((T + 31) / 32), (unsigned) ((N + 127) / 128)), 256, 0,[m
+[32m+[m[32m                                        (cudaStream_t) stream>>>(x_fp8, x_scale, w, y, T, N, K);[m
+[32m+[m[32m    } else {[m
+[32m+[m[32m        fp8_rows_dot_f32w_fallback_kernel<<<dim3((unsigned) T, (unsigned) ((N + 3) / 4)), 128, 0,[m
+[32m+[m[32m                                            (cudaStream_t) stream>>>(x_fp8, x_scale, w, y, T, N, K);[m
+[32m+[m[32m    }[m
+[32m+[m[32m    check("fp8_rows_dot_f32w");[m
+[32m+[m[32m}[m
+[32m+[m[32m#endif[m
+[32m+[m
+ void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,[m
+                      int64_t T, int64_t HV, int64_t K, void* stream) {[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    (void) x; (void) w_ab; (void) dt; (void) ssm_a; (void) gate; (void) beta;[m
+[32m+[m[32m    (void) T; (void) HV; (void) K; (void) stream;[m
+[32m+[m[32m    throw std::runtime_error("gdn_gating_proj not ported in HIP Phase 1");[m
+[32m+[m[32m#else[m
+     if (T <= 0) return;[m
+     if (HV != GP_HV || K % (32 * GP_AHEAD * GP_S) != 0) {[m
+         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);[m
+[35m@@ -865,9 +1485,15 @@[m [mvoid gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, cons[m
+     gdn_gating_proj_kernel<float><<<dim3((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S), 128, 0, (cudaStream_t) stream>>>([m
+         x, w_ab, dt, ssm_a, gate, beta, T, K);[m
+     check("gdn_gating_proj");[m
+[32m+[m[32m#endif[m
+ }[m
+ void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,[m
+                      int64_t T, int64_t HV, int64_t K, void* stream) {[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    (void) x; (void) w_ab; (void) dt; (void) ssm_a; (void) gate; (void) beta;[m
+[32m+[m[32m    (void) T; (void) HV; (void) K; (void) stream;[m
+[32m+[m[32m    throw std::runtime_error("gdn_gating_proj not ported in HIP Phase 1");[m
+[32m+[m[32m#else[m
+     if (T <= 0) return;[m
+     if (HV != GP_HV || K % (32 * GP_AHEAD * GP_S) != 0) {[m
+         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);[m
+[35m@@ -876,6 +1502,7 @@[m [mvoid gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, c[m
+     gdn_gating_proj_kernel<__nv_bfloat16><<<dim3((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S), 128, 0, (cudaStream_t) stream>>>([m
+         reinterpret_cast<const __nv_bfloat16*>(x), w_ab, dt, ssm_a, gate, beta, T, K);[m
+     check("gdn_gating_proj");[m
+[32m+[m[32m#endif[m
+ }[m
+ [m
+ namespace {[m

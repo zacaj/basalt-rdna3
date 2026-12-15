@@ -1,0 +1,1100 @@
+[33mdiff --git a/src/kernels/cuda/sampler.cu b/src/kernels/cuda/sampler.cu[m
+[33mindex c51a17e4d..9eea540be 100644[m
+[33m--- a/src/kernels/cuda/sampler.cu[m
+[33m+++ b/src/kernels/cuda/sampler.cu[m
+[35m@@ -9,7 +9,7 @@[m
+ //[m
+ // `sampler_greedy_kernel` is the plain argmax, one block per token over the vocabulary (with thread-block clusters and without penalties,[m
+ // `sampler_greedy_cluster_kernel`: the same token from a cluster of 8 CTAs per row).  The sampled chain has these[m
+[31m-// implementations, which pick the same token, bit for bit:[m
+[32m+[m[32m// implementations, which pick the same token, bit for bit, except where the sort-free drawn-draft path below applies:[m
+ //   - the SORTED SPLIT (top_k <= 32, the engine's): `sampler_sort_kernel` cuts each row into 4,096-logit blocks over[m
+ //     the whole GPU, each finds its first k with bitonic networks, and the row's last block merges the lists and runs[m
+ //     the tail (`sampled_tail_pair`), all in one launch;[m
+[35m@@ -21,14 +21,28 @@[m
+ //     rounds, each over the logits after the previous pick.[m
+ // `sampled_tail_warp` and `sampled_tail_pair` run top_p / min_p / temperature / draw with the same arithmetic.[m
+ // A list longer than 64 (top_k 0 = the whole vocabulary, or top_k > 64) takes the WIDE PATH: each row's penalised[m
+[31m-// logits sorted in the selection order (`sampler_wide_keys_kernel`, a radix sort), then `sampler_wide_tail_kernel`,[m
+[31m-// the same arithmetic over the sorted list.[m
+[32m+[m[32m// logits sorted in the selection order (`sampler_wide_keys_kernel`, a radix sort), then the same arithmetic over the[m
+[32m+[m[32m// sorted list.  With drawn drafts and no truncation in force (top_k all, top_p 1, min_p 0) a sort-free path evaluates[m
+[32m+[m[32m// the same distribution in vocabulary order; its draws need not reproduce the sorted path's token sequence.[m
+ #include "basalt/kernels/sampler.hpp"[m
+ #include "basalt/core/diag.hpp"[m
+ #include "philox.cuh"[m
+ [m
+[32m+[m[32m#if !defined(__HIP_PLATFORM_AMD__)[m
+ #include <cub/device/device_radix_sort.cuh>[m
+[32m+[m[32m#endif[m
+ #include <cuda_runtime.h>[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m#ifndef cudaEventRecordWithFlags[m
+[32m+[m[32m#define cudaEventRecordWithFlags hipEventRecordWithFlags[m
+[32m+[m[32m#endif[m
+[32m+[m[32m#ifndef cudaEventRecordExternal[m
+[32m+[m[32m#define cudaEventRecordExternal hipEventRecordExternal[m
+[32m+[m[32m#endif[m
+[32m+[m[32m#ifndef cudaEventWaitExternal[m
+[32m+[m[32m#define cudaEventWaitExternal hipEventWaitExternal[m
+[32m+[m[32m#endif[m
+[32m+[m[32m#endif[m
+ [m
+ #include <climits>[m
+ #include <cmath>[m
+[35m@@ -884,9 +898,11 @@[m [m__device__ __forceinline__ Cand warp_merge_tree(Cand (&c)[n]) {[m
+     return c[0];[m
+ }[m
+ [m
+[32m+[m[32m#if !defined(__HIP_PLATFORM_AMD__)[m
+ // The two warps of `sampled_tail_pair`, and the 64 threads of its named barrier.[m
+ constexpr int kTailBarrier = 1;[m
+ __device__ __forceinline__ void tail_pair_sync() { asm volatile("bar.sync %0, 64;" ::"n"(kTailBarrier) : "memory"); }[m
+[32m+[m[32m#endif[m
+ [m
+ struct TailShared {[m
+     double e1[kSortSpan];                    // top_p's terms, then its quotients[m
+[35m@@ -998,6 +1014,7 @@[m [m__device__ __forceinline__ void ordered_scan(const double* a, int n, At&& at) {[m
+ ///   the first n_keep is the n_keep-th prefix sum;[m
+ /// - a scan reads its terms ahead of its adds and records where it first crosses, so no compare waits in the chain[m
+ ///   of adds (the few sums past the crossing are never read).[m
+[32m+[m[32m#if !defined(__HIP_PLATFORM_AMD__)[m
+ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p, int t, int* __restrict__ out,[m
+                                   const int* query, int nq, float* qprob) {[m
+     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);[m
+[35m@@ -1063,6 +1080,7 @@[m [m__device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,[m
+         }[m
+     }[m
+ }[m
+[32m+[m[32m#endif[m
+ [m
+ /// **THE SORTED SPLIT IN ONE LAUNCH.**  Grid (blocks per row, rows), 16 warps.  Each warp finds the first k of its[m
+ /// 256 penalised logits (`warp_first_k`), warp 0 merges the 16 warp lists into the block's and writes it to `cand`[m
+[35m@@ -1146,6 +1164,17 @@[m [msampler_sort_kernel(const float* __restrict__ logits, int n_vocab, const int* __[m
+         wl[warp][lane] = warp_merge_tree(m);[m
+     }[m
+     __syncthreads();[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    if (warp > 0) return;[m
+[32m+[m[32m    Cand w[kSortWarps];[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m    for (int i = 0; i < kSortWarps; ++i) w[i] = wl[i][lane];[m
+[32m+[m[32m    const Cand r = warp_merge_tree(w);[m
+[32m+[m[32m    ts.x[lane] = r.v;[m
+[32m+[m[32m    ts.id[lane] = r.id < n_vocab ? r.id : 0;[m
+[32m+[m[32m    __syncwarp();[m
+[32m+[m[32m    sampled_tail_warp(ts.id, ts.x, k, p, t, out, ts.e1, nullptr, query, nq, qprob);[m
+[32m+[m[32m#else[m
+     if (warp > 1) return;[m
+     if (warp == 0) {[m
+         Cand w[kSortWarps];[m
+[35m@@ -1157,6 +1186,7 @@[m [msampler_sort_kernel(const float* __restrict__ logits, int n_vocab, const int* __[m
+     }[m
+     tail_pair_sync();[m
+     sampled_tail_pair(ts, k, p, t, out, query, nq, qprob);[m
+[32m+[m[32m#endif[m
+ }[m
+ [m
+ // A stream being captured into a graph must not reach `split_scratch` (cudaMalloc): it[m
+[35m@@ -1258,10 +1288,61 @@[m [mconstexpr int kWideRows = 8;           // rows of one pass (their buffers); more[m
+ // a row's scan state between the wide path's launches[m
+ struct WideRow {[m
+     double total1, total2;   // top_p's sum over the list, the temperature pass's over the kept prefix[m
+[32m+[m[32m    double total_res;        // residual mass sum max(p - q, 0) for drawn drafts[m
+     int cut, below;          // the first entry meeting top_p, the first under min_p's threshold (k: none)[m
+     int n_keep, pick, qpos;  // the kept prefix, the first entry the draw meets, the query's place (INT_MAX: none)[m
+[32m+[m[32m    int dpos, res_pick;      // draft's place in the kept prefix, residual draw pick (INT_MAX: none)[m
+[32m+[m[32m    int accepted;            // 1 when the drawn draft was kept (skip residual pass)[m
+[32m+[m[32m    float mx, s_draft;       // sort-free path: global max logit and draft's penalised logit[m
+ };[m
+ [m
+[32m+[m[32m// Tiny open-addressed hash table in shared memory for O(1) q(v) lookup (q_n <= 128; load factor <= 0.5).[m
+[32m+[m[32mconstexpr int kWideQHash = 256;[m
+[32m+[m[32mconstexpr int kWideQMask = kWideQHash - 1;[m
+[32m+[m
+[32m+[m[32m__device__ __forceinline__ void wide_q_hash_build(int* __restrict__ h_id, float* __restrict__ h_p,[m
+[32m+[m[32m                                                  const int* __restrict__ qi, const float* __restrict__ qp, int q_n) {[m
+[32m+[m[32m    for (int i = threadIdx.x; i < kWideQHash; i += blockDim.x) {[m
+[32m+[m[32m        h_id[i] = -1;[m
+[32m+[m[32m        h_p[i] = 0.0f;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    __syncthreads();[m
+[32m+[m[32m    if (threadIdx.x == 0 && qi != nullptr && qp != nullptr) {[m
+[32m+[m[32m        const int lim = q_n < 128 ? q_n : 128;[m
+[32m+[m[32m        for (int j = 0; j < lim; ++j) {[m
+[32m+[m[32m            const int id = qi[j];[m
+[32m+[m[32m            const float pr = qp[j];[m
+[32m+[m[32m            if (id < 0 || !(pr > 0.0f)) continue;[m
+[32m+[m[32m            int slot = (int) (((uint32_t) id * 2654435761u) >> 24) & kWideQMask;[m
+[32m+[m[32m            for (int step = 0; step < kWideQHash; ++step) {[m
+[32m+[m[32m                const int cur = h_id[slot];[m
+[32m+[m[32m                if (cur == -1) { h_id[slot] = id; h_p[slot] = pr; break; }[m
+[32m+[m[32m                if (cur == id) { h_p[slot] += pr; break; }[m
+[32m+[m[32m                slot = (slot + 1) & kWideQMask;[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m[32m    __syncthreads();[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32m__device__ __forceinline__ double wide_q_lookup(const int* __restrict__ h_id, const float* __restrict__ h_p,[m
+[32m+[m[32m                                                const int* __restrict__ qi, const float* __restrict__ qp, int q_n, int v) {[m
+[32m+[m[32m    if (q_n <= 0 || qi == nullptr || qp == nullptr) return 0.0;[m
+[32m+[m[32m    if (q_n <= 128) {[m
+[32m+[m[32m        int slot = (int) (((uint32_t) v * 2654435761u) >> 24) & kWideQMask;[m
+[32m+[m[32m        for (int step = 0; step < kWideQHash; ++step) {[m
+[32m+[m[32m            const int cur = h_id[slot];[m
+[32m+[m[32m            if (cur == -1) return 0.0;[m
+[32m+[m[32m            if (cur == v) return (double) h_p[slot];[m
+[32m+[m[32m            slot = (slot + 1) & kWideQMask;[m
+[32m+[m[32m        }[m
+[32m+[m[32m        return 0.0;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    for (int j = 0; j < q_n; ++j)[m
+[32m+[m[32m        if (qi[j] == v) return (double) qp[j];[m
+[32m+[m[32m    return 0.0;[m
+[32m+[m[32m}[m
+[32m+[m
+ __device__ __forceinline__ unsigned wide_key(float x) {[m
+     unsigned u = __float_as_uint(x);[m
+     if (!(x > __int_as_float(0xff800000))) u = 0xff800000u;   // NaN and -inf: the sentinel[m
+[35m@@ -1284,7 +1365,8 @@[m [msampler_wide_keys_kernel(const float* __restrict__ logits, int n_vocab, const in[m
+     const int t = blockIdx.y;[m
+     const float* l = logits + (size_t) t * n_vocab;[m
+     const int blo = (int) blockIdx.x * kWideBlockSpan;[m
+[31m-    if (blockIdx.x == 0 && threadIdx.x == 0) st[t] = WideRow{0.0, 0.0, k, k, k, INT_MAX, INT_MAX};[m
+[32m+[m[32m    if (blockIdx.x == 0 && threadIdx.x == 0)[m
+[32m+[m[32m        st[t] = WideRow{0.0, 0.0, 0.0, k, k, k, INT_MAX, INT_MAX, INT_MAX, INT_MAX, 0, __int_as_float(0xff800000), __int_as_float(0xff800000)};[m
+     const int* hrow = history ? history + (size_t) t * history_len : nullptr;[m
+     int hlen = 0;[m
+     if (hrow) {[m
+[35m@@ -1381,7 +1463,8 @@[m [msampler_wide_scan_kernel(const double* __restrict__ part, double* __restrict__ p[m
+     pre[(size_t) t * kWideChunks + c] = warp_excl + (lane > 0 ? lane_excl : 0.0);[m
+     if (c == 0) {[m
+         if (pass == 1) st[t].total1 = warp_incl[31];[m
+[31m-        else st[t].total2 = warp_incl[31];[m
+[32m+[m[32m        else if (pass == 2) st[t].total2 = warp_incl[31];[m
+[32m+[m[32m        else st[t].total_res = warp_incl[31];[m
+     }[m
+ }[m
+ [m
+[35m@@ -1445,6 +1528,708 @@[m [m__global__ void sampler_wide_out_kernel(const unsigned* __restrict__ keys, const[m
+         qprob[t0 + t] = live && r.qpos < r.n_keep ? (float) (e[(size_t) t * n_vocab + r.qpos] / r.total2) : 0.0f;[m
+ }[m
+ [m
+[32m+[m[32m// ---- Wide-path drawn drafts (sorted general path): accept min(1, p(d)/q(d)), else sample residual max(p - q, 0).[m
+[32m+[m[32m__global__ void __launch_bounds__(32)[m
+[32m+[m[32msampler_wide_drawn_find_kernel(const int* __restrict__ ids, int n_vocab, const SamplerParams p, WideRow* __restrict__ st) {[m
+[32m+[m[32m    const int t = blockIdx.y;[m
+[32m+[m[32m    if (t >= p.n_drawn) return;[m
+[32m+[m[32m    const int c = (int) (blockIdx.x * 32 + threadIdx.x);[m
+[32m+[m[32m    WideRow& r = st[t];[m
+[32m+[m[32m    const int n = r.n_keep;[m
+[32m+[m[32m    const int C = (n + kWideChunks - 1) / kWideChunks;[m
+[32m+[m[32m    const int lo = min(n, c * C), hi = min(n, lo + C);[m
+[32m+[m[32m    const int d = p.drafts[t];[m
+[32m+[m[32m    const int* irow = ids + (size_t) t * n_vocab;[m
+[32m+[m[32m    for (int i = lo; i < hi; ++i)[m
+[32m+[m[32m        if (irow[i] == d) { r.dpos = i; break; }[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32m__global__ void sampler_wide_drawn_accept_kernel(const unsigned* __restrict__ keys, int n_vocab, int n_rows,[m
+[32m+[m[32m                                                 const SamplerParams p, const double* __restrict__ e,[m
+[32m+[m[32m                                                 WideRow* __restrict__ st, int t0, int* __restrict__ out) {[m
+[32m+[m[32m    const int t = (int) (blockIdx.x * blockDim.x + threadIdx.x);[m
+[32m+[m[32m    if (t >= n_rows || t >= p.n_drawn) return;[m
+[32m+[m[32m    WideRow& r = st[t];[m
+[32m+[m[32m    const float ninf = __int_as_float(0xff800000);[m
+[32m+[m[32m    const bool live = wide_value(keys[(size_t) t * n_vocab]) > ninf;[m
+[32m+[m[32m    if (!live || r.n_keep <= 0 || !(r.total2 > 0.0)) { r.accepted = 1; return; }[m
+[32m+[m[32m    const int d = p.drafts[t];[m
+[32m+[m[32m    const double pd = r.dpos < r.n_keep ? e[(size_t) t * n_vocab + r.dpos] / r.total2 : 0.0;[m
+[32m+[m[32m    const int* qi = p.q_ids + (size_t) t * p.q_n;[m
+[32m+[m[32m    const float* qp = p.q_p + (size_t) t * p.q_n;[m
+[32m+[m[32m    double qd = 0.0;[m
+[32m+[m[32m    for (int j = 0; j < p.q_n; ++j)[m
+[32m+[m[32m        if (qi[j] == d) { qd = (double) qp[j]; break; }[m
+[32m+[m[32m    const float keep = philox_uniform(p.seed, p.counter + (uint64_t) t, kPhiloxKeep);[m
+[32m+[m[32m    if (qd > 0.0 && (pd >= qd || (double) keep * qd < pd)) {[m
+[32m+[m[32m        out[t0 + t] = d;[m
+[32m+[m[32m        r.accepted = 1;[m
+[32m+[m[32m    } else {[m
+[32m+[m[32m        r.accepted = 0;[m
+[32m+[m[32m    }[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32m__global__ void __launch_bounds__(kWideTermThreads)[m
+[32m+[m[32msampler_wide_drawn_res_kernel(const int* __restrict__ ids, int n_vocab, const SamplerParams p,[m
+[32m+[m[32m                              double* __restrict__ e, double* __restrict__ part, const WideRow* __restrict__ st) {[m
+[32m+[m[32m    const int t = blockIdx.y;[m
+[32m+[m[32m    if (t >= p.n_drawn || st[t].accepted) return;[m
+[32m+[m[32m    __shared__ int h_id[kWideQHash];[m
+[32m+[m[32m    __shared__ float h_p[kWideQHash];[m
+[32m+[m[32m    const int* qi = p.q_ids + (size_t) t * p.q_n;[m
+[32m+[m[32m    const float* qp = p.q_p + (size_t) t * p.q_n;[m
+[32m+[m[32m    wide_q_hash_build(h_id, h_p, qi, qp, p.q_n);[m
+[32m+[m[32m    const int c0 = (int) blockIdx.x * kWideTermChunks;[m
+[32m+[m[32m    const int n = st[t].n_keep;[m
+[32m+[m[32m    const double inv_tot = 1.0 / st[t].total2;[m
+[32m+[m[32m    const int* irow = ids + (size_t) t * n_vocab;[m
+[32m+[m[32m    double* er = e + (size_t) t * n_vocab;[m
+[32m+[m[32m    const int C = (n + kWideChunks - 1) / kWideChunks;[m
+[32m+[m[32m    const int lo = min(n, c0 * C), hi = min(n, (c0 + kWideTermChunks) * C);[m
+[32m+[m[32m    for (int i = lo + (int) threadIdx.x; i < hi; i += kWideTermThreads) {[m
+[32m+[m[32m        const double pv = er[i] * inv_tot;[m
+[32m+[m[32m        const double qv = wide_q_lookup(h_id, h_p, qi, qp, p.q_n, irow[i]);[m
+[32m+[m[32m        er[i] = pv > qv ? pv - qv : 0.0;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    __syncthreads();[m
+[32m+[m[32m    if (threadIdx.x >= kWideTermChunks) return;[m
+[32m+[m[32m    const int c = c0 + (int) threadIdx.x;[m
+[32m+[m[32m    const int clo = min(n, c * C), chi = min(n, clo + C);[m
+[32m+[m[32m    double s = 0.0;[m
+[32m+[m[32m    for (int i = clo; i < chi; ++i) s += er[i];[m
+[32m+[m[32m    part[(size_t) t * kWideChunks + c] = s;[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32m__global__ void __launch_bounds__(32)[m
+[32m+[m[32msampler_wide_drawn_search_kernel(int n_vocab, const SamplerParams p, const double* __restrict__ e,[m
+[32m+[m[32m                                 const double* __restrict__ pre, WideRow* __restrict__ st) {[m
+[32m+[m[32m    const int t = blockIdx.y;[m
+[32m+[m[32m    if (t >= p.n_drawn || st[t].accepted || !(st[t].total_res > 0.0)) return;[m
+[32m+[m[32m    const int c = (int) (blockIdx.x * 32 + threadIdx.x);[m
+[32m+[m[32m    WideRow& r = st[t];[m
+[32m+[m[32m    const int n = r.n_keep;[m
+[32m+[m[32m    const int C = (n + kWideChunks - 1) / kWideChunks;[m
+[32m+[m[32m    const int lo = min(n, c * C), hi = min(n, lo + C);[m
+[32m+[m[32m    const double* er = e + (size_t) t * n_vocab;[m
+[32m+[m[32m    const double thr = (double) philox_uniform(p.seed, p.counter + (uint64_t) t) * r.total_res;[m
+[32m+[m[32m    double cum = pre[(size_t) t * kWideChunks + c];[m
+[32m+[m[32m    for (int i = lo; i < hi; ++i) {[m
+[32m+[m[32m        const double rv = er[i];[m
+[32m+[m[32m        if (rv <= 0.0) continue;[m
+[32m+[m[32m        cum += rv;[m
+[32m+[m[32m        if (thr < cum) { atomicMin(&r.res_pick, i); break; }[m
+[32m+[m[32m    }[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32m__global__ void sampler_wide_drawn_out_kernel(const int* __restrict__ ids, int n_vocab, int n_rows, int n_drawn,[m
+[32m+[m[32m                                              const double* __restrict__ e, const WideRow* __restrict__ st,[m
+[32m+[m[32m                                              int t0, int* __restrict__ out) {[m
+[32m+[m[32m    const int t = (int) (blockIdx.x * blockDim.x + threadIdx.x);[m
+[32m+[m[32m    if (t >= n_rows || t >= n_drawn) return;[m
+[32m+[m[32m    const WideRow& r = st[t];[m
+[32m+[m[32m    if (r.accepted || !(r.total_res > 0.0)) return;[m
+[32m+[m[32m    if (r.res_pick < r.n_keep) {[m
+[32m+[m[32m        out[t0 + t] = ids[(size_t) t * n_vocab + r.res_pick];[m
+[32m+[m[32m    } else {[m
+[32m+[m[32m        // fp rounding safety: last entry with positive residual mass[m
+[32m+[m[32m        const double* er = e + (size_t) t * n_vocab;[m
+[32m+[m[32m        for (int i = r.n_keep - 1; i >= 0; --i) {[m
+[32m+[m[32m            if (er[i] > 0.0) { out[t0 + t] = ids[(size_t) t * n_vocab + i]; return; }[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32m// ---- Sort-free exact wide drawn path (top_k == 0/all, top_p >= 1, min_p <= 0, qprob == nullptr):[m
+[32m+[m[32m// Avoids radix-sorting 200K logits per row (~850 us -> ~35 us) while remaining 100% exact in double precision.[m
+[32m+[m[32m__device__ __forceinline__ void wide_nosort_block_bitmap(const int* __restrict__ hrow, int hlen, int n_vocab, int blo,[m
+[32m+[m[32m                                                         unsigned int* __restrict__ bits, bool use_bits) {[m
+[32m+[m[32m    if (!use_bits) return;[m
+[32m+[m[32m    for (int w = threadIdx.x; w < kWideBlockSpan / 32; w += blockDim.x) bits[w] = 0u;[m
+[32m+[m[32m    __syncthreads();[m
+[32m+[m[32m    for (int i = threadIdx.x; i < hlen; i += blockDim.x) {[m
+[32m+[m[32m        const int h = hrow[i];[m
+[32m+[m[32m        if (h >= 0 && h < n_vocab && h >= blo && h - blo < kWideBlockSpan)[m
+[32m+[m[32m            atomicOr(&bits[(h - blo) >> 5], 1u << ((h - blo) & 31));[m
+[32m+[m[32m    }[m
+[32m+[m[32m    __syncthreads();[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32m__global__ void __launch_bounds__(kWideKeyThreads)[m
+[32m+[m[32msampler_wide_nosort_stats_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history,[m
+[32m+[m[32m                                 int history_len, const SamplerParams p, double* __restrict__ bmax,[m
+[32m+[m[32m                                 double* __restrict__ bsum, WideRow* __restrict__ st) {[m
+[32m+[m[32m    const int t = blockIdx.y;[m
+[32m+[m[32m    const int bidx = (int) blockIdx.x;[m
+[32m+[m[32m    const int blo = bidx * kWideBlockSpan;[m
+[32m+[m[32m    const float* l = logits + (size_t) t * n_vocab;[m
+[32m+[m[32m    const float ninf = __int_as_float(0xff800000);[m
+[32m+[m[32m    const int* hrow = history ? history + (size_t) t * history_len : nullptr;[m
+[32m+[m[32m    int hlen = 0;[m
+[32m+[m[32m    if (hrow) {[m
+[32m+[m[32m        hlen = p.penalty_last_n < history_len ? p.penalty_last_n : history_len;[m
+[32m+[m[32m        if (hlen < 0) hlen = 0;[m
+[32m+[m[32m        hrow += history_len - hlen;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    __shared__ unsigned int bits[kWideBlockSpan / 32];[m
+[32m+[m[32m    const bool use_bits = hrow != nullptr && hlen > 0;[m
+[32m+[m[32m    wide_nosort_block_bitmap(hrow, hlen, n_vocab, blo, bits, use_bits);[m
+[32m+[m[32m    const int draft = (t < p.n_drawn && p.drafts != nullptr) ? p.drafts[t] : -1;[m
+[32m+[m[32m    if (bidx == 0 && threadIdx.x == 0 && (draft < 0 || draft >= n_vocab)) st[t].s_draft = ninf;[m
+[32m+[m[32m    constexpr int kPerT = kWideBlockSpan / kWideKeyThreads;   // 16[m
+[32m+[m[32m    float s[kPerT];[m
+[32m+[m[32m    float lm = ninf;[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m    for (int j = 0; j < kPerT; ++j) {[m
+[32m+[m[32m        const int b = threadIdx.x + j * kWideKeyThreads;[m
+[32m+[m[32m        const int v = blo + b;[m
+[32m+[m[32m        float x = ninf;[m
+[32m+[m[32m        if (v < n_vocab) {[m
+[32m+[m[32m            x = p.logit_bias ? l[v] + p.logit_bias[v] : l[v];[m
+[32m+[m[32m            if (use_bits && (bits[b >> 5] & (1u << (b & 31)))) x = apply_penalties(x, history_count(hrow, hlen, v), p);[m
+[32m+[m[32m            if (!(x > ninf)) x = ninf;[m
+[32m+[m[32m            if (v == draft) st[t].s_draft = x;[m
+[32m+[m[32m        }[m
+[32m+[m[32m        s[j] = x;[m
+[32m+[m[32m        if (x > lm) lm = x;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    __shared__ float sm[8];[m
+[32m+[m[32m    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m    for (int o = 16; o > 0; o >>= 1) lm = fmaxf(lm, __shfl_xor_sync(kFullMask, lm, o));[m
+[32m+[m[32m    if (lane == 0) sm[warp] = lm;[m
+[32m+[m[32m    __syncthreads();[m
+[32m+[m[32m    if (warp == 0) {[m
+[32m+[m[32m        float bm = lane < 8 ? sm[lane] : ninf;[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m        for (int o = 4; o > 0; o >>= 1) bm = fmaxf(bm, __shfl_xor_sync(kFullMask, bm, o));[m
+[32m+[m[32m        if (lane == 0) sm[0] = bm;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    __syncthreads();[m
+[32m+[m[32m    const float bm = sm[0];[m
+[32m+[m[32m    const float inv_t = 1.0f / p.temperature;[m
+[32m+[m[32m    const double smx = (double) (bm * inv_t);[m
+[32m+[m[32m    double sum = 0.0;[m
+[32m+[m[32m    if (bm > ninf) {[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m        for (int j = 0; j < kPerT; ++j)[m
+[32m+[m[32m            if (s[j] > ninf) sum += exp((double) (s[j] * inv_t) - smx);[m
+[32m+[m[32m    }[m
+[32m+[m[32m    __shared__ double sd[8];[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(kFullMask, sum, o);[m
+[32m+[m[32m    if (lane == 0) sd[warp] = sum;[m
+[32m+[m[32m    __syncthreads();[m
+[32m+[m[32m    if (threadIdx.x == 0) {[m
+[32m+[m[32m        double tot = 0.0;[m
+[32m+[m[32m        for (int w = 0; w < 8; ++w) tot += sd[w];[m
+[32m+[m[32m        bmax[(size_t) t * kWideChunks + bidx] = (double) bm;[m
+[32m+[m[32m        bsum[(size_t) t * kWideChunks + bidx] = tot;[m
+[32m+[m[32m    }[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32m__global__ void __launch_bounds__(128)[m
+[32m+[m[32msampler_wide_nosort_accept_kernel(int nb, int n_vocab, const SamplerParams p, const double* __restrict__ bmax,[m
+[32m+[m[32m                                  const double* __restrict__ bsum, WideRow* __restrict__ st, int t0, int* __restrict__ out) {[m
+[32m+[m[32m    const int t = blockIdx.x;[m
+[32m+[m[32m    const float ninf = __int_as_float(0xff800000);[m
+[32m+[m[32m    const double* bm = bmax + (size_t) t * kWideChunks;[m
+[32m+[m[32m    const double* bs = bsum + (size_t) t * kWideChunks;[m
+[32m+[m[32m    float mx = ninf;[m
+[32m+[m[32m    for (int b = threadIdx.x; b < nb; b += blockDim.x) {[m
+[32m+[m[32m        const float v = (float) bm[b];[m
+[32m+[m[32m        if (v > mx) mx = v;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    __shared__ float sm[4];[m
+[32m+[m[32m    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(kFullMask, mx, o));[m
+[32m+[m[32m    if (lane == 0) sm[warp] = mx;[m
+[32m+[m[32m    __syncthreads();[m
+[32m+[m[32m    if (threadIdx.x == 0) {[m
+[32m+[m[32m        float gmx = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));[m
+[32m+[m[32m        sm[0] = gmx;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    __syncthreads();[m
+[32m+[m[32m    mx = sm[0];[m
+[32m+[m[32m    const float inv_t = 1.0f / p.temperature;[m
+[32m+[m[32m    const double smx = (double) (mx * inv_t);[m
+[32m+[m[32m    double tot = 0.0;[m
+[32m+[m[32m    if (mx > ninf) {[m
+[32m+[m[32m        for (int b = threadIdx.x; b < nb; b += blockDim.x) {[m
+[32m+[m[32m            const float v = (float) bm[b];[m
+[32m+[m[32m            if (v > ninf) tot += bs[b] * exp((double) (v * inv_t) - smx);[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m[32m    __shared__ double sd[4];[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m    for (int o = 16; o > 0; o >>= 1) tot += __shfl_xor_sync(kFullMask, tot, o);[m
+[32m+[m[32m    if (lane == 0) sd[warp] = tot;[m
+[32m+[m[32m    __syncthreads();[m
+[32m+[m[32m    if (threadIdx.x != 0) return;[m
+[32m+[m[32m    const double total2 = sd[0] + sd[1] + sd[2] + sd[3];[m
+[32m+[m[32m    st[t].mx = mx;[m
+[32m+[m[32m    st[t].total2 = total2;[m
+[32m+[m[32m    if (!(mx > ninf) || !(total2 > 0.0)) {[m
+[32m+[m[32m        out[t0 + t] = 0;[m
+[32m+[m[32m        st[t].accepted = 1;[m
+[32m+[m[32m        return;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    if (t < p.n_drawn && p.drafts != nullptr) {[m
+[32m+[m[32m        const int d = p.drafts[t];[m
+[32m+[m[32m        const float sdraft = st[t].s_draft;[m
+[32m+[m[32m        const double pd = (d >= 0 && d < n_vocab && sdraft > ninf) ? exp((double) (sdraft * inv_t) - smx) / total2 : 0.0;[m
+[32m+[m[32m        const int* qi = p.q_ids + (size_t) t * p.q_n;[m
+[32m+[m[32m        const float* qp = p.q_p + (size_t) t * p.q_n;[m
+[32m+[m[32m        double qd = 0.0;[m
+[32m+[m[32m        for (int j = 0; j < p.q_n; ++j)[m
+[32m+[m[32m            if (qi[j] == d) { qd = (double) qp[j]; break; }[m
+[32m+[m[32m        const float keep = philox_uniform(p.seed, p.counter + (uint64_t) t, kPhiloxKeep);[m
+[32m+[m[32m        if (qd > 0.0 && (pd >= qd || (double) keep * qd < pd)) {[m
+[32m+[m[32m            out[t0 + t] = d;[m
+[32m+[m[32m            st[t].accepted = 1;[m
+[32m+[m[32m            return;[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m[32m    st[t].accepted = 0;[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32m__global__ void __launch_bounds__(kWideKeyThreads)[m
+[32m+[m[32msampler_wide_nosort_res_sum_kernel(const float* __restrict__ logits, int n_vocab, int nb, const int* __restrict__ history,[m
+[32m+[m[32m                                   int history_len, const SamplerParams p, const WideRow* __restrict__ st,[m
+[32m+[m[32m                                   double* __restrict__ bres) {[m
+[32m+[m[32m    const int t = blockIdx.y;[m
+[32m+[m[32m    if (st[t].accepted) return;[m
+[32m+[m[32m    const int bidx = (int) blockIdx.x;[m
+[32m+[m[32m    const int blo = bidx * kWideBlockSpan;[m
+[32m+[m[32m    const float* l = logits + (size_t) t * n_vocab;[m
+[32m+[m[32m    const float ninf = __int_as_float(0xff800000);[m
+[32m+[m[32m    const int* hrow = history ? history + (size_t) t * history_len : nullptr;[m
+[32m+[m[32m    int hlen = 0;[m
+[32m+[m[32m    if (hrow) {[m
+[32m+[m[32m        hlen = p.penalty_last_n < history_len ? p.penalty_last_n : history_len;[m
+[32m+[m[32m        if (hlen < 0) hlen = 0;[m
+[32m+[m[32m        hrow += history_len - hlen;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    __shared__ unsigned int bits[kWideBlockSpan / 32];[m
+[32m+[m[32m    const bool use_bits = hrow != nullptr && hlen > 0;[m
+[32m+[m[32m    wide_nosort_block_bitmap(hrow, hlen, n_vocab, blo, bits, use_bits);[m
+[32m+[m[32m    __shared__ int h_id[kWideQHash];[m
+[32m+[m[32m    __shared__ float h_p[kWideQHash];[m
+[32m+[m[32m    const bool sub_q = t < p.n_drawn && p.q_n > 0;[m
+[32m+[m[32m    const int* qi = sub_q ? p.q_ids + (size_t) t * p.q_n : nullptr;[m
+[32m+[m[32m    const float* qp = sub_q ? p.q_p + (size_t) t * p.q_n : nullptr;[m
+[32m+[m[32m    if (sub_q) wide_q_hash_build(h_id, h_p, qi, qp, p.q_n);[m
+[32m+[m[32m    const float inv_t = 1.0f / p.temperature;[m
+[32m+[m[32m    const double smx = (double) (st[t].mx * inv_t);[m
+[32m+[m[32m    const double inv_tot = 1.0 / st[t].total2;[m
+[32m+[m[32m    double sum = 0.0;[m
+[32m+[m[32m    for (int b = threadIdx.x; b < kWideBlockSpan && blo + b < n_vocab; b += blockDim.x) {[m
+[32m+[m[32m        const int v = blo + b;[m
+[32m+[m[32m        float x = p.logit_bias ? l[v] + p.logit_bias[v] : l[v];[m
+[32m+[m[32m        if (use_bits && (bits[b >> 5] & (1u << (b & 31)))) x = apply_penalties(x, history_count(hrow, hlen, v), p);[m
+[32m+[m[32m        if (!(x > ninf)) continue;[m
+[32m+[m[32m        const double pv = exp((double) (x * inv_t) - smx) * inv_tot;[m
+[32m+[m[32m        if (sub_q) {[m
+[32m+[m[32m            const double qv = wide_q_lookup(h_id, h_p, qi, qp, p.q_n, v);[m
+[32m+[m[32m            if (pv > qv) sum += pv - qv;[m
+[32m+[m[32m        } else {[m
+[32m+[m[32m            sum += pv;[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m[32m    __shared__ double sd[8];[m
+[32m+[m[32m    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(kFullMask, sum, o);[m
+[32m+[m[32m    if (lane == 0) sd[warp] = sum;[m
+[32m+[m[32m    __syncthreads();[m
+[32m+[m[32m    if (threadIdx.x == 0) {[m
+[32m+[m[32m        double tot = 0.0;[m
+[32m+[m[32m        for (int w = 0; w < 8; ++w) tot += sd[w];[m
+[32m+[m[32m        bres[(size_t) t * nb + bidx] = tot;[m
+[32m+[m[32m    }[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32m__global__ void __launch_bounds__(kWideKeyThreads)[m
+[32m+[m[32msampler_wide_nosort_res_pick_kernel(const float* __restrict__ logits, int n_vocab, int nb,[m
+[32m+[m[32m                                    const int* __restrict__ history, int history_len, const SamplerParams p,[m
+[32m+[m[32m                                    const double* __restrict__ bmax, const double* __restrict__ bsum,[m
+[32m+[m[32m                                    const double* __restrict__ bres, const WideRow* __restrict__ st,[m
+[32m+[m[32m                                    int t0, int* __restrict__ out) {[m
+[32m+[m[32m    const int t = blockIdx.x;[m
+[32m+[m[32m    if (st[t].accepted) return;[m
+[32m+[m[32m    __shared__ int s_bwin, s_use_p, s_wtid;[m
+[32m+[m[32m    __shared__ double s_thr, s_pre;[m
+[32m+[m[32m    const float inv_t = 1.0f / p.temperature;[m
+[32m+[m[32m    const double smx = (double) (st[t].mx * inv_t);[m
+[32m+[m[32m    const double inv_tot = 1.0 / st[t].total2;[m
+[32m+[m[32m    const float ninf = __int_as_float(0xff800000);[m
+[32m+[m[32m    if (threadIdx.x == 0) {[m
+[32m+[m[32m        const double* br = bres + (size_t) t * nb;[m
+[32m+[m[32m        double tot = 0.0;[m
+[32m+[m[32m        for (int b = 0; b < nb; ++b) tot += br[b];[m
+[32m+[m[32m        int use_p = !(tot > 0.0) ? 1 : 0;[m
+[32m+[m[32m        const float u = philox_uniform(p.seed, p.counter + (uint64_t) t);[m
+[32m+[m[32m        if (use_p) {[m
+[32m+[m[32m            const double* bm = bmax + (size_t) t * kWideChunks;[m
+[32m+[m[32m            const double* bs = bsum + (size_t) t * kWideChunks;[m
+[32m+[m[32m            const double thr = (double) u * st[t].total2;[m
+[32m+[m[32m            double cum = 0.0;[m
+[32m+[m[32m            int win = 0, last_pos = 0;[m
+[32m+[m[32m            double pre = 0.0, last_pre = 0.0;[m
+[32m+[m[32m            bool found = false;[m
+[32m+[m[32m            for (int b = 0; b < nb; ++b) {[m
+[32m+[m[32m                const float v = (float) bm[b];[m
+[32m+[m[32m                const double w = v > ninf ? bs[b] * exp((double) (v * inv_t) - smx) : 0.0;[m
+[32m+[m[32m                if (w > 0.0) { last_pos = b; last_pre = cum; }[m
+[32m+[m[32m                if (!found && thr < cum + w) { win = b; pre = cum; found = true; break; }[m
+[32m+[m[32m                cum += w;[m
+[32m+[m[32m            }[m
+[32m+[m[32m            s_bwin = found ? win : last_pos;[m
+[32m+[m[32m            s_pre = found ? pre : last_pre;[m
+[32m+[m[32m            s_thr = thr;[m
+[32m+[m[32m        } else {[m
+[32m+[m[32m            const double thr = (double) u * tot;[m
+[32m+[m[32m            double cum = 0.0;[m
+[32m+[m[32m            int win = 0, last_pos = 0;[m
+[32m+[m[32m            double pre = 0.0, last_pre = 0.0;[m
+[32m+[m[32m            bool found = false;[m
+[32m+[m[32m            for (int b = 0; b < nb; ++b) {[m
+[32m+[m[32m                const double w = br[b];[m
+[32m+[m[32m                if (w > 0.0) { last_pos = b; last_pre = cum; }[m
+[32m+[m[32m                if (!found && thr < cum + w) { win = b; pre = cum; found = true; break; }[m
+[32m+[m[32m                cum += w;[m
+[32m+[m[32m            }[m
+[32m+[m[32m            s_bwin = found ? win : last_pos;[m
+[32m+[m[32m            s_pre = found ? pre : last_pre;[m
+[32m+[m[32m            s_thr = thr;[m
+[32m+[m[32m        }[m
+[32m+[m[32m        s_use_p = use_p;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    __syncthreads();[m
+[32m+[m[32m    const int bwin = s_bwin;[m
+[32m+[m[32m    const int blo = bwin * kWideBlockSpan;[m
+[32m+[m[32m    const float* l = logits + (size_t) t * n_vocab;[m
+[32m+[m[32m    const int* hrow = history ? history + (size_t) t * history_len : nullptr;[m
+[32m+[m[32m    int hlen = 0;[m
+[32m+[m[32m    if (hrow) {[m
+[32m+[m[32m        hlen = p.penalty_last_n < history_len ? p.penalty_last_n : history_len;[m
+[32m+[m[32m        if (hlen < 0) hlen = 0;[m
+[32m+[m[32m        hrow += history_len - hlen;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    __shared__ unsigned int bits[kWideBlockSpan / 32];[m
+[32m+[m[32m    const bool use_bits = hrow != nullptr && hlen > 0;[m
+[32m+[m[32m    wide_nosort_block_bitmap(hrow, hlen, n_vocab, blo, bits, use_bits);[m
+[32m+[m[32m    __shared__ int h_id[kWideQHash];[m
+[32m+[m[32m    __shared__ float h_p[kWideQHash];[m
+[32m+[m[32m    const bool sub_q = !s_use_p && t < p.n_drawn && p.q_n > 0;[m
+[32m+[m[32m    const int* qi = sub_q ? p.q_ids + (size_t) t * p.q_n : nullptr;[m
+[32m+[m[32m    const float* qp = sub_q ? p.q_p + (size_t) t * p.q_n : nullptr;[m
+[32m+[m[32m    if (sub_q) wide_q_hash_build(h_id, h_p, qi, qp, p.q_n);[m
+[32m+[m[32m    constexpr int kPerT = kWideBlockSpan / kWideKeyThreads;   // 16 contiguous elements per thread[m
+[32m+[m[32m    double rw[kPerT];[m
+[32m+[m[32m    double tsum = 0.0;[m
+[32m+[m[32m    const int b0 = threadIdx.x * kPerT;[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m    for (int j = 0; j < kPerT; ++j) {[m
+[32m+[m[32m        const int b = b0 + j;[m
+[32m+[m[32m        const int v = blo + b;[m
+[32m+[m[32m        double w = 0.0;[m
+[32m+[m[32m        if (v < n_vocab) {[m
+[32m+[m[32m            float x = p.logit_bias ? l[v] + p.logit_bias[v] : l[v];[m
+[32m+[m[32m            if (use_bits && (bits[b >> 5] & (1u << (b & 31)))) x = apply_penalties(x, history_count(hrow, hlen, v), p);[m
+[32m+[m[32m            if (x > ninf) {[m
+[32m+[m[32m                if (s_use_p) {[m
+[32m+[m[32m                    w = exp((double) (x * inv_t) - smx);[m
+[32m+[m[32m                } else {[m
+[32m+[m[32m                    const double pv = exp((double) (x * inv_t) - smx) * inv_tot;[m
+[32m+[m[32m                    if (sub_q) {[m
+[32m+[m[32m                        const double qv = wide_q_lookup(h_id, h_p, qi, qp, p.q_n, v);[m
+[32m+[m[32m                        w = pv > qv ? pv - qv : 0.0;[m
+[32m+[m[32m                    } else {[m
+[32m+[m[32m                        w = pv;[m
+[32m+[m[32m                    }[m
+[32m+[m[32m                }[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m        rw[j] = w;[m
+[32m+[m[32m        tsum += w;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    __shared__ double tsums[kWideKeyThreads];[m
+[32m+[m[32m    tsums[threadIdx.x] = tsum;[m
+[32m+[m[32m    __syncthreads();[m
+[32m+[m[32m    if (threadIdx.x == 0) {[m
+[32m+[m[32m        double cum = s_pre;[m
+[32m+[m[32m        const double thr = s_thr;[m
+[32m+[m[32m        int wtid = 0, last_t = 0;[m
+[32m+[m[32m        double wpre = cum, last_pre = cum;[m
+[32m+[m[32m        bool found = false;[m
+[32m+[m[32m        for (int i = 0; i < kWideKeyThreads; ++i) {[m
+[32m+[m[32m            if (tsums[i] > 0.0) { last_t = i; last_pre = cum; }[m
+[32m+[m[32m            if (!found && thr < cum + tsums[i]) { wtid = i; wpre = cum; found = true; break; }[m
+[32m+[m[32m            cum += tsums[i];[m
+[32m+[m[32m        }[m
+[32m+[m[32m        s_wtid = found ? wtid : last_t;[m
+[32m+[m[32m        s_pre = found ? wpre : last_pre;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    __syncthreads();[m
+[32m+[m[32m    if ((int) threadIdx.x == s_wtid) {[m
+[32m+[m[32m        double cum = s_pre;[m
+[32m+[m[32m        const double thr = s_thr;[m
+[32m+[m[32m        int last_v = 0;[m
+[32m+[m[32m        for (int j = 0; j < kPerT; ++j) {[m
+[32m+[m[32m            if (rw[j] > 0.0) {[m
+[32m+[m[32m                last_v = blo + b0 + j;[m
+[32m+[m[32m                cum += rw[j];[m
+[32m+[m[32m                if (thr < cum) { out[t0 + t] = last_v; return; }[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m        out[t0 + t] = last_v;[m
+[32m+[m[32m    }[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32mconstexpr int kHipRadixBits = 8;[m
+[32m+[m[32mconstexpr int kHipRadixBins = 1 << kHipRadixBits;[m
+[32m+[m[32mconstexpr int kHipRadixThreads = 256;[m
+[32m+[m[32mconstexpr int kHipRadixItems = 4;[m
+[32m+[m[32mconstexpr int kHipRadixBlockSpan = kHipRadixThreads * kHipRadixItems;[m
+[32m+[m
+[32m+[m[32m__global__ void __launch_bounds__(kHipRadixThreads)[m
+[32m+[m[32mhip_radix_hist_batched_kernel(const unsigned* __restrict__ keys, unsigned* __restrict__ block_hist,[m
+[32m+[m[32m                              int n, int blocks_per_row, int shift) {[m
+[32m+[m[32m    __shared__ unsigned s_wave_hist[8][kHipRadixBins];[m
+[32m+[m[32m    const int tid = (int) threadIdx.x;[m
+[32m+[m[32m    const int row = (int) blockIdx.y;[m
+[32m+[m[32m    const int blk = (int) blockIdx.x;[m
+[32m+[m[32m    const int ws = (int) warpSize;[m
+[32m+[m[32m    const int lane = (int) __lane_id();[m
+[32m+[m[32m    const int wave = (ws == 32) ? (tid >> 5) : (tid >> 6);[m
+[32m+[m[32m    const int n_waves = (ws == 32) ? 8 : 4;[m
+[32m+[m
+[32m+[m[32m    for (int w = 0; w < n_waves; ++w) s_wave_hist[w][tid] = 0u;[m
+[32m+[m
+[32m+[m[32m    const unsigned* row_keys = keys + (size_t) row * n;[m
+[32m+[m[32m    const int blk_base = blk * kHipRadixBlockSpan;[m
+[32m+[m[32m    unsigned kk[kHipRadixItems];[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m    for (int item = 0; item < kHipRadixItems; ++item) {[m
+[32m+[m[32m        const int idx = blk_base + item * kHipRadixThreads + tid;[m
+[32m+[m[32m        kk[item] = (idx < n) ? row_keys[idx] : 0u;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    __syncthreads();[m
+[32m+[m
+[32m+[m[32m    const unsigned long long below_mask = (1ULL << lane) - 1ULL;[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m    for (int item = 0; item < kHipRadixItems; ++item) {[m
+[32m+[m[32m        const int item_base = blk_base + item * kHipRadixThreads;[m
+[32m+[m[32m        if (item_base < n) {[m
+[32m+[m[32m            const int idx = item_base + tid;[m
+[32m+[m[32m            const bool valid = idx < n;[m
+[32m+[m[32m            const unsigned d = valid ? ((kk[item] >> shift) & 255u) : 0u;[m
+[32m+[m[32m            unsigned long long peer = __ballot(valid);[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m            for (int bit = 0; bit < kHipRadixBits; ++bit) {[m
+[32m+[m[32m                const bool b = (d >> bit) & 1u;[m
+[32m+[m[32m                const unsigned long long bm = __ballot(b);[m
+[32m+[m[32m                peer &= (b ? bm : ~bm);[m
+[32m+[m[32m            }[m
+[32m+[m[32m            if (valid && (peer & below_mask) == 0ULL) {[m
+[32m+[m[32m                s_wave_hist[wave][d] += (unsigned) __popcll(peer);[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m[32m    __syncthreads();[m
+[32m+[m
+[32m+[m[32m    unsigned sum = 0u;[m
+[32m+[m[32m    for (int w = 0; w < n_waves; ++w) sum += s_wave_hist[w][tid];[m
+[32m+[m[32m    block_hist[((size_t) row * blocks_per_row + blk) * kHipRadixBins + tid] = sum;[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32m__global__ void __launch_bounds__(kHipRadixThreads)[m
+[32m+[m[32mhip_radix_scan_batched_kernel(unsigned* __restrict__ block_hist, int n_rows, int blocks_per_row) {[m
+[32m+[m[32m    __shared__ unsigned s_wave_totals[8];[m
+[32m+[m[32m    const int tid = (int) threadIdx.x;[m
+[32m+[m[32m    const int row = (int) blockIdx.x;[m
+[32m+[m[32m    if (row >= n_rows) return;[m
+[32m+[m[32m    const int ws = (int) warpSize;[m
+[32m+[m[32m    const int lane = (int) __lane_id();[m
+[32m+[m[32m    const int wave = (ws == 32) ? (tid >> 5) : (tid >> 6);[m
+[32m+[m[32m    const int n_waves = (ws == 32) ? 8 : 4;[m
+[32m+[m
+[32m+[m[32m    const size_t base = (size_t) row * blocks_per_row * kHipRadixBins + tid;[m
+[32m+[m[32m    unsigned run = 0u;[m
+[32m+[m[32m    int b = 0;[m
+[32m+[m[32m    for (; b + 3 < blocks_per_row; b += 4) {[m
+[32m+[m[32m        const size_t i0 = base + (size_t) b * kHipRadixBins;[m
+[32m+[m[32m        const unsigned c0 = block_hist[i0];[m
+[32m+[m[32m        const unsigned c1 = block_hist[i0 + kHipRadixBins];[m
+[32m+[m[32m        const unsigned c2 = block_hist[i0 + 2 * kHipRadixBins];[m
+[32m+[m[32m        const unsigned c3 = block_hist[i0 + 3 * kHipRadixBins];[m
+[32m+[m[32m        block_hist[i0] = run;[m
+[32m+[m[32m        block_hist[i0 + kHipRadixBins] = run + c0;[m
+[32m+[m[32m        block_hist[i0 + 2 * kHipRadixBins] = run + c0 + c1;[m
+[32m+[m[32m        block_hist[i0 + 3 * kHipRadixBins] = run + c0 + c1 + c2;[m
+[32m+[m[32m        run += c0 + c1 + c2 + c3;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    for (; b < blocks_per_row; ++b) {[m
+[32m+[m[32m        const size_t idx = base + (size_t) b * kHipRadixBins;[m
+[32m+[m[32m        const unsigned c = block_hist[idx];[m
+[32m+[m[32m        block_hist[idx] = run;[m
+[32m+[m[32m        run += c;[m
+[32m+[m[32m    }[m
+[32m+[m
+[32m+[m[32m    unsigned incl = run;[m
+[32m+[m[32m    for (int off = 1; off < ws; off <<= 1) {[m
+[32m+[m[32m        const unsigned o = __shfl_up(incl, (unsigned) off, ws);[m
+[32m+[m[32m        if (lane >= off) incl += o;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    if (lane == ws - 1) s_wave_totals[wave] = incl;[m
+[32m+[m[32m    __syncthreads();[m
+[32m+[m[32m    if (wave == 0) {[m
+[32m+[m[32m        unsigned wt = (lane < n_waves) ? s_wave_totals[lane] : 0u;[m
+[32m+[m[32m        for (int off = 1; off < 8; off <<= 1) {[m
+[32m+[m[32m            const unsigned o = __shfl_up(wt, (unsigned) off, ws);[m
+[32m+[m[32m            if (lane >= off) wt += o;[m
+[32m+[m[32m        }[m
+[32m+[m[32m        if (lane < n_waves) s_wave_totals[lane] = wt;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    __syncthreads();[m
+[32m+[m[32m    const unsigned wave_excl = (wave > 0) ? s_wave_totals[wave - 1] : 0u;[m
+[32m+[m[32m    const unsigned bin_offset = wave_excl + (incl - run);[m
+[32m+[m
+[32m+[m[32m    if (bin_offset != 0u) {[m
+[32m+[m[32m        b = 0;[m
+[32m+[m[32m        for (; b + 3 < blocks_per_row; b += 4) {[m
+[32m+[m[32m            const size_t i0 = base + (size_t) b * kHipRadixBins;[m
+[32m+[m[32m            block_hist[i0] += bin_offset;[m
+[32m+[m[32m            block_hist[i0 + kHipRadixBins] += bin_offset;[m
+[32m+[m[32m            block_hist[i0 + 2 * kHipRadixBins] += bin_offset;[m
+[32m+[m[32m            block_hist[i0 + 3 * kHipRadixBins] += bin_offset;[m
+[32m+[m[32m        }[m
+[32m+[m[32m        for (; b < blocks_per_row; ++b) {[m
+[32m+[m[32m            block_hist[base + (size_t) b * kHipRadixBins] += bin_offset;[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32m__global__ void __launch_bounds__(kHipRadixThreads)[m
+[32m+[m[32mhip_radix_scatter_batched_kernel(const unsigned* __restrict__ keys_in, const int* __restrict__ vals_in,[m
+[32m+[m[32m                                 unsigned* __restrict__ keys_out, int* __restrict__ vals_out,[m
+[32m+[m[32m                                 const unsigned* __restrict__ block_offsets, int n, int blocks_per_row, int shift) {[m
+[32m+[m[32m    __shared__ unsigned s_wave_hist[8][kHipRadixBins];[m
+[32m+[m[32m    __shared__ unsigned s_wave_base[8][kHipRadixBins];[m
+[32m+[m[32m    const int tid = (int) threadIdx.x;[m
+[32m+[m[32m    const int row = (int) blockIdx.y;[m
+[32m+[m[32m    const int blk = (int) blockIdx.x;[m
+[32m+[m[32m    const int ws = (int) warpSize;[m
+[32m+[m[32m    const int lane = (int) __lane_id();[m
+[32m+[m[32m    const int wave = (ws == 32) ? (tid >> 5) : (tid >> 6);[m
+[32m+[m[32m    const int n_waves = (ws == 32) ? 8 : 4;[m
+[32m+[m
+[32m+[m[32m    for (int w = 0; w < n_waves; ++w) s_wave_hist[w][tid] = 0u;[m
+[32m+[m[32m    unsigned my_bin_base = block_offsets[((size_t) row * blocks_per_row + blk) * kHipRadixBins + tid];[m
+[32m+[m
+[32m+[m[32m    const size_t row_off = (size_t) row * n;[m
+[32m+[m[32m    const unsigned* rk_in = keys_in + row_off;[m
+[32m+[m[32m    const int* rv_in = vals_in + row_off;[m
+[32m+[m[32m    unsigned* rk_out = keys_out + row_off;[m
+[32m+[m[32m    int* rv_out = vals_out + row_off;[m
+[32m+[m
+[32m+[m[32m    const int blk_base = blk * kHipRadixBlockSpan;[m
+[32m+[m[32m    unsigned kk[kHipRadixItems];[m
+[32m+[m[32m    int vv[kHipRadixItems];[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m    for (int item = 0; item < kHipRadixItems; ++item) {[m
+[32m+[m[32m        const int idx = blk_base + item * kHipRadixThreads + tid;[m
+[32m+[m[32m        if (idx < n) {[m
+[32m+[m[32m            kk[item] = rk_in[idx];[m
+[32m+[m[32m            vv[item] = rv_in[idx];[m
+[32m+[m[32m        } else {[m
+[32m+[m[32m            kk[item] = 0u;[m
+[32m+[m[32m            vv[item] = 0;[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m[32m    __syncthreads();[m
+[32m+[m
+[32m+[m[32m    const unsigned long long below_mask = (1ULL << lane) - 1ULL;[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m    for (int item = 0; item < kHipRadixItems; ++item) {[m
+[32m+[m[32m        const int item_base = blk_base + item * kHipRadixThreads;[m
+[32m+[m[32m        if (item_base < n) {[m
+[32m+[m[32m            const int idx = item_base + tid;[m
+[32m+[m[32m            const bool valid = idx < n;[m
+[32m+[m[32m            const unsigned k = kk[item];[m
+[32m+[m[32m            const int v = vv[item];[m
+[32m+[m[32m            const unsigned d = valid ? ((k >> shift) & 255u) : 0u;[m
+[32m+[m
+[32m+[m[32m            unsigned long long peer = __ballot(valid);[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m            for (int bit = 0; bit < kHipRadixBits; ++bit) {[m
+[32m+[m[32m                const bool b = (d >> bit) & 1u;[m
+[32m+[m[32m                const unsigned long long bm = __ballot(b);[m
+[32m+[m[32m                peer &= (b ? bm : ~bm);[m
+[32m+[m[32m            }[m
+[32m+[m[32m            unsigned wave_rank = 0u;[m
+[32m+[m[32m            if (valid) {[m
+[32m+[m[32m                wave_rank = (unsigned) __popcll(peer & below_mask);[m
+[32m+[m[32m                if (wave_rank == 0u) {[m
+[32m+[m[32m                    s_wave_hist[wave][d] = (unsigned) __popcll(peer);[m
+[32m+[m[32m                }[m
+[32m+[m[32m            }[m
+[32m+[m[32m            __syncthreads();[m
+[32m+[m
+[32m+[m[32m            unsigned run = my_bin_base;[m
+[32m+[m[32m            for (int w = 0; w < n_waves; ++w) {[m
+[32m+[m[32m                const unsigned c = s_wave_hist[w][tid];[m
+[32m+[m[32m                s_wave_hist[w][tid] = 0u;[m
+[32m+[m[32m                s_wave_base[w][tid] = run;[m
+[32m+[m[32m                run += c;[m
+[32m+[m[32m            }[m
+[32m+[m[32m            my_bin_base = run;[m
+[32m+[m[32m            __syncthreads();[m
+[32m+[m
+[32m+[m[32m            if (valid) {[m
+[32m+[m[32m                const unsigned dst = s_wave_base[wave][d] + wave_rank;[m
+[32m+[m[32m                rk_out[dst] = k;[m
+[32m+[m[32m                rv_out[dst] = v;[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32mcudaError_t hip_radix_sort_pairs_batched(void* temp, size_t& temp_bytes, const unsigned* keys_in, unsigned* keys_out,[m
+[32m+[m[32m                                         const int* vals_in, int* vals_out, int n, int n_rows, cudaStream_t s) {[m
+[32m+[m[32m    const int blocks_per_row = n > 0 ? (n + kHipRadixBlockSpan - 1) / kHipRadixBlockSpan : 1;[m
+[32m+[m[32m    const int rows = n_rows > 0 ? n_rows : 1;[m
+[32m+[m[32m    const size_t total_elems = (size_t) rows * (n > 0 ? n : 0);[m
+[32m+[m[32m    const size_t k_bytes = (total_elems * sizeof(unsigned) + 255) & ~size_t(255);[m
+[32m+[m[32m    const size_t v_bytes = (total_elems * sizeof(int) + 255) & ~size_t(255);[m
+[32m+[m[32m    const size_t h_bytes = ((size_t) rows * blocks_per_row * kHipRadixBins * sizeof(unsigned) + 255) & ~size_t(255);[m
+[32m+[m[32m    if (temp == nullptr) {[m
+[32m+[m[32m        temp_bytes = k_bytes + v_bytes + h_bytes;[m
+[32m+[m[32m        return cudaSuccess;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    if (n <= 0 || n_rows <= 0) return cudaSuccess;[m
+[32m+[m[32m    char* p = static_cast<char*>(temp);[m
+[32m+[m[32m    auto* tmp_k = reinterpret_cast<unsigned*>(p);[m
+[32m+[m[32m    auto* tmp_v = reinterpret_cast<int*>(p + k_bytes);[m
+[32m+[m[32m    auto* hist = reinterpret_cast<unsigned*>(p + k_bytes + v_bytes);[m
+[32m+[m[32m    const dim3 grid((unsigned) blocks_per_row, (unsigned) n_rows);[m
+[32m+[m[32m    for (int pass = 0; pass < 4; ++pass) {[m
+[32m+[m[32m        const int shift = pass * kHipRadixBits;[m
+[32m+[m[32m        const unsigned* src_k = (pass == 0) ? keys_in : ((pass & 1) ? tmp_k : keys_out);[m
+[32m+[m[32m        const int* src_v = (pass == 0) ? vals_in : ((pass & 1) ? tmp_v : vals_out);[m
+[32m+[m[32m        unsigned* dst_k = (pass & 1) ? keys_out : tmp_k;[m
+[32m+[m[32m        int* dst_v = (pass & 1) ? vals_out : tmp_v;[m
+[32m+[m[32m        hip_radix_hist_batched_kernel<<<grid, kHipRadixThreads, 0, s>>>(src_k, hist, n, blocks_per_row, shift);[m
+[32m+[m[32m        hip_radix_scan_batched_kernel<<<(unsigned) n_rows, kHipRadixThreads, 0, s>>>(hist, n_rows, blocks_per_row);[m
+[32m+[m[32m        hip_radix_scatter_batched_kernel<<<grid, kHipRadixThreads, 0, s>>>([m
+[32m+[m[32m            src_k, src_v, dst_k, dst_v, hist, n, blocks_per_row, shift);[m
+[32m+[m[32m    }[m
+[32m+[m[32m    return cudaGetLastError();[m
+[32m+[m[32m}[m
+[32m+[m[32m#endif[m
+[32m+[m
+ // The wide path's buffers, one set per device, for kWideRows rows of the vocabulary:[m
+ // the keys and ids in, which the passes then reuse as their terms (8 bytes an entry), the sorted keys and ids, the[m
+ // chunk sums and prefixes, the rows' scan state and the sorts' own storage, one per row: the rows' sorts run on streams[m
+[35m@@ -1463,15 +2248,29 @@[m [mstruct WideBuffers {[m
+     WideRow* rows;[m
+     char* temp;             // kWideRows sorts' storage, `temp_stride` bytes apart[m
+     size_t temp_bytes, temp_stride;[m
+[32m+[m[32m#if !defined(__HIP_PLATFORM_AMD__)[m
+     cudaStream_t side[kWideRows - 1];   // rows 1.. sort there, row 0 on the caller's stream[m
+     cudaEvent_t fork;[m
+     cudaEvent_t join[kWideRows - 1];[m
+[32m+[m[32m#endif[m
+     cudaEvent_t done;       // recorded on the caller's stream after the pass[m
+ };[m
+ [m
+ // A set's bytes for `n_vocab` entries; `temp`: one sort's storage (256-byte rounded). 0 when the sort cannot size itself.[m
+ size_t wide_set_bytes(int n_vocab, size_t& temp) {[m
+     temp = 0;[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    if (hip_radix_sort_pairs_batched(nullptr, temp, (const unsigned*) nullptr, (unsigned*) nullptr, (const int*) nullptr,[m
+[32m+[m[32m                                     (int*) nullptr, n_vocab, kWideRows, nullptr) != cudaSuccess) {[m
+[32m+[m[32m        (void) cudaGetLastError();[m
+[32m+[m[32m        return 0;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    temp = (temp + 255) / 256 * 256;[m
+[32m+[m[32m    const size_t chunks = (size_t) kWideRows * kWideChunks * sizeof(double);[m
+[32m+[m[32m    const size_t state = ((size_t) kWideRows * sizeof(WideRow) + 255) / 256 * 256;[m
+[32m+[m[32m    const size_t row = (size_t) kWideRows * n_vocab * 4;[m
+[32m+[m[32m    return 4 * row + 2 * chunks + state + temp;[m
+[32m+[m[32m#else[m
+     if (cub::DeviceRadixSort::SortPairs(nullptr, temp, (const unsigned*) nullptr, (unsigned*) nullptr, (const int*) nullptr,[m
+                                         (int*) nullptr, n_vocab, 0, 32) != cudaSuccess) {[m
+         (void) cudaGetLastError();[m
+[35m@@ -1482,6 +2281,7 @@[m [msize_t wide_set_bytes(int n_vocab, size_t& temp) {[m
+     const size_t state = ((size_t) kWideRows * sizeof(WideRow) + 255) / 256 * 256;[m
+     const size_t row = (size_t) kWideRows * n_vocab * 4;[m
+     return 4 * row + 2 * chunks + state + temp * kWideRows;[m
+[32m+[m[32m#endif[m
+ }[m
+ [m
+ bool wide_buffers(void* stream, int n_vocab, WideBuffers& out) {[m
+[35m@@ -1490,9 +2290,11 @@[m [mbool wide_buffers(void* stream, int n_vocab, WideBuffers& out) {[m
+         int n_vocab;[m
+         void* base;[m
+         size_t temp_bytes;[m
+[32m+[m[32m#if !defined(__HIP_PLATFORM_AMD__)[m
+         cudaStream_t side[kWideRows - 1];[m
+         cudaEvent_t fork;[m
+         cudaEvent_t join[kWideRows - 1];[m
+[32m+[m[32m#endif[m
+         cudaEvent_t done;[m
+         void* last;          // the stream of the last pass (nullptr: none yet)[m
+     };[m
+[35m@@ -1510,6 +2312,13 @@[m [mbool wide_buffers(void* stream, int n_vocab, WideBuffers& out) {[m
+         if (s.device == device) slot = &s;[m
+     if (slot == nullptr) {[m
+         if (stream_capturing(stream)) return false;[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m        Slot ns{device, 0, nullptr, 0, nullptr, nullptr};[m
+[32m+[m[32m        if (cudaEventCreateWithFlags(&ns.done, cudaEventDisableTiming) != cudaSuccess) {[m
+[32m+[m[32m            (void) cudaGetLastError();[m
+[32m+[m[32m            return false;[m
+[32m+[m[32m        }[m
+[32m+[m[32m#else[m
+         Slot ns{device, 0, nullptr, 0, {}, nullptr, {}, nullptr, nullptr};[m
+         bool ok = cudaEventCreateWithFlags(&ns.fork, cudaEventDisableTiming) == cudaSuccess &&[m
+                   cudaEventCreateWithFlags(&ns.done, cudaEventDisableTiming) == cudaSuccess;[m
+[35m@@ -1520,6 +2329,7 @@[m [mbool wide_buffers(void* stream, int n_vocab, WideBuffers& out) {[m
+             (void) cudaGetLastError();[m
+             return false;[m
+         }[m
+[32m+[m[32m#endif[m
+         slots.push_back(ns);[m
+         slot = &slots.back();[m
+     }[m
+[35m@@ -1551,11 +2361,13 @@[m [mbool wide_buffers(void* stream, int n_vocab, WideBuffers& out) {[m
+     out.temp = b + 4 * have + 2 * chunks + state;[m
+     out.temp_bytes = slot->temp_bytes;[m
+     out.temp_stride = slot->temp_bytes;[m
+[32m+[m[32m#if !defined(__HIP_PLATFORM_AMD__)[m
+     for (int i = 0; i < kWideRows - 1; ++i) {[m
+         out.side[i] = slot->side[i];[m
+         out.join[i] = slot->join[i];[m
+     }[m
+     out.fork = slot->fork;[m
+[32m+[m[32m#endif[m
+     out.done = slot->done;[m
+     // after the last pass, which ran on another stream (in a capture: as an external event's wait node)[m
+     const bool capturing = stream_capturing(stream);[m
+[35m@@ -1578,13 +2390,47 @@[m [mvoid sample_wide(const float* logits, int n_tokens, int n_vocab, const int* hist[m
+     const cudaStream_t cs = (cudaStream_t) stream;[m
+     const int nb = (n_vocab + kWideBlockSpan - 1) / kWideBlockSpan;[m
+     const bool hist = history != nullptr && history_len > 0 && p.penalty_last_n > 0;[m
+[32m+[m[32m    const bool nosort_drawn = p.n_drawn > 0 && k == n_vocab && p.top_p >= 1.0f && p.min_p <= 0.0f && qprob == nullptr && nb <= kWideChunks;[m
+     for (int t0 = 0; t0 < n_tokens; t0 += kWideRows) {[m
+         const int R = n_tokens - t0 < kWideRows ? n_tokens - t0 : kWideRows;[m
+         SamplerParams pr = p;[m
+         pr.counter = p.counter + (uint64_t) t0;   // row t0 + t draws Philox(seed, counter + t0 + t)[m
+[32m+[m[32m        if (p.n_drawn > 0) {[m
+[32m+[m[32m            const int nd = p.n_drawn - t0;[m
+[32m+[m[32m            pr.n_drawn = nd > 0 ? (nd < R ? nd : R) : 0;[m
+[32m+[m[32m            if (pr.n_drawn > 0) {[m
+[32m+[m[32m                pr.drafts = p.drafts + t0;[m
+[32m+[m[32m                pr.q_ids = p.q_ids + (size_t) t0 * p.q_n;[m
+[32m+[m[32m                pr.q_p = p.q_p + (size_t) t0 * p.q_n;[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m        if (nosort_drawn) {[m
+[32m+[m[32m            const float* lr = logits + (size_t) t0 * n_vocab;[m
+[32m+[m[32m            const int* hr = hist ? history + (size_t) t0 * history_len : nullptr;[m
+[32m+[m[32m            sampler_wide_nosort_stats_kernel<<<dim3((unsigned) nb, (unsigned) R), kWideKeyThreads, 0, cs>>>([m
+[32m+[m[32m                lr, n_vocab, hr, history_len, pr, w.pre, w.part, w.rows);[m
+[32m+[m[32m            sampler_wide_nosort_accept_kernel<<<(unsigned) R, 128, 0, cs>>>([m
+[32m+[m[32m                nb, n_vocab, pr, w.pre, w.part, w.rows, t0, out);[m
+[32m+[m[32m            // Reuse w.terms (R * nb doubles <= R * n_vocab doubles) for per-block residual sums.[m
+[32m+[m[32m            double* bres = w.terms;[m
+[32m+[m[32m            sampler_wide_nosort_res_sum_kernel<<<dim3((unsigned) nb, (unsigned) R), kWideKeyThreads, 0, cs>>>([m
+[32m+[m[32m                lr, n_vocab, nb, hr, history_len, pr, w.rows, bres);[m
+[32m+[m[32m            sampler_wide_nosort_res_pick_kernel<<<(unsigned) R, kWideKeyThreads, 0, cs>>>([m
+[32m+[m[32m                lr, n_vocab, nb, hr, history_len, pr, w.pre, w.part, bres, w.rows, t0, out);[m
+[32m+[m[32m            continue;[m
+[32m+[m[32m        }[m
+         sampler_wide_keys_kernel<<<dim3((unsigned) nb, (unsigned) R), kWideKeyThreads, 0, cs>>>([m
+             logits + (size_t) t0 * n_vocab, n_vocab, hist ? history + (size_t) t0 * history_len : nullptr, history_len,[m
+             pr, k, w.keys_in, w.ids_in, w.rows);[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m        size_t temp = w.temp_bytes;[m
+[32m+[m[32m        const cudaError_t se = hip_radix_sort_pairs_batched([m
+[32m+[m[32m            w.temp, temp, w.keys_in, w.keys, w.ids_in, w.ids, n_vocab, R, cs);[m
+[32m+[m[32m        if (se != cudaSuccess) {[m
+[32m+[m[32m            basalt::log::error("basalt", "sample_tokens sort: %s", cudaGetErrorString(se));[m
+[32m+[m[32m            std::exit(1);[m
+[32m+[m[32m        }[m
+[32m+[m[32m#else[m
+         // each row's sort on a stream of its own, joined before the terms[m
+         if (R > 1 && cudaEventRecord(w.fork, cs) != cudaSuccess) {[m
+             basalt::log::error("basalt", "sample_tokens sort: cannot fork the rows' sorts");[m
+[35m@@ -1609,6 +2455,7 @@[m [mvoid sample_wide(const float* logits, int n_tokens, int n_vocab, const int* hist[m
+                 basalt::log::error("basalt", "sample_tokens sort: cannot join the rows' sorts");[m
+                 std::exit(1);[m
+             }[m
+[32m+[m[32m#endif[m
+         const dim3 grid(kWideChunks / 32, (unsigned) R), tgrid(kWideChunks / kWideTermChunks, (unsigned) R);[m
+         if (p.top_p < 1.0f) {[m
+             sampler_wide_terms_kernel<<<tgrid, kWideTermThreads, 0, cs>>>(w.keys, n_vocab, k, pr, 1, w.terms, w.part, w.rows);[m
+[35m@@ -1625,6 +2472,14 @@[m [mvoid sample_wide(const float* logits, int n_tokens, int n_vocab, const int* hist[m
+                                                         query != nullptr && nq > 0 ? query + t0 : nullptr, nq, w.rows);[m
+         sampler_wide_out_kernel<<<1, 32, 0, cs>>>(w.keys, w.ids, n_vocab, R, w.terms, w.rows, t0, out,[m
+                                                   qprob != nullptr ? n_query : 0, qprob);[m
+[32m+[m[32m        if (pr.n_drawn > 0) {[m
+[32m+[m[32m            sampler_wide_drawn_find_kernel<<<grid, 32, 0, cs>>>(w.ids, n_vocab, pr, w.rows);[m
+[32m+[m[32m            sampler_wide_drawn_accept_kernel<<<1, 32, 0, cs>>>(w.keys, n_vocab, R, pr, w.terms, w.rows, t0, out);[m
+[32m+[m[32m            sampler_wide_drawn_res_kernel<<<tgrid, kWideTermThreads, 0, cs>>>(w.ids, n_vocab, pr, w.terms, w.part, w.rows);[m
+[32m+[m[32m            sampler_wide_scan_kernel<<<(unsigned) R, kWideChunks, 0, cs>>>(w.part, w.pre, 3, w.rows);[m
+[32m+[m[32m            sampler_wide_drawn_search_kernel<<<grid, 32, 0, cs>>>(n_vocab, pr, w.terms, w.pre, w.rows);[m
+[32m+[m[32m            sampler_wide_drawn_out_kernel<<<1, 32, 0, cs>>>(w.ids, n_vocab, R, pr.n_drawn, w.terms, w.rows, t0, out);[m
+[32m+[m[32m        }[m
+     }[m
+     if (cudaEventRecordWithFlags(w.done, cs, stream_capturing(stream) ? cudaEventRecordExternal : 0) != cudaSuccess) {[m
+         basalt::log::error("basalt", "sample_tokens: cannot mark the wide pass done");[m
+[35m@@ -1647,6 +2502,12 @@[m [mbool sampler_wide_reserve(int n_vocab, void* stream) {[m
+ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream) {[m
+     if (n_tokens <= 0 || n_vocab <= 0) return true;[m
+     if (n_tokens > 65535) return false;[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    (void) logits;[m
+[32m+[m[32m    (void) out;[m
+[32m+[m[32m    (void) stream;[m
+[32m+[m[32m    return false;[m
+[32m+[m[32m#else[m
+     // Per device (a layer split runs on several): 1 the cluster kernel runs here, 2 it does not - thread-block clusters, code built[m
+     // for it (an older build's PTX holds a trap: the PTX version says which), and room for one cluster of kAmCtas CTAs.[m
+     static int ok[64] = {};[m
+[35m@@ -1685,12 +2546,21 @@[m [mbool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int*[m
+         std::exit(1);[m
+     }[m
+     return true;[m
+[32m+[m[32m#endif[m
+ }[m
+ [m
+ bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, const int32_t* map, int* out, float* probs,[m
+                             void* stream) {[m
+     if (n_tokens <= 0 || n_vocab <= 0) return true;[m
+     if (n_tokens > 65535) return false;[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    (void) logits;[m
+[32m+[m[32m    (void) map;[m
+[32m+[m[32m    (void) out;[m
+[32m+[m[32m    (void) probs;[m
+[32m+[m[32m    (void) stream;[m
+[32m+[m[32m    return false;[m
+[32m+[m[32m#else[m
+     // per device, as in sample_greedy_cluster: 1 runs here, 2 does not[m
+     static int ok[64] = {};[m
+     int dev = 0;[m
+[35m@@ -1729,6 +2599,7 @@[m [mbool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, cons[m
+         std::exit(1);[m
+     }[m
+     return true;[m
+[32m+[m[32m#endif[m
+ }[m
+ [m
+ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,[m
+[35m@@ -1797,10 +2668,6 @@[m [mvoid sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca[m
+             // sized for 16 rows and 64 entries at least, so a verify window or a wider top_k does not regrow it[m
+             scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax, &done);[m
+         const dim3 grid((unsigned) n_blocks, (unsigned) n_tokens);[m
+[31m-        if ((k > kSelMax || split == 3) && p.n_drawn > 0) {[m
+[31m-            basalt::log::error("basalt", "sample_tokens: drawn drafts on the wide path (a list of %d)", k);[m
+[31m-            std::exit(1);[m
+[31m-        }[m
+         if (k > kSelMax || split == 3) {[m
+             sample_wide(logits, n_tokens, n_vocab, history, history_len, p, k, out, query, n_query, qprob, stream);[m
+         } else if (scratch == nullptr) {[m

@@ -19,6 +19,20 @@ constexpr int kDsTargets = 4;         ///< target features a position carries: v
 constexpr int kDsMixes = 4;           ///< mixes of them: one per draft layer, then the Markov head's context
 constexpr int kDsRank = 256;          ///< the Markov head's rank
 constexpr int kDsRnn = 3 * kDsRank;   ///< its recurrence's rows: the gate, the candidate and the latent
+constexpr int kDsQMax = 64;           ///< max proposal support exported per drawn draft (matches px::kMaxCand)
+
+/// Per-block stochastic draft sampling metadata read on device (so head graphs stay capturable across turns/temps).
+struct DsDrawMeta {
+    int32_t anchor = 0;
+    int32_t pos = 0;
+    int32_t top_k = 0;                ///< 0 = full vocab (capped to rescored candidates)
+    int32_t min_keep = 1;
+    float temperature = 0.0f;         ///< <= 0: greedy argmax
+    float top_p = 1.0f;
+    float min_p = 0.0f;
+    float delta = 8.0f;               ///< approximate-logit window for stochastic candidate rescoring
+    uint64_t seed = 0;
+};
 
 /// The mixes' weights: alpha [kDsMixes][kDsTargets] (each row softmaxed over the targets), norm[j] mix j's RMS norm weights.
 struct DsMixArgs {
@@ -27,58 +41,12 @@ struct DsMixArgs {
     float eps = 1e-6f;
 };
 
-/// External per-target tap row pointers (`taps.p[k]` points to `rows * kWidth` fp32 values on device).
-struct DsTapPtrs {
-    const float* p[kDsTargets] = {};
-};
-
 /// For each of `rows` rows: mix j = rms(sum_k alpha[j][k] f_k) * norm[j], the targets summed in order in fp32, f_k = the
 /// row of target slot k at tap + k * tap_stride + r * kWidth. Mixes 0..2 go to out + j * out_stride + r * kWidth; mix 3
 /// (the Markov head's context) to the ring row of the row's position, fr + (pos[r] % fr_cap) * kWidth. pos3[r] gets
 /// {pos[r], pos[r], pos[r]}, the rotary positions attn_qk_prepare reads.
 void dspark_mix(const float* tap, int64_t tap_stride, int rows, const DsMixArgs& a, float* out, int64_t out_stride,
                 const int32_t* pos, float* fr, int fr_cap, int32_t* pos3, void* stream);
-void dspark_mix_ptrs(const DsTapPtrs& taps, int rows, const DsMixArgs& a, float* out, int64_t out_stride,
-                     const int32_t* pos, float* fr, int fr_cap, int32_t* pos3, void* stream);
-
-/// DSpark Q/K RMSNorm + NeoX RoPE + KV cache write (FP16 or E4M3 FP8 with per-(pos, kv_head) FP16 scale,
-/// optionally split 4+4 across DEV0 and DEV1 peer VRAM).
-struct DsQkPrepArgs {
-    const float* q = nullptr;
-    const float* k = nullptr;
-    const float* v = nullptr;
-    const float* q_norm = nullptr;
-    const float* k_norm = nullptr;
-    float eps = 1e-6f;
-    float rope_base = 1e6f;
-    const int32_t* pos = nullptr;
-    int64_t T = 0;
-    int n_head = 0;
-    int n_kv = 8;
-    float* q_out = nullptr;
-    void* k_cache0 = nullptr;
-    void* v_cache0 = nullptr;
-    uint16_t* k_scale0 = nullptr;
-    uint16_t* v_scale0 = nullptr;
-    void* k_cache1 = nullptr;
-    void* v_cache1 = nullptr;
-    uint16_t* k_scale1 = nullptr;
-    uint16_t* v_scale1 = nullptr;
-    int kv_heads0 = 8;
-    int64_t cell0 = 0;
-    int64_t cap = 0;
-    const int32_t* cell0_dev = nullptr;
-    bool fp8 = false;
-    bool peer_local_stage = false;
-};
-void dspark_qk_prepare(const DsQkPrepArgs& a, void* stream);
-
-#if defined(BASALT_HIP)
-void dspark_tp2_attn_prep_push(const float* qr_full, const int32_t* pos_d, int rows, float* q_lo, float* peer_qr,
-                                int32_t* peer_pos, uint32_t* seq_d, uint32_t* peer_flag, void* stream);
-void dspark_tp2_attn_wait_gather(uint32_t* seq_d, const uint32_t* my_flag, const float* attn_lo,
-                                  const float* attn_hi_recv, float* attn_out, int rows, void* stream);
-#endif
 
 /// A block's input rows, its anchor and position read from the device (meta = {anchor, pos0}, so a captured block takes any):
 /// row 0 = rms(embedding row anchor) * embed_norm (BF16 rows, device-readable), rows 1..block-1 = `mask`; pos3[t] =
@@ -92,7 +60,7 @@ void dspark_block_inputs(const uint16_t* embedding, const int32_t* meta, const f
 /// [kDsRnn][2 kDsRank], w1_row the previous token's row of w1, BF16 [kDsRank] on the device); gate = sigmoid(raw[0:r]); state_out = gate * state_in + (1 - gate) *
 /// tanh(raw[r:2r]); latent = tanh(raw[2r:3r]) into `latent` (fp32 [kDsRank]).
 void dspark_markov_step(const float* ctx_h, const float* ctx_f, const float* bias, const uint16_t* w_sp, const uint16_t* w1_row,
-                        const float* state_in, float* state_out, float* latent, void* stream);
+                        const float* state_in, float* state_out, float* latent, void* stream, void* lat_q8 = nullptr);
 
 /// The draft head: draft i's logits l[v] = cap tanh((head_v . h + fold_v . lat + fold_b[v]) / cap) over v < n_vocab, h = block
 /// row i + 1 (q8_1, kWidth) and lat its latent (q8_1, kDsRank). Its argmax is screened (basalt/kernels/head_proxy.cuh) by
@@ -123,38 +91,23 @@ size_t dspark_head_scratch_bytes(int64_t n_vocab);
 /// The head term of the copy for the block's draft rows, once: approx[r][copy row] for the `rows` (1..kDsDrafts) q8_1 rows of
 /// hq (approx: kDsDrafts x dspark_screen_rows floats).
 void dspark_head_base(const DsHead& h, const void* hq, int rows, float* approx, void* stream);
-#if defined(BASALT_HIP)
-void dspark_screen_split_offsets(int n_in, int64_t n_rows, int tile0, int n_local_tiles, size_t& wq_src_off,
-                                 size_t& wq_bytes, size_t& sc_src_off, size_t& sc_dst_off, size_t& sc_bytes);
-void dspark_head_base_shard(const void* head_sc, int64_t layout_n_rows, const void* hq, int rows, int n_local_tiles,
-                            float* approx, void* stream);
-void dspark_head_step_shard(const void* fold_sc, int64_t layout_n_rows, const float* fold_bp_shard, const void* latq,
-                            const float* approx_shard, float cap, int64_t n_vocab, int tile_offset, int n_local_tiles,
-                            void* head_scr_dst, void* stream);
-void dspark_head_final_only(const DsHead& h, const void* hq, const void* latq, int i, void* scratch, int32_t* prev,
-                            int32_t* ids, float* conf, const uint16_t* w1, uint16_t* w1_row, void* stream);
-void dspark_p2p_push_signal(const void* src, void* peer_dst, size_t bytes, uint32_t* seq_d, uint32_t* peer_flag,
-                            void* stream);
-void dspark_p2p_signal_done(const void* peer_tail, uint32_t* seq_d, uint32_t* peer_flag, void* stream);
-void dspark_p2p_wait(uint32_t* seq_d, const uint32_t* my_flag, void* stream);
-void dspark_p2p_wait_copy(uint32_t* seq_d, const uint32_t* my_flag, const void* src_uncached, void* dst_cached,
-                          size_t bytes, void* stream);
-bool dspark_head_step_final_reduce_hip(
-    const void* fold_sc, int64_t layout_n_rows, const float* fold_bp_shard, const void* lat_act,
-    const float* approx_shard, int tile_offset, int n_local_tiles, void* head_soa_scratch,
-    const DsHead& h, const void* hq, const void* latq, int i, int n_drafts, const void* peer_top64,
-    uint32_t* seq_0_wait, const uint32_t* flag_1to0, int32_t* prev, int32_t* ids, float* conf,
-    const uint16_t* w1, uint16_t* w1_row, int32_t* stop_flag, int32_t* made, const float* cutoff,
-    bool fuse_next_markov, const float* next_ctx_h, const float* ctx_f, const float* rnn_b,
-    const uint16_t* w_sp, const float* next_state_in, float* next_state_out, float* latent,
-    void* next_lat_q, void* next_lat_act, void* next_peer_lat_act, int32_t* ticket_0to1,
-    uint32_t* seq_0_sig, uint32_t* flag_0to1, uint32_t* pick_bar, void* stream);
-#endif
+/// Combines a draft hidden row `hd_row` [kWidth] with the Markov head output projection `out_w` (BF16 [kWidth][kDsRank])
+/// times `latent` [kDsRank] plus `out_b` [kWidth], and quantizes the combined vector directly into Q8_1 `h_eff_q8` [kWidth].
+/// Eliminates storing the persistent Q8_0 `fold` [n_vocab][kDsRank] table (40-52 MiB VRAM) via head.(h + out_w*lat + out_b).
+void dspark_combine_h(const float* hd_row, const float* latent, const uint16_t* out_w, const float* out_b,
+                      void* h_eff_q8, void* stream);
+
+void dspark_combine_h_batch(const float* hd, const float* latent, const uint16_t* out_w, const float* out_b,
+                            int step_i, int n_max, int count, void* h_eff_q8, void* stream);
+
 /// Draft i (from 0): over hq's row i, the latent `latq` and approx (dspark_head_base's): ids[i] = *prev = the pick (the lowest
 /// row on a tie), conf[i] = its softmax probability (the rows not rescored at their approximate logits), w1_row = the pick's
 /// row of w1 (the rescored rows' are read while they are scored, so the next step reads the card, not w1's host memory).
+/// When `h.fold == nullptr` and `h_eff_q != nullptr`, exact rescoring evaluates `head[v] . h_eff_q` (single combined row).
 void dspark_head_pick(const DsHead& h, const void* hq, const void* latq, const float* approx, int i, void* scratch, int32_t* prev,
-                      int32_t* ids, float* conf, const uint16_t* w1, uint16_t* w1_row, void* stream);
+                      int32_t* ids, float* conf, const uint16_t* w1, uint16_t* w1_row, void* stream,
+                      const void* h_eff_q = nullptr, const DsDrawMeta* draw_meta = nullptr, int32_t* q_ids = nullptr,
+                      float* q_p = nullptr);
 /// The reference: every row's exact logit (the arithmetic the pick rescores with) into logits[n_vocab].
 void dspark_head_exact(const DsHead& h, const void* hq, const void* latq, int i, float* logits, void* stream);
 
@@ -217,12 +170,14 @@ void dspark_head_base_batch(const DsHead& h, const void* hq, int count, int n_ma
 
 void dspark_markov_step_batch(const float* ctx_h, const float* ctx_f, const float* bias, const uint16_t* w_sp,
                               const uint16_t* w1_row, float* state, int step_i, int n_max, int count, float* latent,
-                              void* stream);
+                              void* stream, void* lat_q8 = nullptr);
 
 /// The scratch bytes dspark_head_pick_batch's latent columns take for `count` slots.
 size_t dspark_head_step_cols_bytes(int count);
 void dspark_head_pick_batch(const DsHead& h, const void* hq, const void* latq_step, const float* approx, int step_i,
                             int n_max, int count, void* cols_scratch, void* scratch, size_t scratch_stride, int32_t* prev,
-                            int32_t* ids, float* conf, const uint16_t* w1, uint16_t* w1_row, void* stream);
+                            int32_t* ids, float* conf, const uint16_t* w1, uint16_t* w1_row, void* stream,
+                            const void* h_eff_q_step = nullptr, const DsDrawMeta* draw_meta = nullptr, int32_t* q_ids = nullptr,
+                            float* q_p = nullptr);
 
 }  // namespace basalt::models::inkling2
