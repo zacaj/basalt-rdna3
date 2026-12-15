@@ -193,8 +193,15 @@ __device__ __forceinline__ float sq32(float v) {
 // The block's barrier.  SUB: only threads [0, S) of a larger block run the head (named barrier 1).
 template<bool SUB>
 __device__ __forceinline__ void rec_sync() {
+#if defined(__HIP_PLATFORM_AMD__)
+    // No named barriers on AMD: a sub-block of a larger block (the peer mixer item) cannot wait on its own threads, so that
+    // instantiation compiles and traps if it is ever launched, rather than hanging at a block-wide barrier.
+    if (SUB) __builtin_trap();
+    else __syncthreads();
+#else
     if (SUB) asm volatile("bar.sync 1, %0;" ::"n"(S) : "memory");
     else __syncthreads();
+#endif
 }
 
 // Below sm_90 (a peer-tier build for an older card) the cluster machinery does not exist: only the SPLIT

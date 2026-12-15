@@ -109,7 +109,7 @@ __device__ __forceinline__ float raw_at(const uint8_t* row, int i, bool f8) {
 
 // DIRECT (an fp16 cache whose keys are stored): the cache rows go straight into the tiles, no conversion.
 template <int HD, int RG, int NS, bool DEC, bool DIRECT>
-__global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, 1) attn_mma_kernel(MmaArgs a, int rows) {
+__global__ void __launch_bounds__((Cfg<HD, RG, NS>::kThreads), 1) attn_mma_kernel(MmaArgs a, int rows) {
     using C = Cfg<HD, RG, NS>;
     constexpr int KS = C::SW / 16, NT = C::SW / 8;   // a slice's 16-dim steps and 8-dim output tiles
     extern __shared__ __align__(16) uint8_t sm[];

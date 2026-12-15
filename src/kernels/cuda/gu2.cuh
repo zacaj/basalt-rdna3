@@ -436,7 +436,7 @@ template<int TG, int TU = TG, int KC = 80>
 #if defined(__HIP_PLATFORM_AMD__)
 __global__ void __launch_bounds__(256)
 #else
-__global__ void __launch_bounds__(256, kGu2MinBlocks<TG, KC>)
+__global__ void __launch_bounds__(256, (kGu2MinBlocks<TG, KC>))
 #endif
 native_gu2_kernel(const unsigned long long* __restrict__ grp_ptr,
                   const int32_t* __restrict__ grp_start,

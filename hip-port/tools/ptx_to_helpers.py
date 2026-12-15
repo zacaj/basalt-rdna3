@@ -81,7 +81,7 @@ HELPERS = {
   # name: (outputs, helper)
   "div.approx.ftz.f32": ("div_approx_ftz", 1), "div.rn.f32": ("div_rn", 1), "fma.rn.ftz.f32": ("fma_rn_ftz", 1),
   "ex2.approx.ftz.f32": ("ex2_approx_ftz", 1), "add.ftz.f32": ("add_ftz", 1), "add.rn.ftz.f32": ("add_ftz", 1),
-  "mul.rn.ftz.f32": ("mul_ftz", 1), "mul.rn.f32": ("mul_ftz", 1), "max.f32": ("max_ieee", 1), "abs.f32": ("abs_ieee", 1), "rcp.approx.ftz.f32": ("rcp_approx_ftz", 1),
+  "mul.rn.ftz.f32": ("mul_ftz", 1), "mul.rn.f32": ("mul_ftz", 1), "mul.rn.bf16x2": ("mul_rn_bf16x2", 1), "max.f32": ("max_ieee", 1), "abs.f32": ("abs_ieee", 1), "rcp.approx.ftz.f32": ("rcp_approx_ftz", 1),
   "tanh.approx.f32": ("tanh_approx", 1), "cvt.rn.bf16x2.f32": ("cvt_bf16x2", 1), "sub.ftz.f32": ("sub_ftz", 1),
   "ld.acquire.gpu.global.u32": ("ld_acquire_u32", 1), "ld.relaxed.gpu.global.u64": ("ld_relaxed_u64", 1),
 }
@@ -103,7 +103,7 @@ def convert(text, outs, ins, clob):
         h, n = HELPERS[op]
         if op.startswith("ld.") : return None
     if op in ("div.approx.ftz.f32","div.rn.f32","fma.rn.ftz.f32","ex2.approx.ftz.f32","add.ftz.f32","add.rn.ftz.f32","mul.rn.ftz.f32",
-              "mul.rn.f32","max.f32","abs.f32","rcp.approx.ftz.f32","tanh.approx.f32","cvt.rn.bf16x2.f32","sub.ftz.f32"):
+              "mul.rn.f32","mul.rn.bf16x2","max.f32","abs.f32","rcp.approx.ftz.f32","tanh.approx.f32","cvt.rn.bf16x2.f32","sub.ftz.f32"):
         h = HELPERS[op][0]
         a = [lit(x, ops) for x in args]
         if len(outs) != 1 or not re.match(r"%0$", args[0]): return None
@@ -130,7 +130,6 @@ def convert(text, outs, ins, clob):
         mm2 = re.match(r"\[%(\d+)\], \[%(\d+)\], (%\d+|\d+)(?:, (%\d+))?$", rest)
         if not mm2: return None
         size = lit(mm2.group(3), ops)
-        if not re.match(r"^\d+$", size): return None
         base = "::basalt::kernels::cp_async<%s, %s>" % (size, "true" if m.group(1) == "cg" else "false")
         if mm2.group(4):
             return "%s(%s, %s, %s)" % (base, ops[int(mm2.group(1))], ops[int(mm2.group(2))], ops[int(mm2.group(4)[1:])])
