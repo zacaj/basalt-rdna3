@@ -1,4 +1,4 @@
-// include/basalt/kernels/hip_wmma.cuh - RDNA4 (gfx1201) wave32 WMMA drop-in helpers matching NVIDIA m16n8 MMA/ldmatrix fragments.
+// include/basalt/kernels/hip_wmma.cuh - RDNA4 (gfx1201) and RDNA3 (gfx11, wave32) WMMA drop-in helpers matching NVIDIA m16n8 MMA/ldmatrix fragments.
 #pragma once
 
 #if defined(__HIP_PLATFORM_AMD__) && (defined(__HIPCC__) || defined(__HIP_DEVICE_COMPILE__))
@@ -13,7 +13,44 @@ using i32x8_t = int __attribute__((ext_vector_type(8)));
 using f16x8_t = _Float16 __attribute__((ext_vector_type(8)));
 using bf16x8_t = short __attribute__((ext_vector_type(8)));
 using f32x8_t = float __attribute__((ext_vector_type(8)));
+#if defined(__GFX11__)
+using F16VecT = _Float16 __attribute__((ext_vector_type(16)));
+using Bf16VecT = short __attribute__((ext_vector_type(16)));
+#else
+using F16VecT = f16x8_t;
+using Bf16VecT = bf16x8_t;
+#endif
+#if defined(__GFX11__)
+// RDNA3 (gfx11, wave32): an A or B operand is a whole 16-deep row or column per lane (lanes 16..31 repeat lanes 0..15).
+using i32x4_t = int __attribute__((ext_vector_type(4)));
+using f16x16_t = _Float16 __attribute__((ext_vector_type(16)));
+using bf16x16_t = short __attribute__((ext_vector_type(16)));
+#endif
 
+#if defined(__GFX11__)
+// gfx11 accumulator: lane l holds column l & 15, register i holds row 2 i + (l >> 4).  The result is C^T (rows n = 0..7 of the
+// 8-column B, repeated in rows 8..15), so C^T[n][m] sits in lane m + 16 (n & 1), register n >> 1.  The NVIDIA m16n8 C layout
+// wants d[0]=(g,2t), d[1]=(g,2t+1), d[2]=(g+8,2t), d[3]=(g+8,2t+1): lanes g, g+16, g+8, g+24, register t.
+// Every sender shuffles all four registers: a lane cannot know which register its receiver (t) will pick.
+template <typename T, typename VecT>
+__device__ __forceinline__ void accumulate_transposed_c(T d[4], const VecT& wC, int lane) {
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    T v[4][4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        v[0][j] = ::__shfl(static_cast<T>(wC[j]), g, 32);
+        v[1][j] = ::__shfl(static_cast<T>(wC[j]), g + 16, 32);
+        v[2][j] = ::__shfl(static_cast<T>(wC[j]), g + 8, 32);
+        v[3][j] = ::__shfl(static_cast<T>(wC[j]), g + 24, 32);
+    }
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const T x = (t == 0) ? v[k][0] : (t == 1) ? v[k][1] : (t == 2) ? v[k][2] : v[k][3];
+        d[k] += x;
+    }
+}
+#else
 // Unpack transposed C^T (16x16 in wC with duplicated 8-col B) into NVIDIA m16n8 C layout:
 // d[0]=(g,2t), d[1]=(g,2t+1), d[2]=(g+8,2t), d[3]=(g+8,2t+1), where g = lane>>2, t = lane&3.
 template <typename T, typename VecT>
@@ -42,6 +79,8 @@ __device__ __forceinline__ void accumulate_transposed_c(T d[4], const VecT& wC, 
     d[3] += (t & 2) ? bq1 : bp1;
 }
 
+#endif
+
 __device__ __forceinline__ void accumulate_transposed_c_i32(int d[4], const i32x8_t& wC, int lane) {
     accumulate_transposed_c(d, wC, lane);
 }
@@ -50,6 +89,43 @@ __device__ __forceinline__ void accumulate_transposed_c_f32(float d[4], const f3
     accumulate_transposed_c(d, wC, lane);
 }
 
+#if defined(__GFX11__)
+// A frag row m = r (r < 8: a0, else a1 of row r - 8) and B frag column n = r & 7, each as 16 consecutive int8 along k.
+__device__ __forceinline__ void gather_s8_16x16(int a0, int a1, int b0, int lane, i32x4_t& wA, i32x4_t& wB) {
+    const int r = lane & 15;
+    const int g = r & 7;
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int src = (g << 2) + t;
+        const int x0 = ::__shfl(a0, src, 32);
+        const int x1 = ::__shfl(a1, src, 32);
+        wB[t] = (r < 8) ? x0 : x1;
+        wA[t] = ::__shfl(b0, src, 32);
+    }
+}
+
+__device__ __forceinline__ void mma_m16n8k16_s8(int d[4], int a0, int a1, int b0) {
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    i32x4_t wA, wB;
+    gather_s8_16x16(a0, a1, b0, lane, wA, wB);
+    i32x8_t wC = {0, 0, 0, 0, 0, 0, 0, 0};
+    wC = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, wA, true, wB, wC, false);
+    accumulate_transposed_c(d, wC, lane);
+}
+
+template <bool SignA, bool SignB>
+__device__ __forceinline__ void mma_m16n8k32_i8(int d[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+                                                unsigned b0, unsigned b1) {
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    i32x4_t wA0, wB0, wA1, wB1;
+    gather_s8_16x16(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(b0), lane, wA0, wB0);
+    gather_s8_16x16(static_cast<int>(a2), static_cast<int>(a3), static_cast<int>(b1), lane, wA1, wB1);
+    i32x8_t wC = {0, 0, 0, 0, 0, 0, 0, 0};
+    wC = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(SignB, wA0, SignA, wB0, wC, false);
+    wC = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(SignB, wA1, SignA, wB1, wC, false);
+    accumulate_transposed_c(d, wC, lane);
+}
+#else
 // Shuffle every fragment candidate before choosing r<8 / hk so sender lanes never branch on the receiver's lane index.
 __device__ __forceinline__ void gather_s8_16x16(int a0, int a1, int b0, int lane, i32x2_t& wA, i32x2_t& wB) {
     const int r = lane & 15;
@@ -88,6 +164,8 @@ __device__ __forceinline__ void mma_m16n8k32_i8(int d[4], unsigned a0, unsigned 
     accumulate_transposed_c(d, wC, lane);
 }
 
+#endif
+
 __device__ __forceinline__ void mma_m16n8k32_s8(int d[4], int a0, int a1, int a2, int a3, int b0, int b1) {
     mma_m16n8k32_i8<true, true>(d, static_cast<unsigned>(a0), static_cast<unsigned>(a1), static_cast<unsigned>(a2),
                                 static_cast<unsigned>(a3), static_cast<unsigned>(b0), static_cast<unsigned>(b1));
@@ -98,6 +176,37 @@ __device__ __forceinline__ void mma_m16n8k32_u8s8(int d[4], unsigned a0, unsigne
     mma_m16n8k32_i8<false, true>(d, a0, a1, a2, a3, b0, b1);
 }
 
+#if defined(__GFX11__)
+template <typename VecT, bool IsBf16>
+__device__ __forceinline__ void mma_m16n8k16_fp16_impl(float d[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+                                                       unsigned b0, unsigned b1) {
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int r = lane & 15;
+    const int g = r & 7;
+    uint32_t vb[8], va[8];
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int src = (g << 2) + t;
+        const unsigned s0 = ::__shfl(a0, src, 32);
+        const unsigned s1 = ::__shfl(a1, src, 32);
+        const unsigned s2 = ::__shfl(a2, src, 32);
+        const unsigned s3 = ::__shfl(a3, src, 32);
+        vb[t] = (r < 8) ? s0 : s1;        // k = 2t, 2t+1 of row r
+        vb[4 + t] = (r < 8) ? s2 : s3;    // k = 8 + 2t, 9 + 2t
+        va[t] = ::__shfl(b0, src, 32);    // column n = r & 7
+        va[4 + t] = ::__shfl(b1, src, 32);
+    }
+    const VecT wB = __builtin_bit_cast(VecT, vb);
+    const VecT wA = __builtin_bit_cast(VecT, va);
+    f32x8_t wC = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    if constexpr (IsBf16) {
+        wC = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(wA, wB, wC);
+    } else {
+        wC = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(wA, wB, wC);
+    }
+    accumulate_transposed_c(d, wC, lane);
+}
+#else
 template <typename VecT, bool IsBf16>
 __device__ __forceinline__ void mma_m16n8k16_fp16_impl(float d[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
                                                        unsigned b0, unsigned b1) {
@@ -129,9 +238,11 @@ __device__ __forceinline__ void mma_m16n8k16_fp16_impl(float d[4], unsigned a0, 
     accumulate_transposed_c(d, wC, lane);
 }
 
+#endif
+
 __device__ __forceinline__ void mma_m16n8k16_f16(float d[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
                                                  unsigned b0, unsigned b1) {
-    mma_m16n8k16_fp16_impl<f16x8_t, false>(d, a0, a1, a2, a3, b0, b1);
+    mma_m16n8k16_fp16_impl<F16VecT, false>(d, a0, a1, a2, a3, b0, b1);
 }
 
 __device__ __forceinline__ void mma_m16n8k16_f16_h(unsigned c[2], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
@@ -148,7 +259,7 @@ __device__ __forceinline__ void mma_m16n8k16_f16_h(unsigned c[2], unsigned a0, u
 
 __device__ __forceinline__ void mma_m16n8k16_bf16(float d[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
                                                   unsigned b0, unsigned b1) {
-    mma_m16n8k16_fp16_impl<bf16x8_t, true>(d, a0, a1, a2, a3, b0, b1);
+    mma_m16n8k16_fp16_impl<Bf16VecT, true>(d, a0, a1, a2, a3, b0, b1);
 }
 
 __device__ __forceinline__ unsigned ldsm_row_u32(unsigned long long addr, int row_lane, int word_idx) {

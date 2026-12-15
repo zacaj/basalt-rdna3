@@ -284,9 +284,17 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_wmma_gfx12(
     }
 }
 
+// The direct 16x16x16 int8 WMMA tiles are written for the gfx12 operand layout; gfx11 (RDNA3) runs the generic m16n8 path
+// (mma.cuh, over hip_wmma.cuh), which has a gfx11 backend.
+#if defined(__GFX11__)
+constexpr bool kMmqDirectWmma = false;
+#else
+constexpr bool kMmqDirectWmma = true;
+#endif
+
 template <ggml_type type, int J, bool fallback, mmq_q8_1_ds_layout ds_layout>
 static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_make_q8_0_funcs(ggml_cuda_mmq_load_tiles_t ld) {
-    if constexpr (J % 16 == 0) {
+    if constexpr (J % 16 == 0 && kMmqDirectWmma) {
         return ggml_cuda_mmq_util_funcs(
             ld,
             ggml_cuda_mmq_vec_dot_q8_0_q8_1_wmma_gfx12<type, J, fallback, ds_layout>,
@@ -301,7 +309,7 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_make_q8_0_fun
 
 template <ggml_type type, int J, bool fallback>
 static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_make_q8_0_16_funcs(ggml_cuda_mmq_load_tiles_t ld) {
-    if constexpr (J % 16 == 0) {
+    if constexpr (J % 16 == 0 && kMmqDirectWmma) {
         return ggml_cuda_mmq_util_funcs(
             ld,
             ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_wmma_gfx12<type, J, fallback>,
@@ -316,7 +324,7 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_make_q8_0_16_
 
 template <ggml_type type, int J, bool fallback>
 static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_make_q8_1_funcs(ggml_cuda_mmq_load_tiles_t ld) {
-    if constexpr (J % 16 == 0) {
+    if constexpr (J % 16 == 0 && kMmqDirectWmma) {
         return ggml_cuda_mmq_util_funcs(
             ld,
             ggml_cuda_mmq_vec_dot_q8_1_q8_1_wmma_gfx12<type, J, fallback>,
