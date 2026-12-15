@@ -126,6 +126,12 @@ uint64_t hc_set_bytes(size_t T, bool hc_bf16, uint64_t moe_bytes) {
 // hybrid, no Q4 or K8V5 pools) or NVFP4 on the union kernels' geometry.  The other KV forms keep the FP32 rows and the decode
 // kernels' fallbacks.
 bool qsa_bf16_layout(const core::SessionState& ss, const basalt::kernels::QsaShapes& s, int64_t cap) {
+#if defined(BASALT_HIP)
+    // the union attention is a Blackwell kernel (shared memory past AMD's 64 KiB, named barriers): the FP32 rows and the
+    // decode kernels' fallbacks take the prompt's attention instead
+    (void) ss; (void) s; (void) cap;
+    return false;
+#endif
     const core::QsaState& q = ss.qsa_states[ss.qsa_primary()];
     const bool fp4_ok = q.kv_fp4 && !q.kv_hybrid && !q.kv_k8v5 &&
                         basalt::kernels::qsa_prompt_union_nvfp4_ready() &&

@@ -2,6 +2,8 @@
 // instructions it compiles to, so a kernel built without fast math quantizes its own output to the same bits.
 #pragma once
 
+#include "basalt/kernels/ptx_compat.cuh"
+
 #include "basalt/kernels/q8_1_finite.hpp"
 
 #include <cuda_fp16.h>
@@ -23,7 +25,7 @@ __device__ __forceinline__ float fm_abs(float a) { return fabsf(a); }
 __device__ __forceinline__ float fm_add(float a, float b) { return a + b; }
 __device__ __forceinline__ float fm_div(float a, float b) { return a / b; }
 #else
-__device__ __forceinline__ float fm_max(float a, float b) { float y; asm("max.ftz.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b)); return y; }
+__device__ __forceinline__ float fm_max(float a, float b) { float y; y = ::basalt::kernels::max_ieee(a, b); return y; }
 __device__ __forceinline__ float fm_abs(float a) { float y; asm("abs.ftz.f32 %0, %1;" : "=f"(y) : "f"(a)); return y; }
 __device__ __forceinline__ float fm_add(float a, float b) { float y; y = ::basalt::kernels::add_ftz(a, b); return y; }
 __device__ __forceinline__ float fm_div(float a, float b) { float y; y = ::basalt::kernels::div_approx_ftz(a, b); return y; }

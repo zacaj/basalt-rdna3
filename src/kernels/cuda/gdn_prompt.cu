@@ -57,7 +57,11 @@ __host__ __device__ constexpr int fragment_index(int row, int col) {
 __device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ float ex2(float x) {
     float y;
+#if defined(__HIP_PLATFORM_AMD__)
+        y = ::basalt::kernels::ex2_approx_ftz(x);
+#else
     asm("ex2.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+#endif
     return y;
 }
 __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
@@ -80,10 +84,14 @@ __device__ __forceinline__ void mma_bf16(float (&c)[4], unsigned a0, unsigned a1
 }
 __device__ __forceinline__ void mma_tf32(float (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                          unsigned b1) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // Blackwell-only instruction: mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32
+#else
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 __device__ __forceinline__ void cp16(void* dst, const void* src, int bytes) {
     ::basalt::kernels::cp_async<16, true>(smem_addr(dst), src, bytes);
@@ -283,9 +291,16 @@ template <int DV> __device__ __forceinline__ int value_index(int row, int col) {
 }
 
 __device__ __forceinline__ void mbar_init(uint64_t* b, unsigned count) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // unported PTX: mbarrier.init.shared::cta.b64
+#else
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_addr(b)), "r"(count) : "memory");
+#endif
 }
 __device__ __forceinline__ void mbar_wait(uint64_t* b, unsigned parity) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // unported PTX: {\n
+#else
     asm volatile("{\n"
                  ".reg .pred done;\n"
                  "wait_%=:\n"
@@ -294,16 +309,29 @@ __device__ __forceinline__ void mbar_wait(uint64_t* b, unsigned parity) {
                  "}" ::"r"(smem_addr(b)),
                  "r"(parity)
                  : "memory");
+#endif
 }
 __device__ __forceinline__ void mbar_arrive(uint64_t* b) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // unported PTX: mbarrier.arrive.shared::cta.b64
+#else
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_addr(b)) : "memory");
+#endif
 }
 __device__ __forceinline__ void mbar_arrive_cp_async(uint64_t* b) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // unported PTX: cp.async.mbarrier.arrive.noinc.shared::c
+#else
     asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(smem_addr(b)) : "memory");
+#endif
 }
 __device__ __forceinline__ unsigned movmatrix_t(unsigned pair) {
     unsigned v;
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // unported PTX: movmatrix.sync.aligned.m8n8.trans.b16
+#else
     asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(v) : "r"(pair));
+#endif
     return v;
 }
 // The 8 x 8 transpose of an accumulator pair, FP32 kept: the two 16-bit halves move separately.  Lane (g, t) holding
@@ -484,12 +512,148 @@ __global__ void __launch_bounds__((DV / 8 + 1) * 32) gdn_chunk_kernel(float* __r
             mbar_init(&sm.full[i], 32);   // the producer's cp.async arrivals
             mbar_init(&sm.empty[i], NC);
         }
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_trap();   // unported PTX: fence.mbarrier_init.release.cluster;
+#else
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
     }
     __syncthreads();
     if (warp == NC) produce<In, HV, DV>(sm, qkv, qk, ctl, head, vstart, chunks, T, lane);
     else consume<In, HV, DV>(sm, state, hist, conv_w, y, head, vstart, chunks, T, warp, lane);
 }
+
+#if defined(__HIP_PLATFORM_AMD__)
+// ---------------------------------------------------------------- the recurrence on AMD (no mbarriers, movmatrix or TF32 MMA)
+// The same chunked delta rule as gdn_chunk_kernel, in FP32 FMAs: block (value head, 32-column stripe) of 128 threads, lane =
+// a value column, wave = a quarter of the 128 keys (32 state values a thread, in registers).  A chunk's products
+// K S and Q S are summed over the four waves through shared memory; Delta = solve R and the output rows are split four
+// rows a wave.  The state is rounded to BF16 for the K S / Q S products and Delta suffix for the state update, as the tensor-core
+// kernel rounds them; solve and mqk stay FP32 (the NVIDIA kernel truncates them to TF32).  The control packets are the ones
+// gdn_prepare_kernel wrote for it, so the two kernels share their layouts (vector_index, fragment_index).
+constexpr int AD = 32, AKG = 4, AKN = S / AKG;
+__device__ __forceinline__ float bf16_round(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
+template <class In, int HV>
+__global__ void __launch_bounds__(AD * AKG) gdn_chunk_kernel_amd(float* __restrict__ state, const float* __restrict__ hist,
+                                                              const In* __restrict__ qkv, const float* __restrict__ conv_w,
+                                                              const QkChunk* __restrict__ qk, const Control* __restrict__ ctl,
+                                                              __nv_bfloat16* __restrict__ y, int T) {
+    __shared__ float Ks[CK][S], Qs[CK][S];
+    __shared__ float solve[CK * CK], mqk[CK * CK], prefix[CK], suffix[CK];
+    __shared__ float vraw[CK + 3][AD];
+    __shared__ float red[2][AKG][CK][AD];
+    __shared__ float Rs[CK][AD], Ds[CK][AD];
+    constexpr int C = conv_channels<HV>();
+    const int tid = threadIdx.x, col = tid % AD, kg = tid / AD;
+    const int head = blockIdx.x / (S / AD), vstart = (blockIdx.x % (S / AD)) * AD;
+    const int chunks = (T + CK - 1) / CK;
+    const size_t rs = (size_t) HV * S;
+    const float scale = rsqrtf((float) S);
+    const int vcol = head * S + vstart + col;
+    float st[AKN];
+#pragma unroll
+    for (int k = 0; k < AKN; ++k) st[k] = state[(size_t) (kg * AKN + k) * rs + vcol];
+    const int ch = 2 * HK * S + vcol;
+    float w[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) w[i] = conv_w[ch * 4 + i];
+    const QkChunk* qsrc = qk + (int64_t) (head % HK) * chunks;
+    const Control* csrc = ctl + (int64_t) head * chunks;
+    const In* vsrc = qkv + 2 * HK * S + vcol;
+    if (kg == 0) {   // the rows before the first chunk
+#pragma unroll
+        for (int i = 0; i < 3; ++i) vraw[i][col] = hist[ch * 3 + i];
+    }
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        __syncthreads();   // the previous chunk's reads of the shared tiles are done
+        if (chunk > 0 && kg == 0) {
+#pragma unroll
+            for (int i = 0; i < 3; ++i) vraw[i][col] = vraw[CK + i][col];
+        }
+        {   // this chunk's packets and value rows
+            const QkChunk& pk = qsrc[chunk];
+            for (int i = tid; i < CK * S; i += AD * AKG) {
+                const int r = i / S, c = i % S;
+                Ks[r][c] = __bfloat162float(pk.k[vector_index(r, c)]);
+                Qs[r][c] = __bfloat162float(pk.q[vector_index(r, c)]);
+            }
+            const Control& pc = csrc[chunk];
+            for (int i = tid; i < CK * CK; i += AD * AKG) { solve[i] = pc.solve[i]; mqk[i] = pc.mqk[i]; }
+            if (tid < CK) { prefix[tid] = pc.prefix[tid]; suffix[tid] = pc.suffix[tid]; }
+            if (kg == 0) {
+                for (int r = 0; r < CK; ++r) {
+                    const int t = chunk * CK + r;
+                    vraw[3 + r][col] = t < T ? ld1(vsrc + (int64_t) t * C - (int64_t) 0) : 0.0f;
+                }
+            }
+        }
+        __syncthreads();
+        // K S and Q S over this wave's 32 keys (the state rounded to BF16, as the tensor-core kernel's shared operand)
+        float sb[AKN];
+#pragma unroll
+        for (int k = 0; k < AKN; ++k) sb[k] = bf16_round(st[k]);
+#pragma unroll
+        for (int i = 0; i < CK; ++i) {
+            float pa = 0.0f, ha = 0.0f;
+#pragma unroll
+            for (int k = 0; k < AKN; ++k) {
+                pa = fmaf(Ks[i][kg * AKN + k], sb[k], pa);
+                ha = fmaf(Qs[i][kg * AKN + k], sb[k], ha);
+            }
+            red[0][kg][i][col] = pa;
+            red[1][kg][i][col] = ha;
+        }
+        __syncthreads();
+        // rows 4 kg .. 4 kg + 3: the conv, the residual R = V - diag(prefix) K S, and Q S kept for the output
+        float hq[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i = kg * 4 + j;
+            float pr = 0.0f, hh = 0.0f;
+#pragma unroll
+            for (int g = 0; g < AKG; ++g) { pr += red[0][g][i][col]; hh += red[1][g][i][col]; }
+            const bool live = chunk * CK + i < T;
+            const float v = live ? conv_silu<In>(vraw[i][col], vraw[i + 1][col], vraw[i + 2][col], vraw[i + 3][col], w) : 0.0f;
+            Rs[i][col] = v - prefix[i] * pr;
+            hq[j] = hh * prefix[i];
+        }
+        __syncthreads();
+        // Delta = solve R
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i = kg * 4 + j;
+            float d = 0.0f;
+#pragma unroll
+            for (int c = 0; c < CK; ++c) d = fmaf(solve[fragment_index(i, c)], Rs[c][col], d);
+            Ds[i][col] = d;
+        }
+        __syncthreads();
+        // out = diag(prefix) Q S + mqk Delta
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i = kg * 4 + j, t = chunk * CK + i;
+            float o = hq[j];
+#pragma unroll
+            for (int c = 0; c < CK; ++c) o = fmaf(mqk[fragment_index(i, c)], Ds[c][col], o);
+            if (t < T) y[((int64_t) t * HV + head) * S + vstart + col] = __float2bfloat16_rn(o * scale);
+        }
+        // S = decay S + K^T diag(suffix) Delta (Delta rounded to BF16 for this product only)
+        float db[CK];
+#pragma unroll
+        for (int i = 0; i < CK; ++i) db[i] = bf16_round(Ds[i][col] * suffix[i]);
+        const float decay = prefix[CK - 1];
+#pragma unroll
+        for (int k = 0; k < AKN; ++k) {
+            float a = st[k] * decay;
+#pragma unroll
+            for (int i = 0; i < CK; ++i) a = fmaf(Ks[i][kg * AKN + k], db[i], a);
+            st[k] = a;
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < AKN; ++k) state[(size_t) (kg * AKN + k) * rs + vcol] = st[k];
+}
+#endif  // __HIP_PLATFORM_AMD__
 
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
 
@@ -651,6 +815,11 @@ int pick_stripe(int v_heads, int sms) {
 template <class In, int HV, int DV> void launch_chunk(float* state, const float* hist, const In* qkv, const float* conv_w,
                                                       const QkChunk* qk, const Control* ctl, __nv_bfloat16* y, int T, int dev,
                                                       cudaStream_t s) {
+#if defined(__HIP_PLATFORM_AMD__)
+    (void) dev;
+    gdn_chunk_kernel_amd<In, HV><<<HV * (S / AD), AD * AKG, 0, s>>>(state, hist, qkv, conv_w, qk, ctl, y, T);
+    return;
+#endif
     static std::atomic<bool> attr[64];
     if (!attr[dev].load(std::memory_order_acquire)) {
         if (cudaFuncSetAttribute(gdn_chunk_kernel<In, HV, DV>, cudaFuncAttributeMaxDynamicSharedMemorySize,

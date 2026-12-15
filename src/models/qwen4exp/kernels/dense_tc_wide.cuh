@@ -71,16 +71,32 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_wide_nb_kernel(PairMat m0, P
         const int nr = min(16, m.n_out - lt * 16);
         const uint32_t sb = (uint32_t) __cvta_generic_to_shared(slots + (size_t) (i % nslot) * tb);
         const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i % nslot));
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_trap();   // unported PTX: mbarrier.arrive.expect_tx.shared::cta.b6
+#else
         asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bb), "r"((uint32_t) (nr * row_bytes)) : "memory");
+#endif
         // a row each into a padded stride: the eight rows a fragment read takes sit in different banks
         for (int r = 0; r < nr; ++r)
+#if defined(__HIP_PLATFORM_AMD__)
+                __builtin_trap();   // unported PTX: cp.async.bulk.shared::cta.global.mbarrie
+#else
             asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                          ::"r"(sb + (uint32_t) (r * stride)), "l"(m.w + (size_t) (lt * 16 + r) * row_bytes), "r"((uint32_t) row_bytes), "r"(bb) : "memory");
+#endif
     };
     if (tid == 0) {
         for (int q = 0; q < nslot; ++q)
+#if defined(__HIP_PLATFORM_AMD__)
+                __builtin_trap();   // unported PTX: mbarrier.init.shared::cta.b64
+#else
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"((uint32_t) __cvta_generic_to_shared(bar + q)));
+#endif
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_trap();   // unported PTX: fence.mbarrier_init.release.cluster;
+#else
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
         for (int i = 0; i < nslot && i < mine; ++i) issue(i);
     }
     __syncthreads();
@@ -94,8 +110,12 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_wide_nb_kernel(PairMat m0, P
             uint32_t done = 0;
             const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i % nslot)), par = (uint32_t) (i / nslot) & 1u;
             do {
+#if defined(__HIP_PLATFORM_AMD__)
+                    __builtin_trap();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
+#else
                 asm volatile("{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n"
                              " selp.u32 %0, 1, 0, p;\n}" : "=r"(done) : "r"(bb), "r"(par) : "memory");
+#endif
             } while (!done);
         }
         // rows past n_out read the slot's stale bytes: finite or not, they are never stored
@@ -157,7 +177,11 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_wide_nb_kernel(PairMat m0, P
         if (i == mine - 1) pdl_launch_dependents();
         __syncthreads();   // every warp is done with the slot
         if (tid == 0 && i + nslot < mine) {
+#if defined(__HIP_PLATFORM_AMD__)
+                __builtin_trap();   // unported PTX: fence.proxy.async.shared::cta;
+#else
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#endif
             issue(i + nslot);
         }
     }
@@ -189,16 +213,32 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_wide_kernel(PairMat m0, Pair
         const int nr = min(16, m.n_out - lt * 16);
         const uint32_t sb = (uint32_t) __cvta_generic_to_shared(slots + (size_t) (i % nslot) * tb);
         const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i % nslot));
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_trap();   // unported PTX: mbarrier.arrive.expect_tx.shared::cta.b6
+#else
         asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bb), "r"((uint32_t) (nr * row_bytes)) : "memory");
+#endif
         // a row each into a padded stride: the eight rows a fragment read takes sit in different banks
         for (int r = 0; r < nr; ++r)
+#if defined(__HIP_PLATFORM_AMD__)
+                __builtin_trap();   // unported PTX: cp.async.bulk.shared::cta.global.mbarrie
+#else
             asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                          ::"r"(sb + (uint32_t) (r * stride)), "l"(m.w + (size_t) (lt * 16 + r) * row_bytes), "r"((uint32_t) row_bytes), "r"(bb) : "memory");
+#endif
     };
     if (tid == 0) {
         for (int q = 0; q < nslot; ++q)
+#if defined(__HIP_PLATFORM_AMD__)
+                __builtin_trap();   // unported PTX: mbarrier.init.shared::cta.b64
+#else
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"((uint32_t) __cvta_generic_to_shared(bar + q)));
+#endif
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_trap();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
+#else
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
         for (int i = 0; i < nslot && i < mine; ++i) issue(i);
     }
     __syncthreads();
@@ -212,8 +252,12 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_wide_kernel(PairMat m0, Pair
             uint32_t done = 0;
             const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i % nslot)), par = (uint32_t) (i / nslot) & 1u;
             do {
+#if defined(__HIP_PLATFORM_AMD__)
+                    __builtin_trap();   // unported PTX: {\n
+#else
                 asm volatile("{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n"
                              " selp.u32 %0, 1, 0, p;\n}" : "=r"(done) : "r"(bb), "r"(par) : "memory");
+#endif
             } while (!done);
         }
         // rows past n_out read the slot's stale bytes: finite or not, they are never stored
@@ -286,7 +330,11 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_wide_kernel(PairMat m0, Pair
         if (i == mine - 1) pdl_launch_dependents();
         __syncthreads();   // every warp is done with the slot
         if (tid == 0 && i + nslot < mine) {
+#if defined(__HIP_PLATFORM_AMD__)
+                __builtin_trap();   // unported PTX: fence.proxy.async.shared::cta;
+#else
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#endif
             issue(i + nslot);
         }
     }

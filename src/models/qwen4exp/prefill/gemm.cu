@@ -163,6 +163,106 @@ __global__ void __launch_bounds__(128) thin_kernel(const uint16_t* __restrict__ 
                 }
         }
 }
+
+#if defined(__HIP_PLATFORM_AMD__)
+// RDNA3's form: the 64 x 64 block of 64-deep K steps on native 16 x 16 x 16 WMMA, a wave 32 tokens x 32 rows.  Operand A holds token
+// l & 15's 16 values in lane l, B weight row l & 15's; the accumulator's lane l holds column l & 15 (the row of W) and register i the
+// token 2 i + (l >> 4).  Each 16-deep product starts from zero and is added to the running sum (as the emulated m16n8k16 does), so
+// the bits equal the emulation's.  The next step's global loads are in flight while this one's products run.
+using th_v16s = short __attribute__((ext_vector_type(16)));
+using th_v16h = _Float16 __attribute__((ext_vector_type(16)));
+using th_f8 = float __attribute__((ext_vector_type(8)));
+constexpr int TH_LD = TH_BK + 8;   // a row in shared memory, in 16-bit values (144 B: 16-byte aligned, off the 128-byte bank period)
+template <bool F16>
+__global__ void __launch_bounds__(128) thin_kernel_amd(const uint16_t* __restrict__ X, const __grid_constant__ ThinSegs sg,
+                                                       int T, int K, float beta) {
+#if !defined(__GFX11__)
+    __builtin_trap();
+#else
+    int seg = 0;
+    while (seg + 1 < sg.n && (int) blockIdx.x >= sg.tile0[seg + 1]) ++seg;
+    const uint16_t* __restrict__ W = sg.W[seg];
+    float* __restrict__ Y = sg.Y[seg];
+    const int N = sg.N[seg];
+    const int64_t ldy = sg.ldy[seg];
+    __shared__ __attribute__((aligned(16))) uint16_t As[TH_BM * TH_LD];
+    __shared__ __attribute__((aligned(16))) uint16_t Bs[TH_BN * TH_LD];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp >> 1, wn = warp & 1;
+    const int64_t t0 = (int64_t) blockIdx.y * TH_BM;
+    const int n0 = ((int) blockIdx.x - sg.tile0[seg]) * TH_BN, KT = K / TH_BK;
+    int4 ra[4], rb[4];
+    auto gload = [&](int kt) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int id = tid + i * 128, row = id >> 3, ch = id & 7;
+            ra[i] = t0 + row < T ? *reinterpret_cast<const int4*>(X + (t0 + row) * K + kt * TH_BK + ch * 8) : make_int4(0, 0, 0, 0);
+            rb[i] = n0 + row < N ? *reinterpret_cast<const int4*>(W + (int64_t) (n0 + row) * K + kt * TH_BK + ch * 8) : make_int4(0, 0, 0, 0);
+        }
+    };
+    float acc[2][2][8];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 2; ++b)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[a][b][i] = 0.0f;
+    gload(0);
+#pragma unroll 1
+    for (int kt = 0; kt < KT; ++kt) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int id = tid + i * 128, row = id >> 3, ch = id & 7;
+            *reinterpret_cast<int4*>(&As[row * TH_LD + ch * 8]) = ra[i];
+            *reinterpret_cast<int4*>(&Bs[row * TH_LD + ch * 8]) = rb[i];
+        }
+        __syncthreads();
+        if (kt + 1 < KT) gload(kt + 1);
+#pragma unroll
+        for (int kk = 0; kk < TH_BK / 16; ++kk) {
+            int4 fa[2][2], fb[2][2];
+#pragma unroll
+            for (int a = 0; a < 2; ++a)
+#pragma unroll
+                for (int h = 0; h < 2; ++h)
+                    fa[a][h] = *reinterpret_cast<const int4*>(&As[(wm * 32 + a * 16 + (lane & 15)) * TH_LD + kk * 16 + h * 8]);
+#pragma unroll
+            for (int b = 0; b < 2; ++b)
+#pragma unroll
+                for (int h = 0; h < 2; ++h)
+                    fb[b][h] = *reinterpret_cast<const int4*>(&Bs[(wn * 32 + b * 16 + (lane & 15)) * TH_LD + kk * 16 + h * 8]);
+#pragma unroll
+            for (int a = 0; a < 2; ++a)
+#pragma unroll
+                for (int b = 0; b < 2; ++b) {
+                    const int4 av[2] = {fa[a][0], fa[a][1]}, bv[2] = {fb[b][0], fb[b][1]};
+                    th_f8 z = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                    if constexpr (F16)
+                        z = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(__builtin_bit_cast(th_v16h, av), __builtin_bit_cast(th_v16h, bv), z);
+                    else
+                        z = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(__builtin_bit_cast(th_v16s, av), __builtin_bit_cast(th_v16s, bv), z);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) acc[a][b][i] += z[i];
+                }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            const int n = n0 + wn * 32 + b * 16 + (lane & 15);
+            if (n >= N) continue;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int64_t t = t0 + wm * 32 + a * 16 + 2 * i + (lane >> 4);
+                if (t >= T) continue;
+                float* y = Y + t * ldy + n;
+                *y = beta != 0.0f ? *y + acc[a][b][i] : acc[a][b][i];
+            }
+        }
+#endif
+}
+#endif
 constexpr int64_t kThinMaxN = 256;
 // the thin kernel's operands: K a whole number of steps, 16-byte aligned rows
 bool thin_fits(const uint16_t* X, const uint16_t* W, int64_t N, int64_t K, float beta) {
@@ -181,6 +281,13 @@ void thin_launch(bool f16, const uint16_t* X, ThinSegs& sg, int64_t T, int64_t K
     for (int i = 0; i < sg.n; ++i) { sg.tile0[i] = tiles; tiles += (sg.N[i] + TH_BN - 1) / TH_BN; }
     sg.tile0[sg.n] = tiles;
     const dim3 grid((unsigned) tiles, (unsigned) ((T + TH_BM - 1) / TH_BM));
+#if defined(__HIP_PLATFORM_AMD__)
+    static const bool emulated = std::getenv("BASALT_THIN_EMU") != nullptr;   // the m16n8k16 emulation, for a bit-compare
+    if (!emulated) {
+        if (f16) thin_kernel_amd<true><<<grid, 128, 0, s>>>(X, sg, (int) T, (int) K, beta);
+        else thin_kernel_amd<false><<<grid, 128, 0, s>>>(X, sg, (int) T, (int) K, beta);
+    } else
+#endif
     if (f16) thin_kernel<true><<<grid, 128, TH_SMEM, s>>>(X, sg, (int) T, (int) K, beta);
     else thin_kernel<false><<<grid, 128, TH_SMEM, s>>>(X, sg, (int) T, (int) K, beta);
     const cudaError_t e = cudaGetLastError();

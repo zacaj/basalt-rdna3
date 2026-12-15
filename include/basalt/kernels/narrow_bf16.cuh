@@ -7,6 +7,8 @@
 // tests/kernels/narrow_bf16_parity.cu compares the two ways on every input.
 #pragma once
 
+#include "basalt/kernels/ptx_compat.cuh"
+
 #include <cuda_runtime.h>
 #if defined(__HIP_PLATFORM_AMD__)
 #include <cuda_bf16.h>
@@ -41,7 +43,7 @@ __device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
     return pack_bf16x2(__floats2bfloat162_rn(fa.x * fb.x, fa.y * fb.y));
 #else
     unsigned d;
-    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
+    d = ::basalt::kernels::mul_rn_bf16x2(a, b);
     return d;
 #endif
 }
@@ -53,6 +55,9 @@ __device__ __forceinline__ unsigned f16x2_bf16x2(unsigned f) {
     return pack_bf16x2(__floats2bfloat162_rn(f2.x, f2.y));
 #else
     unsigned h;
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // unported PTX: {\n
+#else
     asm("{\n"
         ".reg .f16 l, u;\n"
         ".reg .f32 a, b;\n"
@@ -63,6 +68,7 @@ __device__ __forceinline__ unsigned f16x2_bf16x2(unsigned f) {
         "}\n"
         : "=r"(h)
         : "r"(f));
+#endif
     return h;
 #endif
 }
@@ -75,7 +81,11 @@ __device__ __forceinline__ unsigned e4m3x2_bf16x2_via_f16(unsigned x) {
 #else
     unsigned f;
     const unsigned short v = (unsigned short) x;
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // unported PTX: cvt.rn.f16x2.e4m3x2
+#else
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(f) : "h"(v));
+#endif
     return f16x2_bf16x2(f);
 #endif
 }
@@ -95,6 +105,9 @@ __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[
     }
 #else
     unsigned f[4];
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // unported PTX: {\n
+#else
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
         "mov.b32 {b0, b1, b2, b3}, %4;\n"
@@ -105,6 +118,7 @@ __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[
         "}\n"
         : "=r"(f[0]), "=r"(f[1]), "=r"(f[2]), "=r"(f[3])
         : "r"(w));
+#endif
 #pragma unroll
     for (int i = 0; i < 4; ++i) h[i] = f16x2_bf16x2(f[i]);
 #endif
@@ -115,7 +129,11 @@ __device__ __forceinline__ unsigned e4m3x2_bf16x2(unsigned x) {
 #if BASALT_CVT_BF16X2_NARROW
     unsigned h;
     const unsigned short v = (unsigned short) x;
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // unported PTX: cvt.rn.bf16x2.e4m3x2
+#else
     asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(h) : "h"(v));
+#endif
     return h;
 #else
     return e4m3x2_bf16x2_via_f16(x);
@@ -126,6 +144,9 @@ __device__ __forceinline__ unsigned e4m3x2_bf16x2(unsigned x) {
 /// a code times a UE4M3 scale has at most five significant bits)
 __device__ __forceinline__ void e2m1x8_bf16x2_scaled(unsigned w, unsigned sc, unsigned (&h)[4]) {
 #if BASALT_CVT_BF16X2_NARROW
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // unported PTX: {\n
+#else
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
         ".reg .b32 t0, t1, t2, t3;\n"
@@ -141,6 +162,7 @@ __device__ __forceinline__ void e2m1x8_bf16x2_scaled(unsigned w, unsigned sc, un
         "}\n"
         : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3])
         : "r"(w), "r"(sc));
+#endif
 #else
     unsigned t[4];
     e2m1x8_bf16x2_via_f16(w, t);

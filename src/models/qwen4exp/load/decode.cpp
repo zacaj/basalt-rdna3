@@ -1,6 +1,9 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 
+#include <cstdio>
+#include <cstdlib>
+
 namespace basalt::models::qwen4exp::generate {
 
 int decode(Context& context) {
@@ -299,6 +302,26 @@ int decode(Context& context) {
             }
             int a = 0;
             while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+            if (std::getenv("BASALT_ROW_HASH") != nullptr) {   // a bit-compare between builds: each accepted row's logits, hashed and its top 5
+                std::vector<float> lg((size_t) n_vocab);
+                for (int t = 0; t <= a; ++t) {
+                    if (!ver.copy_logits(t, lg.data())) { std::fprintf(stderr, "RH %lld copy failed\n", (long long) (p + t)); continue; }
+                    uint64_t h = 1469598103934665603ull;
+                    const uint32_t* w = reinterpret_cast<const uint32_t*>(lg.data());
+                    for (size_t i = 0; i < lg.size(); ++i) { h ^= w[i]; h *= 1099511628211ull; }
+                    int top[5] = {-1, -1, -1, -1, -1};
+                    for (size_t i = 0; i < lg.size(); ++i)
+                        for (int k = 0; k < 5; ++k)
+                            if (top[k] < 0 || lg[i] > lg[(size_t) top[k]]) {
+                                for (int m = 4; m > k; --m) top[m] = top[m - 1];
+                                top[k] = (int) i;
+                                break;
+                            }
+                    std::fprintf(stderr, "RH %lld %016llx", (long long) (p + t), (unsigned long long) h);
+                    for (int k = 0; k < 5; ++k) std::fprintf(stderr, " %d:%.6f", top[k], (double) lg[(size_t) top[k]]);
+                    std::fprintf(stderr, "\n");
+                }
+            }
             if (first_window) {
                 first_window = false;
                 ttft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();

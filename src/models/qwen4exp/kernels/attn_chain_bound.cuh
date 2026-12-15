@@ -15,7 +15,11 @@ __device__ __forceinline__ bool mkb_give_up(unsigned long long t0, int kind, int
 }
 __device__ __forceinline__ bool mkb_try(unsigned bar, unsigned ph) {
     unsigned d;
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
+#else
     asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }" : "=r"(d) : "r"(bar), "r"(ph) : "memory");
+#endif
     return d != 0;
 }
 __device__ __forceinline__ void mkb_mwait(unsigned bar, unsigned ph, int line) {
