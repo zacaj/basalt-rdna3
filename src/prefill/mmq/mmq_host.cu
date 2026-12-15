@@ -65,7 +65,7 @@ const ggml_cuda_device_info & ggml_cuda_info() {
             d.nsm = basalt::core::plan_sms(id);   // the stream-k split: the planning card's, so a stage computes its bits
 #if defined(__HIP_PLATFORM_AMD__)
             hipDeviceProp_t prop{};
-            if (hipGetDeviceProperties(&prop, id) == hipSuccess && std::strncmp(prop.gcnArchName, "gfx12", 5) == 0) {
+            if (hipGetDeviceProperties(&prop, id) == hipSuccess && (std::strncmp(prop.gcnArchName, "gfx12", 5) == 0 || std::strncmp(prop.gcnArchName, "gfx11", 5) == 0)) {
                 d.nsm *= 2;
             }
 #endif
