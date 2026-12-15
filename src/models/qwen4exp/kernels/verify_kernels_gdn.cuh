@@ -239,15 +239,15 @@ __device__ __forceinline__ uint32_t* ctl_word(CommitCtl* c, int set, int which) 
 }
 __device__ __forceinline__ uint32_t ld_acquire(const uint32_t* p) {
     uint32_t v;
-    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    v = ::basalt::kernels::ld_acquire_u32(p);
     return v;
 }
 __device__ __forceinline__ void st_release(uint32_t* p, uint32_t v) {
-    asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+    ::basalt::kernels::st_release_u32(p, v);
 }
 __device__ __forceinline__ unsigned long long globaltimer() {
     unsigned long long t;
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    t = ::basalt::kernels::globaltimer();
     return t;
 }
 // Block-wide wait until *p == want, bounded (wait_abort.hpp): a commit that never ran sets the abort word and the

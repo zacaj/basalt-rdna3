@@ -4,6 +4,7 @@
 // (ggml/src/ggml-cuda/vecdotq.cuh, dequantize.cuh, quantize.cu at llama.cpp commit
 // 3cf03257f219afbe7334045ff7c6a06ac68c627d; MIT, Copyright (c) 2023-2026 The ggml authors, see
 // THIRD_PARTY_LICENSES).  The block structs and codebook grids are basalt/ggml/ggml_common.h.
+#include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"

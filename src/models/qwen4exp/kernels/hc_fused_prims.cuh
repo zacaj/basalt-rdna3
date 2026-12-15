@@ -65,25 +65,25 @@ __device__ __forceinline__ void stamp(unsigned long long* dbg, int b, int i, int
     if constexpr (DBG) {
         if (dbg != nullptr && tid == 0) {
             unsigned long long t;
-            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+            t = ::basalt::kernels::globaltimer();
             dbg[b * 16 + i] = t;
         }
     }
 }
 __device__ __forceinline__ unsigned ld_acquire(const unsigned* p) {
     unsigned v;
-    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    v = ::basalt::kernels::ld_acquire_u32(p);
     return v;
 }
 // A value carried with the read's tag in one 64-bit access: a reader that sees the tag sees the value.
 __device__ __forceinline__ unsigned long long ld_tagged_raw(const unsigned long long* p) {
     unsigned long long v;
-    asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+    v = ::basalt::kernels::ld_relaxed_u64(p);
     return v;
 }
 __device__ __forceinline__ void st_tagged(unsigned long long* p, float v, unsigned tag) {
     const unsigned long long x = ((unsigned long long) tag << 32) | __float_as_uint(v);
-    asm volatile("st.relaxed.gpu.global.u64 [%0], %1;" ::"l"(p), "l"(x) : "memory");
+    ::basalt::kernels::st_relaxed_u64(p, x);
 }
 // Reads again, all together, every value of w whose tag is not `tag` (addr(i): its address), until none is missing.
 template <int M, class F>
@@ -102,7 +102,7 @@ __device__ __forceinline__ void tagged_settle(unsigned long long (&w)[M], unsign
 // every thread's writes so far (ordered before the increment by the barrier), then one release increment
 __device__ __forceinline__ void cta_signal(unsigned* ctr, int tid) {
     __syncthreads();
-    if (tid == 0) asm volatile("red.release.gpu.global.add.u32 [%0], 1;" ::"l"(ctr) : "memory");
+    if (tid == 0) ::basalt::kernels::red_release_add_u32(ctr, 1);
 }
 // fence false: the acquire load and the barrier order the CTA's later accesses (no full fence)
 __device__ __forceinline__ void cta_wait(const unsigned* ctr, unsigned target, int tid, bool fence = true) {
@@ -116,17 +116,17 @@ __device__ __forceinline__ void cta_wait(const unsigned* ctr, unsigned target, i
 // the flush-to-zero single-precision operations of a fast-math build
 __device__ __forceinline__ float fma_ftz(float a, float b, float c) {
     float d;
-    asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(d) : "f"(a), "f"(b), "f"(c));
+    d = ::basalt::kernels::fma_rn_ftz(a, b, c);
     return d;
 }
 __device__ __forceinline__ float add_ftz(float a, float b) {
     float d;
-    asm("add.ftz.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b));
+    d = ::basalt::kernels::add_ftz(a, b);
     return d;
 }
 __device__ __forceinline__ float sub_ftz(float a, float b) {
     float d;
-    asm("sub.ftz.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b));
+    d = ::basalt::kernels::sub_ftz(a, b);
     return d;
 }
 __device__ __forceinline__ float mul_ftz(float a, float b) {
@@ -141,12 +141,12 @@ __device__ __forceinline__ float max_ftz(float a, float b) {
 }
 __device__ __forceinline__ float ex2_ftz(float a) {
     float d;
-    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(d) : "f"(a));
+    d = ::basalt::kernels::ex2_approx_ftz(a);
     return d;
 }
 __device__ __forceinline__ float rcp_ftz(float a) {
     float d;
-    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(d) : "f"(a));
+    d = ::basalt::kernels::rcp_approx_ftz(a);
     return d;
 }
 __device__ __forceinline__ float expf_fast(float x) { return ex2_ftz(mul_ftz(x, 1.4426950216293335f)); }
@@ -186,9 +186,9 @@ __device__ __forceinline__ float warp_sum16(float (&v)[16], int lane) {
 
 __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf(-x)); }
 // the combine's operations as its fast-math build emits them (flush-to-zero, each rounded)
-__device__ __forceinline__ float cb_mul(float a, float b) { float d; asm("mul.rn.ftz.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b)); return d; }
-__device__ __forceinline__ float cb_fma(float a, float b, float c) { float d; asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(d) : "f"(a), "f"(b), "f"(c)); return d; }
-__device__ __forceinline__ float cb_add(float a, float b) { float d; asm("add.rn.ftz.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b)); return d; }
+__device__ __forceinline__ float cb_mul(float a, float b) { float d; d = ::basalt::kernels::mul_ftz(a, b); return d; }
+__device__ __forceinline__ float cb_fma(float a, float b, float c) { float d; d = ::basalt::kernels::fma_rn_ftz(a, b, c); return d; }
+__device__ __forceinline__ float cb_add(float a, float b) { float d; d = ::basalt::kernels::add_ftz(a, b); return d; }
 // token k's previous write at element e (of n_embd): bo_prev, or the routed experts' combine formed here
 // (CB: a one-token read, the only one the combine is left to; a wider read's code carries no combine)
 template <bool CB>

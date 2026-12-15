@@ -20,6 +20,7 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/models/qwen4exp/kernels/native_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -93,7 +94,7 @@ namespace {
 // The shared expert's per-token gate as its own kernel applied it: a separate IEEE product, never fused into the sum.
 __device__ __forceinline__ float sh_mul(float a, float b) {
     float d;
-    asm("mul.rn.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b));
+    d = ::basalt::kernels::mul_ftz(a, b);
     return d;
 }
 __global__ void dm_combine_kernel(const float* __restrict__ parts, const float* peer_rows, const float* cpu_rows,
@@ -128,11 +129,11 @@ __global__ void dm_combine_kernel(const float* __restrict__ parts, const float* 
 }
 __device__ __forceinline__ unsigned ld_acquire_gpu(const unsigned* p) {
     unsigned v;
-    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    v = ::basalt::kernels::ld_acquire_u32(p);
     return v;
 }
 __device__ __forceinline__ void st_release_gpu(unsigned* p, unsigned v) {
-    asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+    ::basalt::kernels::st_release_u32(p, v);
 }
 // DEC_GLUE & 4: the same sums, four columns a thread with every row loaded before the first add; DEP: a
 // programmatic dependent of dec_moe_wait - CUDA0's rows, the weights and the shared row (all final once the wait

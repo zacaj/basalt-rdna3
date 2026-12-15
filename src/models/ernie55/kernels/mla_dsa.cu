@@ -5,6 +5,7 @@
 //   - Lightning Indexer scoring (ReLU(iq . ik) * weights * (1 / sqrt(idx_dim * idx_heads))), top-K over [0..pos-win),
 //     merged with trailing sliding window [max(0, pos-win+1)..pos]
 //   - Absorbed sparse MLA attention over selected positions with per-head softmax_offset sink and Q8_0 kv_b_proj
+#include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/models/ernie55/kernels.hpp"
 #include "basalt/kernels/mma_f16.cuh"
 #include "basalt/kernels/mxfp4_scale.hpp"

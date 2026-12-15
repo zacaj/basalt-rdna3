@@ -2,6 +2,7 @@
 //
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
+#include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "resident_plan.cuh"
@@ -489,7 +490,7 @@ void ple_hist_scatter(float* const* slots, const float* work, const SegRow* rows
 // a GPU timestamp (ns, %globaltimer) into buf[i] - the verify window's stage profiler
 namespace { __global__ void gpu_stamp_kernel(unsigned long long* buf, int i) {
     unsigned long long t;
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    t = ::basalt::kernels::globaltimer();
     buf[i] = t;
 } }
 void gpu_stamp(unsigned long long* buf, int i, void* stream) {

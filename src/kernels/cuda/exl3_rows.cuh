@@ -15,6 +15,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include "basalt/kernels/ptx_compat.cuh"
 
 namespace basalt::kernels {
 namespace {
@@ -36,9 +37,7 @@ struct RowsArgs {
 
 // d += A B on the tensor cores: A 16 x 16 fp16 (four registers of the A fragment), B 16 x 8 fp16, d 16 x 8 fp32.
 __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    ::basalt::kernels::mma_m16n8k16_f16_acc(d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], b0, b1);
 }
 
 // One tile's A fragment from lane l's eight states.  mul1: lane l's eight steps are outputs l / 4 (steps 0..3) and
@@ -203,7 +202,7 @@ __device__ __forceinline__ void exl3_rows_stage(const RowsArgs& a, unsigned bx, 
         const char* t0 = (const char*) (a.grp_ptr[g0] + moff + m * a.mat_stride) +
                          band_words<K2, N>(band, kt_n) * sizeof(uint32_t);
         for (int o = 128 * threadIdx.x; o < kt_n * tile_stride<K2, N>() * 4; o += 128 * blockDim.x)
-            asm volatile("prefetch.global.L2 [%0];" :: "l"(t0 + o));
+            ::basalt::kernels::prefetch_l2(t0 + o);
     }
     pdl_wait();
     for (int bi = by; bi < ng; bi += gridDim.y) {
@@ -405,7 +404,7 @@ __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 :
         const char* t0 = (const char*) (a.grp_ptr[g0] + moff + (size_t) m * bk0.up_off) +
                          ((size_t) (band >> 1) * (size_t) kt_n * (size_t) bk0.n) * sizeof(uint32_t);
         for (int o = 128 * threadIdx.x; o < kt_n * bk0.n * 4; o += 128 * blockDim.x)
-            asm volatile("prefetch.global.L2 [%0];" :: "l"(t0 + o));
+            ::basalt::kernels::prefetch_l2(t0 + o);
     }
     pdl_wait();
     for (int gi = (int) blockIdx.y; gi < a.total_groups; gi += (int) gridDim.y) {
@@ -471,7 +470,7 @@ __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 :
                     const char* t0 = (const char*) (a.grp_ptr[blockIdx.y] + moff0) +
                                      ((size_t) (band >> 1) * (size_t) kt_n * (size_t) n0) * sizeof(uint32_t);
                     for (int o = 128 * threadIdx.x; o < kt_n * n0 * 4; o += 128 * blockDim.x)
-                        asm volatile("prefetch.global.L2 [%0];" :: "l"(t0 + o));
+                        ::basalt::kernels::prefetch_l2(t0 + o);
                 }
             }
         }

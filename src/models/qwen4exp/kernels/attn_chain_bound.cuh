@@ -7,7 +7,7 @@
 #define MKB_NS 2000000000ull
 #endif
 static __device__ unsigned long long* mkb_word;   // the abort word's alias on this device (set by the host at init)
-__device__ __forceinline__ unsigned long long mkb_now() { unsigned long long t; asm volatile("mov.u64 %0,%%globaltimer;" : "=l"(t)); return t; }
+__device__ __forceinline__ unsigned long long mkb_now() { unsigned long long t; t = ::basalt::kernels::globaltimer(); return t; }
 // a wait started at t0 that has run kWaitPollNs: true when it gives up
 __device__ __forceinline__ bool mkb_give_up(unsigned long long t0, int kind, int line) {
     return basalt::kernels::wait_give_up(mkb_word, mkb_now() - t0, (unsigned long long) MKB_NS,

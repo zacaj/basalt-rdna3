@@ -76,8 +76,8 @@ template <int FO, typename F> __device__ __forceinline__ void by_to(int ty, F f)
     if constexpr (FO == 0) by_type(ty, f); else f(std::integral_constant<int, FO>());
 }
 
-__device__ __forceinline__ unsigned ldacq(const unsigned* p) { unsigned v; asm volatile("ld.acquire.gpu.global.u32 %0,[%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
-__device__ __forceinline__ void redrel(unsigned* p) { asm volatile("red.release.gpu.global.add.u32 [%0],1;" ::"l"(p) : "memory"); }
+__device__ __forceinline__ unsigned ldacq(const unsigned* p) { unsigned v; v = ::basalt::kernels::ld_acquire_u32(p); return v; }
+__device__ __forceinline__ void redrel(unsigned* p) { ::basalt::kernels::red_release_add_u32(p, 1); }
 __device__ __forceinline__ void cbar() { asm volatile("bar.sync 1, 512;" ::: "memory"); }
 __device__ __forceinline__ void barn(int id, int n) { asm volatile("bar.sync %0, %1;" ::"r"(id), "r"(n) : "memory"); }
 #define mwait(b, p) mkb_mwait(smem_u32(b), p, __LINE__)

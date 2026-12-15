@@ -62,20 +62,20 @@ __device__ __forceinline__ float swiglu_cap(float g, float u, float4 s, float cg
     float gc = g;
     if (cg > 0.0f) {
         float tg;
-        asm("tanh.approx.f32 %0, %1;" : "=f"(tg) : "f"(g * inv_cg));
+        tg = ::basalt::kernels::tanh_approx(g * inv_cg);
         gc = cg * tg;
     }
     float uc = u;
     if (cu > 0.0f) {
         float tu;
-        asm("tanh.approx.f32 %0, %1;" : "=f"(tu) : "f"(u * inv_cu));
+        tu = ::basalt::kernels::tanh_approx(u * inv_cu);
         uc = cu * tu;
     }
     float t, e, d, sig;
-    asm("mul.rn.ftz.f32 %0, %1, 0fBFB8AA3B;" : "=f"(t) : "f"(g));
-    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(t));
-    asm("add.rn.ftz.f32 %0, %1, 0f3F800000;" : "=f"(d) : "f"(e));
-    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(sig) : "f"(d));
+    t = ::basalt::kernels::mul_ftz(g, __uint_as_float(0xBFB8AA3Bu));
+    e = ::basalt::kernels::ex2_approx_ftz(t);
+    d = ::basalt::kernels::add_ftz(e, __uint_as_float(0x3F800000u));
+    sig = ::basalt::kernels::rcp_approx_ftz(d);
     return __fmul_rn(__fmul_rn(gc, sig), uc) * s.z;
 }
 
@@ -99,15 +99,15 @@ __device__ __forceinline__ float flat_gate(const GemmArgs& a, float g, float u, 
 
 __device__ __forceinline__ float swiglu_tail(float g, float u, float4 s) {
     float g1, u1, t, e, d, rc, q, p, h;
-    asm("mul.rn.ftz.f32 %0, %1, %2;" : "=f"(g1) : "f"(g), "f"(s.x));
-    asm("mul.rn.ftz.f32 %0, %1, %2;" : "=f"(u1) : "f"(u), "f"(s.y));
-    asm("mul.rn.ftz.f32 %0, %1, 0fBFB8AA3B;" : "=f"(t) : "f"(g1));
-    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(t));
-    asm("add.rn.ftz.f32 %0, %1, 0f3F800000;" : "=f"(d) : "f"(e));
-    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(rc) : "f"(d));
-    asm("mul.rn.ftz.f32 %0, %1, %2;" : "=f"(q) : "f"(g1), "f"(rc));
-    asm("mul.rn.ftz.f32 %0, %1, %2;" : "=f"(p) : "f"(u1), "f"(q));
-    asm("mul.rn.ftz.f32 %0, %1, %2;" : "=f"(h) : "f"(s.z), "f"(p));
+    g1 = ::basalt::kernels::mul_ftz(g, s.x);
+    u1 = ::basalt::kernels::mul_ftz(u, s.y);
+    t = ::basalt::kernels::mul_ftz(g1, __uint_as_float(0xBFB8AA3Bu));
+    e = ::basalt::kernels::ex2_approx_ftz(t);
+    d = ::basalt::kernels::add_ftz(e, __uint_as_float(0x3F800000u));
+    rc = ::basalt::kernels::rcp_approx_ftz(d);
+    q = ::basalt::kernels::mul_ftz(g1, rc);
+    p = ::basalt::kernels::mul_ftz(u1, q);
+    h = ::basalt::kernels::mul_ftz(s.z, p);
     return h;
 }
 

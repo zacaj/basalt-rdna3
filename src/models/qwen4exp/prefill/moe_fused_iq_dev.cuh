@@ -13,6 +13,7 @@
 #include "basalt/ggml/ggml_common.h"
 
 #include <cstdint>
+#include "basalt/kernels/ptx_compat.cuh"
 
 namespace basalt::prefill::fused {
 namespace {
@@ -37,12 +38,11 @@ __global__ void quant_act_nat_kernel(const float* __restrict__ x, int64_t nblk, 
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)),
-                 "l"(src));
+    ::basalt::kernels::cp_async<16, true>((unsigned) __cvta_generic_to_shared(dst), src);
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void pf_l2(const void* p) { asm volatile("prefetch.global.L2 [%0];\n" ::"l"(p)); }
-template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+__device__ __forceinline__ void cp_commit() { ::basalt::kernels::cp_async_commit(); }
+__device__ __forceinline__ void pf_l2(const void* p) { ::basalt::kernels::prefetch_l2(p); }
+template <int N> __device__ __forceinline__ void cp_wait() { ::basalt::kernels::cp_async_wait<N>(); }
 // d = MAGIC + A (16 x 32 s8, row) * B (32 x 8 s8, col): the int32 dot with the magic bias already added (the C
 // operand), so as_float(d) - 1.5 * 2^23 is the dot as a float
 __device__ __forceinline__ void mma32(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
@@ -60,10 +60,7 @@ __device__ __forceinline__ float dotf(int d) { return __int_as_float(d) - MAGICF
 // four 8 x 16-byte matrices, row addresses from lanes 0-7, 8-15, 16-23, 24-31: lane (g, t) gets bytes 4t..4t+3 of row g
 // of each - an mma fragment
 __device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"((unsigned) __cvta_generic_to_shared(p))
-                 : "memory");
+    ::basalt::kernels::ldsm_x4(r[0], r[1], r[2], r[3], (unsigned) __cvta_generic_to_shared(p));
 }
 
 // ---- the load stage: a 32-value sub-block's bytes into registers, then int8 and scales
@@ -207,8 +204,7 @@ template <int T> __device__ __forceinline__ const void* grid_src() {
 
 // ---- v2's helpers
 __device__ __forceinline__ void cp4(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)),
-                 "l"(src));
+    ::basalt::kernels::cp_async<4, false>((unsigned) __cvta_generic_to_shared(dst), src);
 }
 // 32 bits at an even offset of shared memory
 __device__ __forceinline__ uint32_t lds32_2a(const uint8_t* sm, uint32_t off) {
