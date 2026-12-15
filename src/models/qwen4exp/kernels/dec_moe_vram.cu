@@ -29,7 +29,7 @@ int dm_vram_pair_launch(const NativeExpertLayout& L, bool tma, const DmPlan* pla
                         float* up, float* out, unsigned int* sync, void* stream) {
     int blocks = 0;
     if (tma) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // the TMA kernel exists on this build
+#if (!defined(__CUDA_ARCH__) && !defined(__HIP_PLATFORM_AMD__)) || __CUDA_ARCH__ >= 900  // the TMA kernel exists on this build (not for AMD)
         switch (L.gu_type * 100 + L.d_type) {
 #define DM_T(TG, TD) case TG * 100 + TD: \
             blocks = dm_vram_tma_blocks<TG, TD>(); \
