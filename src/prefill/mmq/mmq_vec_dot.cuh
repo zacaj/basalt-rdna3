@@ -404,6 +404,89 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_wmma_gfx12_impl(
     const float * y_df = (const float *) y;
     const half2 * y_ds = (const half2 *) y;
 
+#if defined(__GFX11__)
+    // RDNA3: an operand is a whole 16-deep row or column per lane (lanes 16..31 repeat lanes 0..15), the accumulator's lane l holds
+    // column l & 15 (the weight row) and register e the token 2 e + (l >> 4).  The scaling is written as the generic m16n8 path does,
+    // term for term, so the sums come out the same.
+    using i32x4_t = int __attribute__((ext_vector_type(4)));
+#pragma clang loop unroll(disable)
+    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
+        const int k0 = k00 + k01;
+
+        i32x4_t wX[ntx][2];
+        float   dA0[ntx];
+        [[maybe_unused]] float  dA1[ntx];
+        [[maybe_unused]] float2 dmA[ntx];
+
+#pragma unroll
+        for (int n = 0; n < ntx; ++n) {
+            const int i = i0 + n * 16 + l16;
+            const int x_base = i * sram_stride + k0;
+            wX[n][0] = i32x4_t{x_qs[x_base + 0], x_qs[x_base + 1], x_qs[x_base + 2], x_qs[x_base + 3]};
+            wX[n][1] = i32x4_t{x_qs[x_base + 4], x_qs[x_base + 5], x_qs[x_base + 6], x_qs[x_base + 7]};
+            if constexpr (kind == mmq_wmma_gfx12_kind::Q8_0) {
+                dA0[n] = x_df[i * sram_stride + k0 / QI8_0];
+            } else if constexpr (kind == mmq_wmma_gfx12_kind::Q8_0_16) {
+                dA0[n] = x_df[i * sram_stride + k0 / 4 + 0];
+                dA1[n] = x_df[i * sram_stride + k0 / 4 + 1];
+            } else {
+                dmA[n] = __half22float2(x_dm[i * sram_stride + k0 / QI8_1]);
+            }
+        }
+
+#pragma unroll
+        for (int j0 = 0; j0 < J; j0 += ntx * 16) {
+            const int j_col = j0 + wy * 16;
+            const int y_row = (j_col + l16) * MMQ_TILE_Y_K + k01;
+            const i32x4_t wY0{y_qs[y_row + 0], y_qs[y_row + 1], y_qs[y_row + 2], y_qs[y_row + 3]};
+            const i32x4_t wY1{y_qs[y_row + 4], y_qs[y_row + 5], y_qs[y_row + 6], y_qs[y_row + 7]};
+
+            float dB_x[8];
+            [[maybe_unused]] float dB_y[8];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int j = j_col + 2 * e + hi;
+                if constexpr (kind == mmq_wmma_gfx12_kind::Q8_1) {
+                    const float2 dsb = __half22float2(y_ds[j * MMQ_TILE_Y_K + k01 / QI8_1]);
+                    dB_x[e] = dsb.x;
+                    dB_y[e] = dsb.y;
+                } else if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4) {
+                    dB_x[e] = y_df[j * MMQ_TILE_Y_K + k01 / QI8_1];
+                } else {
+                    dB_x[e] = __low2float(y_ds[j * MMQ_TILE_Y_K + k01 / QI8_1]);
+                }
+            }
+
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+                const int sum_base = (j0 / 16 + n) * 8;
+                if constexpr (kind == mmq_wmma_gfx12_kind::Q8_0_16) {
+                    i32x8_t wC0{0, 0, 0, 0, 0, 0, 0, 0};
+                    wC0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, wY0, true, wX[n][0], wC0, false);
+                    i32x8_t wC1{0, 0, 0, 0, 0, 0, 0, 0};
+                    wC1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, wY1, true, wX[n][1], wC1, false);
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        sum[sum_base + e] += dB_x[e] * (wC0[e] * dA0[n] + wC1[e] * dA1[n]);
+                    }
+                } else {
+                    i32x8_t wC{0, 0, 0, 0, 0, 0, 0, 0};
+                    wC = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, wY0, true, wX[n][0], wC, false);
+                    wC = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, wY1, true, wX[n][1], wC, false);
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        if constexpr (kind == mmq_wmma_gfx12_kind::Q8_1) {
+                            sum[sum_base + e] += dmA[n].x * dB_x[e] * wC[e];
+                            sum[sum_base + e] += dmA[n].y * dB_y[e];
+                        } else {
+                            sum[sum_base + e] += wC[e] * dA0[n] * dB_x[e];
+                        }
+                    }
+                }
+            }
+        }
+    }
+#else
     // k01 is outer and j0 is inner; keep k01 rolled so LLVM does not hoard all live VGPRs across k01*j0.
 #pragma clang loop unroll(disable)
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
@@ -484,6 +567,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_wmma_gfx12_impl(
             }
         }
     }
+#endif
 }
 
 template <ggml_type type, int J, bool fallback, mmq_q8_1_ds_layout ds_layout>
