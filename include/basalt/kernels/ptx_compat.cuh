@@ -157,6 +157,35 @@ __device__ __forceinline__ unsigned cvt_bf16x2(float hi, float lo) {
 #endif
 }
 
+/// Two E4M3 bytes (the low 16 bits of `codes`) to an f16 pair; exact.
+__device__ __forceinline__ unsigned cvt_f16x2_e4m3x2(unsigned codes) {
+#if defined(__HIP_PLATFORM_AMD__)
+    auto one = [](unsigned b) -> unsigned {
+        const unsigned sign = (b & 0x80u) << 8, e = (b >> 3) & 0xFu, m = b & 7u;
+        if (e == 0xFu && m == 7u) return sign | 0x7E00u;                       // NaN
+        const float v = e == 0u ? (float) m * (1.0f / 512.0f)                  // subnormal: m * 2^-9
+                                : __builtin_ldexpf(1.0f + (float) m * 0.125f, (int) e - 7);
+        return sign | __half_as_ushort(__float2half_rn(v));                    // exact: every E4M3 value is an f16
+    };
+    return one(codes & 0xFFu) | (one((codes >> 8) & 0xFFu) << 16);
+#else
+    unsigned f;
+    asm("{ .reg .b16 v; cvt.u16.u32 v, %1; cvt.rn.f16x2.e4m3x2 %0, v; }" : "=r"(f) : "r"(codes));
+    return f;
+#endif
+}
+/// Two bf16 products, each rounded to nearest even.
+__device__ __forceinline__ unsigned mul_rn_bf16x2(unsigned a, unsigned b) {
+#if defined(__HIP_PLATFORM_AMD__)
+    auto f = [](unsigned h) { return __uint_as_float(h << 16); };
+    return cvt_bf16x2(f(a >> 16) * f(b >> 16), f(a & 0xFFFFu) * f(b & 0xFFFFu));
+#else
+    unsigned d;
+    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
+    return d;
+#endif
+}
+
 // -------------------------------------------------------------------------------------- device-scope loads and stores
 template <class P>
 __device__ __forceinline__ unsigned ld_acquire_u32(const P* p) {

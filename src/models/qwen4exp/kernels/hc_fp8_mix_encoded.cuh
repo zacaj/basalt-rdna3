@@ -110,7 +110,7 @@ struct SmallDownSchedule : Fp8A8TmaMmaSchedule<Columns, Sg::kSmallRows, 128, Col
 // Every CTA owns one fixed row/K partition and publishes raw FP32 partials.  The first stages' weight tiles are requested
 // before the wait (a programmatic launch loads them during the combine), the combine's codes after it.
 template <class Sg, int Columns, int Stages = Sg::kSegmentK / 128>
-__global__ __launch_bounds__(SmallDownSchedule<Sg, Columns, Stages>::kThreads, 1) void down_small(
+__global__ __launch_bounds__((SmallDownSchedule<Sg, Columns, Stages>::kThreads), 1) void down_small(
     const __grid_constant__ Fp8TmaDescriptors maps, float* partials, int columns) {
     if (threadIdx.x == 0) trigger_dependents();
     using S = SmallDownSchedule<Sg, Columns, Stages>;

@@ -68,6 +68,11 @@ using cudaFunction_t = hipFunction_t;
 #define cudaDevAttrMaxSharedMemoryPerBlockOptin hipDeviceAttributeSharedMemPerBlockOptin
 #define cudaDevAttrWarpSize hipDeviceAttributeWarpSize
 #define cudaDevAttrIntegrated hipDeviceAttributeIntegrated
+#define cudaDevAttrComputeCapabilityMinor hipDeviceAttributeComputeCapabilityMinor
+#define cudaDevAttrMaxSharedMemoryPerBlock hipDeviceAttributeMaxSharedMemoryPerBlock
+#define cudaDevAttrCooperativeLaunch hipDeviceAttributeCooperativeLaunch
+#define cudaPeekAtLastError hipPeekAtLastError
+#define cudaGetSymbolAddress hipGetSymbolAddress
 
 #ifndef __grid_constant__
 #define __grid_constant__
@@ -200,6 +205,33 @@ __device__ __forceinline__ T __ldcs(const T* ptr) {
     return *ptr;
 }
 
+// CUDA's cache-policy loads and stores: a plain access here (the hint is not expressible per instruction).
+template <typename T> __device__ __forceinline__ T __ldcv(const T* p) { return *p; }
+template <typename T> __device__ __forceinline__ T __ldca(const T* p) { return *p; }
+template <typename T> __device__ __forceinline__ T __ldlu(const T* p) { return *p; }
+template <typename T> __device__ __forceinline__ void __stcs(T* p, T v) { *p = v; }
+template <typename T> __device__ __forceinline__ void __stcg(T* p, T v) { *p = v; }
+template <typename T> __device__ __forceinline__ void __stwb(T* p, T v) { *p = v; }
+template <typename T> __device__ __forceinline__ void __stwt(T* p, T v) { *p = v; }
+
+__device__ __forceinline__ unsigned int __vcmpeq4(unsigned int a, unsigned int b) {
+    unsigned int res = 0u;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (((a >> (8 * i)) & 0xffu) == ((b >> (8 * i)) & 0xffu)) res |= 0xffu << (8 * i);
+    }
+    return res;
+}
+__device__ __forceinline__ unsigned int __vabs4(unsigned int a) {
+    unsigned int res = 0u;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int v = (int) (signed char) ((a >> (8 * i)) & 0xffu);
+        res |= (((unsigned) (v < 0 ? -v : v)) & 0xffu) << (8 * i);
+    }
+    return res;
+}
+
 __device__ __forceinline__ unsigned int __vcmpne4(unsigned int a, unsigned int b) {
     unsigned int res = 0u;
 #pragma unroll
@@ -293,3 +325,14 @@ __device__ __forceinline__ unsigned long long _basalt_match_any_sync(MaskT mask,
 #define __any_sync _basalt_any_sync
 #define __match_any_sync _basalt_match_any_sync
 #endif
+
+// HIP's *_sync reductions take a 64-bit mask (one bit per lane of a wave64); the kernels pass a 32-bit full-warp mask.
+#define __reduce_add_sync(mask, v) __reduce_add_sync((unsigned long long) (mask), (v))
+#define __reduce_min_sync(mask, v) __reduce_min_sync((unsigned long long) (mask), (v))
+#define __reduce_max_sync(mask, v) __reduce_max_sync((unsigned long long) (mask), (v))
+
+// The correctly rounded divide, reciprocal and square root: plain IEEE operations under HIP's default correctly-rounded
+// divide/sqrt, since HIP's own __fdiv_rn and friends call an ocml routine that this ROCm's device library does not export.
+#define __fdiv_rn(a, b) ((a) / (b))
+#define __frcp_rn(x) (1.0f / (x))
+#define __fsqrt_rn(x) __builtin_sqrtf(x)
