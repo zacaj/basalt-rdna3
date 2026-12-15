@@ -5,6 +5,8 @@
 #define __HIP_PLATFORM_AMD__ 1
 #endif
 
+#include <cstdio>
+#include <cstdlib>
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #ifdef __noinline__
@@ -97,7 +99,6 @@ using cudaFunction_t = hipFunction_t;
 #define cudaSetDevice hipSetDevice
 #define cudaGetDeviceCount hipGetDeviceCount
 #define cudaGetDeviceProperties hipGetDeviceProperties
-#define cudaDeviceGetAttribute hipDeviceGetAttribute
 #define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
 #define cudaDeviceCanAccessPeer hipDeviceCanAccessPeer
 #define cudaDeviceEnablePeerAccess hipDeviceEnablePeerAccess
@@ -138,6 +139,12 @@ inline cudaError_t cudaFuncGetAttributes(cudaFuncAttributes* attr, F func) {
 }
 template <typename F>
 inline cudaError_t cudaFuncSetAttribute(F func, cudaFuncAttribute attr, int value) {
+    // AMD workgroups get up to 64 KiB of LDS with no opt-in; asking for more is an error (the caller falls back or reports it)
+    if (attr == hipFuncAttributeMaxDynamicSharedMemorySize) {
+        if (value > 65536 && std::getenv("BASALT_HIP_LDS_TRACE")) std::fprintf(stderr, "hip: LDS opt-in of %d bytes refused (%s)\n", value, __PRETTY_FUNCTION__);
+        return value <= 65536 ? hipSuccess : hipErrorInvalidValue;
+    }
+    if (attr == hipFuncAttributePreferredSharedMemoryCarveout) return hipSuccess;
     return hipFuncSetAttribute(reinterpret_cast<const void*>(func), attr, value);
 }
 template <typename F>
@@ -336,3 +343,233 @@ __device__ __forceinline__ unsigned long long _basalt_match_any_sync(MaskT mask,
 #define __fdiv_rn(a, b) ((a) / (b))
 #define __frcp_rn(x) (1.0f / (x))
 #define __fsqrt_rn(x) __builtin_sqrtf(x)
+
+// runtime names HIP has under a hip prefix
+#ifndef cudaMemcpy2DAsync
+#define cudaMemcpy2DAsync hipMemcpy2DAsync
+#endif
+#ifndef cudaMemcpy2D
+#define cudaMemcpy2D hipMemcpy2D
+#endif
+#ifndef cudaMemset2DAsync
+#define cudaMemset2DAsync hipMemset2DAsync
+#endif
+#ifndef cudaMemcpyPeer
+#define cudaMemcpyPeer hipMemcpyPeer
+#endif
+#ifndef cudaGraphUpload
+#define cudaGraphUpload hipGraphUpload
+#endif
+#ifndef cudaGraphInstantiateFlagUseNodePriority
+#define cudaGraphInstantiateFlagUseNodePriority hipGraphInstantiateFlagUseNodePriority
+#endif
+#ifndef cudaEventRecordWithFlags
+#define cudaEventRecordWithFlags hipEventRecordWithFlags
+#endif
+#ifndef cudaEventRecordExternal
+#define cudaEventRecordExternal hipEventRecordExternal
+#endif
+#ifndef cudaStreamLegacy
+#define cudaStreamLegacy hipStreamLegacy
+#endif
+#ifndef cudaStreamBeginCaptureToGraph
+#define cudaStreamBeginCaptureToGraph hipStreamBeginCaptureToGraph
+#endif
+#ifndef cudaMemoryTypeDevice
+#define cudaMemoryTypeDevice hipMemoryTypeDevice
+#endif
+#ifndef cudaLimitStackSize
+#define cudaLimitStackSize hipLimitStackSize
+#endif
+#ifndef cudaDeviceSetLimit
+#define cudaDeviceSetLimit hipDeviceSetLimit
+#endif
+#ifndef cudaEventBlockingSync
+#define cudaEventBlockingSync hipEventBlockingSync
+#endif
+#ifndef cudaDeviceScheduleSpin
+#define cudaDeviceScheduleSpin hipDeviceScheduleSpin
+#endif
+#ifndef cudaDeviceMapHost
+#define cudaDeviceMapHost hipDeviceMapHost
+#endif
+#ifndef cudaDevAttrConcurrentKernels
+#define cudaDevAttrConcurrentKernels hipDeviceAttributeConcurrentKernels
+#endif
+#ifndef cudaDevAttrAsyncEngineCount
+#define cudaDevAttrAsyncEngineCount hipDeviceAttributeAsyncEngineCount
+#endif
+#ifndef cudaGraphExecUpdate
+#define cudaGraphExecUpdate hipGraphExecUpdate
+#endif
+#ifndef cudaGraphAddNode
+#define cudaGraphAddNode hipGraphAddNode
+#endif
+#ifndef cudaGraphAddChildGraphNode
+#define cudaGraphAddChildGraphNode hipGraphAddChildGraphNode
+#endif
+#ifndef cudaGraphNodeParams
+#define cudaGraphNodeParams hipGraphNodeParams
+#endif
+#ifndef cudaGraphCreate
+#define cudaGraphCreate hipGraphCreate
+#endif
+#ifndef CUDART_VERSION
+#define CUDART_VERSION 12000   // the CUDA runtime API level the sources are written against
+#endif
+
+// ---- cudaLaunchKernelEx: a launch configuration with attributes.  HIP has none, so the attributes are honoured where AMD has
+// a counterpart: cooperative launch.  Programmatic stream serialization (PDL) is only an overlap hint and is dropped; a thread-block
+// cluster larger than one block has no AMD form and fails with cudaErrorNotSupported (callers fall back to a no-cluster kernel).
+#if defined(__cplusplus) && !defined(BASALT_SHIM_NO_LAUNCH_EX)
+enum cudaLaunchAttributeID { cudaLaunchAttributeCooperative = 1, cudaLaunchAttributeClusterDimension = 2,
+                             cudaLaunchAttributeProgrammaticStreamSerialization = 3 };
+union cudaLaunchAttributeValue {
+    struct { unsigned x, y, z; } clusterDim;
+    int programmaticStreamSerializationAllowed;
+    int cooperative;
+    char pad[64];
+};
+struct cudaLaunchAttribute { cudaLaunchAttributeID id; cudaLaunchAttributeValue val; };
+struct cudaLaunchConfig_t {
+    dim3 gridDim, blockDim;
+    size_t dynamicSmemBytes;
+    hipStream_t stream;
+    cudaLaunchAttribute* attrs;
+    unsigned numAttrs;
+};
+template <typename... KArgs, typename... Args>
+inline hipError_t cudaLaunchKernelEx(const cudaLaunchConfig_t* cfg, void (*kernel)(KArgs...), Args... args) {
+    bool coop = false;
+    for (unsigned i = 0; i < cfg->numAttrs; ++i) {
+        const cudaLaunchAttribute& a = cfg->attrs[i];
+        if (a.id == cudaLaunchAttributeCooperative && a.val.cooperative) coop = true;
+        if (a.id == cudaLaunchAttributeClusterDimension &&
+            (a.val.clusterDim.x > 1 || a.val.clusterDim.y > 1 || a.val.clusterDim.z > 1))
+            return hipErrorNotSupported;
+    }
+    if (coop) {
+        void* argv[] = {(void*) &args...};
+        return hipLaunchCooperativeKernel((const void*) kernel, cfg->gridDim, cfg->blockDim, argv, cfg->dynamicSmemBytes, cfg->stream);
+    }
+    hipLaunchKernelGGL(kernel, cfg->gridDim, cfg->blockDim, cfg->dynamicSmemBytes, cfg->stream, KArgs(args)...);
+    return hipGetLastError();
+}
+template <typename K>
+inline hipError_t cudaOccupancyMaxActiveClusters(int* n, K, const cudaLaunchConfig_t*) { *n = 0; return hipErrorNotSupported; }
+#endif
+#ifndef cudaErrorStreamCaptureUnsupported
+#define cudaErrorStreamCaptureUnsupported hipErrorStreamCaptureUnsupported
+#define cudaErrorStreamCaptureInvalidated hipErrorStreamCaptureInvalidated
+#endif
+#ifndef cudaEventWaitExternal
+#define cudaEventWaitExternal hipEventWaitExternal
+#endif
+#ifndef cudaThreadExchangeStreamCaptureMode
+#define cudaThreadExchangeStreamCaptureMode hipThreadExchangeStreamCaptureMode
+#define cudaStreamCaptureMode hipStreamCaptureMode
+#endif
+#ifndef cudaFuncAttributePreferredSharedMemoryCarveout
+#define cudaFuncAttributePreferredSharedMemoryCarveout hipFuncAttributePreferredSharedMemoryCarveout
+#define cudaSharedmemCarveoutMaxShared 100
+#endif
+#ifndef cudaLaunchKernel
+#define cudaLaunchKernel hipLaunchKernel
+#define cudaLaunchCooperativeKernel hipLaunchCooperativeKernel
+#endif
+
+// More 32-bit-mask warp operations: HIP wants a 64-bit mask for every *_sync reduction and for __syncwarp.
+#define __reduce_or_sync(mask, v) __reduce_or_sync((unsigned long long) (mask), (v))
+#define __reduce_and_sync(mask, v) __reduce_and_sync((unsigned long long) (mask), (v))
+#define __reduce_xor_sync(mask, v) __reduce_xor_sync((unsigned long long) (mask), (v))
+#if defined(__HIPCC__)   // the HIP compiler only: host C++ compiled by gcc has no device functions
+static __device__ __forceinline__ void _basalt_syncwarp(unsigned long long mask = ~0ull) { __syncwarp(mask); }
+#define __syncwarp(...) _basalt_syncwarp(__VA_ARGS__)
+#endif
+
+// double-precision directed square roots (HIP's call ocml routines this ROCm does not export)
+#if defined(__HIPCC__)
+#undef __dsqrt_rn
+#define __dsqrt_rn(x) __builtin_sqrt(x)
+static __device__ __forceinline__ double _basalt_next_up(double x) {   // the next double toward +inf (x finite)
+    unsigned long long u = __double_as_longlong(x);
+    if (x == 0.0) return __longlong_as_double(1ull);
+    return __longlong_as_double((long long) (x > 0.0 ? u + 1 : u - 1));
+}
+static __device__ __forceinline__ double _basalt_next_down(double x) {
+    return -_basalt_next_up(-x);
+}
+static __device__ __forceinline__ double _basalt_dsqrt_ru(double x) {
+    double s = __builtin_sqrt(x);
+    return __builtin_fma(s, s, -x) < 0.0 ? _basalt_next_up(s) : s;
+}
+static __device__ __forceinline__ double _basalt_dsqrt_rd(double x) {
+    double s = __builtin_sqrt(x);
+    return __builtin_fma(s, s, -x) > 0.0 ? _basalt_next_down(s) : s;
+}
+#undef __dsqrt_ru
+#undef __dsqrt_rd
+#define __dsqrt_ru(x) _basalt_dsqrt_ru(x)
+#define __dsqrt_rd(x) _basalt_dsqrt_rd(x)
+#endif
+// the driver entry-point query: there is no CUDA driver here, so nothing is found (TMA descriptor encoders stay null)
+#if defined(__cplusplus)
+typedef int cudaDriverEntryPointQueryResult;
+#define cudaDriverEntryPointSuccess 0
+#ifndef cudaEnableDefault
+#define cudaEnableDefault 0
+#endif
+inline hipError_t cudaGetDriverEntryPointByVersion(const char*, void** p, int, unsigned long long, cudaDriverEntryPointQueryResult* q) {
+    *p = nullptr; *q = 1; return hipSuccess;
+}
+inline hipError_t cudaGetDriverEntryPoint(const char*, void** p, unsigned long long, cudaDriverEntryPointQueryResult* q) {
+    *p = nullptr; *q = 1; return hipSuccess;
+}
+#endif
+
+#if defined(__HIPCC__)
+#undef __ddiv_rn
+#define __ddiv_rn(a, b) ((a) / (b))
+#endif
+// thread-block clusters: AMD has none.  The attribute is dropped; a kernel that reads cluster state is trapped where it does.
+#undef __cluster_dims__
+#define __cluster_dims__(...)
+#ifndef cudaDevAttrL2CacheSize
+#define cudaDevAttrL2CacheSize hipDeviceAttributeL2CacheSize
+#endif
+#ifndef cudaMemcpyToSymbol
+#define cudaMemcpyToSymbol hipMemcpyToSymbol
+#define cudaMemcpyFromSymbol hipMemcpyFromSymbol
+#define cudaMemcpyToSymbolAsync hipMemcpyToSymbolAsync
+#endif
+#if defined(__HIPCC__)
+// programmatic dependent launch (an overlap hint): nothing to do, the dependent grid starts after the kernel ends
+static __device__ __forceinline__ void cudaTriggerProgrammaticLaunchCompletion() {}
+static __device__ __forceinline__ void cudaGridDependencySynchronize() {}
+#endif
+#ifdef __cplusplus
+typedef hipDataType cudaDataType_t;
+typedef hipDataType cudaDataType;
+#endif
+#ifndef CUDA_R_32F
+#define CUDA_R_32F HIP_R_32F
+#define CUDA_R_16F HIP_R_16F
+#define CUDA_R_16BF HIP_R_16BF
+#define CUDA_R_8I HIP_R_8I
+#define CUDA_R_32I HIP_R_32I
+#define CUDA_R_8F_E4M3 HIP_R_8F_E4M3
+#define CUDA_R_8F_E5M2 HIP_R_8F_E5M2
+#endif
+
+// The compute capability the sources test for features (clusters and programmatic launch at 9, Blackwell's FP4 at 12, mma.sync at 8):
+// an AMD card answers as an Ampere-class 8.0, the tier of CUDA code that has none of the Hopper and Blackwell machinery.
+#ifdef __cplusplus
+inline hipError_t cudaDeviceGetAttribute(int* value, hipDeviceAttribute_t attr, int device) {
+    const hipError_t e = hipDeviceGetAttribute(value, attr, device);
+    if (e == hipSuccess) {
+        if (attr == hipDeviceAttributeComputeCapabilityMajor) *value = 8;
+        else if (attr == hipDeviceAttributeComputeCapabilityMinor) *value = 0;
+    }
+    return e;
+}
+#endif

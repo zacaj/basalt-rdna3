@@ -186,7 +186,7 @@ set_source_files_properties(src/kernels/cuda/native_mmvq.cu
     src/models/qwen4exp/kernels/q6k_head.cu
     src/models/qwen4exp/kernels/q80_proxy.cu
     src/models/qwen4exp/kernels/q80_vhead.cu
-    PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+    PROPERTIES COMPILE_OPTIONS "${BASALT_FAST_MATH_FLAG}")
 
 # The peer serves its share of the LM head: with two cards the head is split by vocabulary
 # (src/models/qwen4exp/decode/verify/head_split.cpp) whenever the peer bandwidth earns a share - in the
