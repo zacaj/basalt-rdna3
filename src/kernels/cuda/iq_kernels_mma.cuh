@@ -57,9 +57,7 @@ template<int N> __device__ __forceinline__ void gm_wait() {
 }
 // d = A (16 x 32 s8, row) * B (32 x 8 s8, col), C = 0: the exact int32 dots
 __device__ __forceinline__ void gm_mma(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
-        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0));
+    (void) (d[0] = 0, d[1] = 0, d[2] = 0, d[3] = 0), ::basalt::kernels::mma_m16n8k32_s8_acc(d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], b0, b1);
 }
 // the 4 sign bits of grid word w (0..7) of a sub-block: group w / 2's 7 bits with their parity as bit 7
 // (unpack_ksigns), bits 4 (w & 1) .. 4 (w & 1) + 3

@@ -257,9 +257,7 @@ __device__ void hc_up_main_mma8(const HcFusedArgs& a, UpSlice sl, int tid, char*
             const uint32_t b0 = g < T ? *reinterpret_cast<const uint32_t*>(xb.qs + 4 * t4) : 0u;
             const uint32_t b1 = g < T ? *reinterpret_cast<const uint32_t*>(xb.qs + 16 + 4 * t4) : 0u;
             int d[4];
-            asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
-                : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
-                : "r"(q[0]), "r"(q[1]), "r"(q[2]), "r"(q[3]), "r"(b0), "r"(b1), "r"(0));
+            (void) (d[0] = 0, d[1] = 0, d[2] = 0, d[3] = 0), ::basalt::kernels::mma_m16n8k32_s8_acc(d[0], d[1], d[2], d[3], q[0], q[1], q[2], q[3], b0, b1);
 #pragma unroll
             for (int jj = 0; jj < 4; ++jj) {
                 const int k = 2 * t4 + (jj & 1);

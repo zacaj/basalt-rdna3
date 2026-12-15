@@ -9,7 +9,7 @@ namespace basalt::kernels::wgemm::detail {
 template <int RS, int NM, int NT, int ACT_MODE = 0, bool SPLIT_K = false, bool FUSE_NORM = false>
 Kernel make_nvfp4_hip_kernel() {
     Kernel k;
-    k.fn = wgemm_nvfp4_rs16_k4_hip_kernel<RS, NM, NT, ACT_MODE, SPLIT_K, FUSE_NORM>;
+    k.fn = nullptr;   // the NVFP4 window GEMM is not built for AMD (its fork kernel did not carry over)
     k.threads = 128;
     k.smem = 0;
     k.rs = RS;

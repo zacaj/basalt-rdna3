@@ -182,20 +182,36 @@ __device__ __forceinline__ void dense_tc_tile_block(int blk, int nblk, uint8_t* 
         if (rs == row_bytes) {
             const uint32_t bytes = (uint32_t) ((rows * row_bytes + 15) & ~15);
             if (lane == 0) {
+#if defined(__HIP_PLATFORM_AMD__)
+                    __builtin_trap();   // unported PTX: mbarrier.arrive.expect_tx.shared::cta.b6
+#else
                 asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bb), "r"(bytes) : "memory");
+#endif
+#if defined(__HIP_PLATFORM_AMD__)
+                    __builtin_trap();   // unported PTX: cp.async.bulk.shared::cta.global.mbarrie
+#else
                 asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                              ::"r"(sb + (uint32_t) (lo * row_bytes)), "l"(w + (size_t) tile * tb + (size_t) lo * row_bytes),
                              "r"(bytes), "r"(bb) : "memory");
+#endif
             }
         } else {
             if (lane == 0)
+#if defined(__HIP_PLATFORM_AMD__)
+                    __builtin_trap();   // unported PTX: mbarrier.arrive.expect_tx.shared::cta.b6
+#else
                 asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bb),
                              "r"((uint32_t) (rows * row_bytes)) : "memory");
+#endif
             __syncwarp();
             if (lane < rows)
+#if defined(__HIP_PLATFORM_AMD__)
+                    __builtin_trap();   // unported PTX: cp.async.bulk.shared::cta.global.mbarrie
+#else
                 asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                              ::"r"(sb + (uint32_t) (lane * rs)), "l"(w + (size_t) tile * tb + (size_t) lane * row_bytes),
                              "r"((uint32_t) row_bytes), "r"(bb) : "memory");
+#endif
         }
     };
     const uint32_t* grid = nullptr;
@@ -206,8 +222,16 @@ __device__ __forceinline__ void dense_tc_tile_block(int blk, int nblk, uint8_t* 
     if (wp == 0) {
         if (lane == 0) {
             for (int q = 0; q < 2; ++q)
+#if defined(__HIP_PLATFORM_AMD__)
+                    __builtin_trap();   // unported PTX: mbarrier.init.shared::cta.b64
+#else
                 asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"((uint32_t) __cvta_generic_to_shared(bar + q)));
+#endif
+#if defined(__HIP_PLATFORM_AMD__)
+                __builtin_trap();   // unported PTX: fence.mbarrier_init.release.cluster;
+#else
             asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
         }
         __syncwarp();
             for (int i = 0; i < 2 && i < mine; ++i) issue(i);
@@ -225,8 +249,12 @@ __device__ __forceinline__ void dense_tc_tile_block(int blk, int nblk, uint8_t* 
             uint32_t done = 0;
             const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i & 1)), par = (uint32_t) (i >> 1) & 1u;
             do {
+#if defined(__HIP_PLATFORM_AMD__)
+                    __builtin_trap();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
+#else
                 asm volatile("{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n"
                              " selp.u32 %0, 1, 0, p;\n}" : "=r"(done) : "r"(bb), "r"(par) : "memory");
+#endif
             } while (!done);
         }
         const uint8_t* slot = slots + (size_t) (i & 1) * ts;
@@ -264,7 +292,11 @@ __device__ __forceinline__ void dense_tc_tile_block(int blk, int nblk, uint8_t* 
         if (i == mine - 1) pdl_launch_dependents();
         __syncthreads();   // the slot is read and the warp sums are in
         if (wp == 0 && i + 2 < mine) {
+#if defined(__HIP_PLATFORM_AMD__)
+                __builtin_trap();   // unported PTX: fence.proxy.async.shared::cta;
+#else
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#endif
             issue(i + 2);
         }
         if (tid < 16 * kMaxCols) {
@@ -320,17 +352,33 @@ __device__ __forceinline__ void dense_tc_one_block(int blk, int split, uint8_t* 
     if constexpr (TYPE == 21)
         for (int i = tid; i < 512; i += NW * 32) grid[i] = iq3s_grid[i];
     if (tid == 0) {
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_trap();   // unported PTX: mbarrier.init.shared::cta.b64
+#else
         asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(bb));
+#endif
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_trap();   // unported PTX: fence.mbarrier_init.release.cluster;
+#else
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
         // rows past n_out are not copied (and never stored)
+#if defined(__HIP_PLATFORM_AMD__)
+                __builtin_trap();   // unported PTX: mbarrier.arrive.expect_tx.shared::cta.b6
+#else
             asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bb),
                          "r"((uint32_t) (max(rows, 0) * row_bytes)) : "memory");
+#endif
     }
     __syncthreads();
     if (tid >= lo && tid < lo + rows)   // one bulk copy per row, at a stride that spreads the rows over the banks
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_trap();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
+#else
         asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                      ::"r"((uint32_t) __cvta_generic_to_shared(slot + tid * rs)),
                      "l"(w + (size_t) (row0 + tid) * row_bytes), "r"((uint32_t) row_bytes), "r"(bb) : "memory");
+#endif
     pdl_wait();
     const uint32_t* tbl = reinterpret_cast<const uint32_t*>(dtc_iq4nl);
     uint32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
@@ -361,8 +409,12 @@ __device__ __forceinline__ void dense_tc_one_block(int blk, int split, uint8_t* 
     {
         uint32_t done = 0;
         do {
+#if defined(__HIP_PLATFORM_AMD__)
+                __builtin_trap();   // unported PTX: {\n
+#else
             asm volatile("{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n"
                          " selp.u32 %0, 1, 0, p;\n}" : "=r"(done) : "r"(bb), "r"(0u) : "memory");
+#endif
         } while (!done);
     }
     pdl_launch_dependents();

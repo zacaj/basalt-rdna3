@@ -2,6 +2,8 @@
 // the cap, one CTA per (query, KV head) over the query's own cells.
 #pragma once
 
+#include "basalt/kernels/ptx_compat.cuh"
+
 #include "qsa_prompt_union_common.cuh"
 
 #include <cuda_fp16.h>
@@ -86,10 +88,10 @@ __global__ void __launch_bounds__(256, 2)
     // immediate barrier ids: a register id makes the compiler reserve all sixteen, one CTA an SM
     const auto pair_sync = [&]() {
         switch (seq) {
-            case 0: asm volatile("bar.sync 1, 64;\n" ::: "memory"); break;
-            case 1: asm volatile("bar.sync 2, 64;\n" ::: "memory"); break;
-            case 2: asm volatile("bar.sync 3, 64;\n" ::: "memory"); break;
-            default: asm volatile("bar.sync 4, 64;\n" ::: "memory"); break;
+            case 0: BASALT_PTX_ONLY(asm volatile("bar.sync 1, 64;\n" ::: "memory")); break;
+            case 1: BASALT_PTX_ONLY(asm volatile("bar.sync 2, 64;\n" ::: "memory")); break;
+            case 2: BASALT_PTX_ONLY(asm volatile("bar.sync 3, 64;\n" ::: "memory")); break;
+            default: BASALT_PTX_ONLY(asm volatile("bar.sync 4, 64;\n" ::: "memory")); break;
         }
     };
     const int first_key = seq * 16;

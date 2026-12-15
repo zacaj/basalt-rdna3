@@ -320,6 +320,12 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
 // sigmoid gate with the fast-math sequence native_qsa_gate_apply compiles to
 __device__ __forceinline__ float gate_fast(float x, float raw) {
     float y;
+#if defined(__HIP_PLATFORM_AMD__)
+        y = x * ::basalt::kernels::rcp_approx_ftz(1.0f + ::basalt::kernels::ex2_approx_ftz(raw * -1.4426950408889634f));
+#else
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
+#else
     asm("{\n\t.reg .f32 t, e, d, r;\n\t"
         "mul.ftz.f32 t, %2, 0fBFB8AA3B;\n\t"
         "ex2.approx.ftz.f32 e, t;\n\t"
@@ -327,6 +333,8 @@ __device__ __forceinline__ float gate_fast(float x, float raw) {
         "rcp.approx.ftz.f32 r, d;\n\t"
         "mul.ftz.f32 %0, %1, r;\n\t}"
         : "=f"(y) : "f"(x), "f"(raw));
+#endif
+#endif
     return y;
 }
 

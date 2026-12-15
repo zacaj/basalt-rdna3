@@ -84,31 +84,55 @@ struct Args {
 };
 
 __device__ __forceinline__ void mbar_init(uint64_t* b, uint32_t n) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // unported PTX: mbarrier.init.shared::cta.b64
+#else
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_addr(b)), "r"(n) : "memory");
+#endif
 }
 __device__ __forceinline__ void mbar_wait(uint64_t* b, uint32_t phase) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
+#else
     asm volatile("{\n.reg .pred done;\nwait_loop_%=:\n"
                  "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1, %2;\n"
                  "@done bra wait_done_%=;\nbra wait_loop_%=;\nwait_done_%=:\n}\n"
                  :
                  : "r"(smem_addr(b)), "r"(phase), "r"(0x989680u)
                  : "memory");
+#endif
 }
 __device__ __forceinline__ void mbar_arrive(uint64_t* b) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // unported PTX: mbarrier.arrive.shared::cta.b64
+#else
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_addr(b)) : "memory");
+#endif
 }
 __device__ __forceinline__ void mbar_expect_tx(uint64_t* b, uint32_t bytes) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // unported PTX: mbarrier.arrive.expect_tx.shared::cta.b6
+#else
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(smem_addr(b)), "r"(bytes) : "memory");
+#endif
 }
 // the barrier's arrival once every cp.async this thread issued has landed
 __device__ __forceinline__ void cp_arrive(uint64_t* b) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // unported PTX: cp.async.mbarrier.arrive.noinc.shared::c
+#else
     asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(smem_addr(b)) : "memory");
+#endif
 }
 __device__ __forceinline__ void tma_load_2d(void* dst, const CUtensorMap* map, int c0, int c1, uint64_t* bar) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // Blackwell-only instruction: cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx:
+#else
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
                  :
                  : "r"(smem_addr(dst)), "l"(map), "r"(c0), "r"(c1), "r"(smem_addr(bar))
                  : "memory");
+#endif
 }
 
 // A stage's generic-proxy reads ordered before its async-proxy refill
@@ -133,7 +157,11 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
             mbar_init(full + s, 33);   // the producer's 32 cp.async arrivals and the TMA bytes' arrival
             mbar_init(empty + s, S::warps);
         }
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_trap();   // unported PTX: fence.mbarrier_init.release.cluster;
+#else
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
     }
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;

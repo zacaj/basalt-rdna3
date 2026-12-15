@@ -12,6 +12,7 @@
 
 namespace basalt::core::vmm {
 
+#if !defined(BASALT_HIP)   // HIP calls hipMem* directly (vmm.cpp)
 /// The driver function `name` through the runtime's entry-point query (no link against the driver library), stored in
 /// `f`; false when the driver does not offer it.
 template <class F> bool driver_entry(const char* name, F& f) {
@@ -29,6 +30,7 @@ template <class F> bool driver_entry(const char* name, F& f) {
     f = reinterpret_cast<F>(p);
     return true;
 }
+#endif
 
 /// Whether the current device supports virtual memory management (and the driver entry points were found).
 bool supported();

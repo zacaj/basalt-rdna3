@@ -22,9 +22,7 @@ __device__ __forceinline__ uint32_t nvfp4_frag_s8(const block_nvfp4* b, int iqs,
 }
 
 __device__ __forceinline__ void mma_s8_k16(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t b0) {
-    asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};\n"
-        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
-        : "r"(a0), "r"(a1), "r"(b0), "r"(0));
+    (void) (d[0] = 0, d[1] = 0, d[2] = 0, d[3] = 0), ::basalt::kernels::mma_m16n8k16_s8_acc(d[0], d[1], d[2], d[3], a0, a1, b0);
 }
 #endif
 
@@ -51,18 +49,34 @@ constexpr size_t kNvSmemBytes = (size_t) kNvStages<GU> * kNvTileBytes<TY, K> + (
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 __device__ __forceinline__ unsigned gu_su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void gu_mb_wait(unsigned long long* b, unsigned phase) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
+#else
     asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.try_wait.parity.shared::cta.b64 d, [%0], %1, %2;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
                  ::"r"(gu_su(b)), "r"(phase), "r"(0x989680u) : "memory");
+#endif
 }
 // thread 0: `bytes` from `src` into `dst`, completing on `bar`
 __device__ __forceinline__ void tile_load(uint8_t* dst, unsigned long long* bar, const uint8_t* src, unsigned bytes) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // unported PTX: mbarrier.arrive.expect_tx.shared::cta.b6
+#else
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(gu_su(bar)), "r"(bytes) : "memory");
+#endif
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // unported PTX: cp.async.bulk.shared::cta.global.mbarrie
+#else
     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                  ::"r"(gu_su(dst)), "l"(src), "r"(bytes), "r"(gu_su(bar)) : "memory");
+#endif
 }
 // thread 0: `bytes` from `src` into L2
 __device__ __forceinline__ void tile_prefetch(const uint8_t* src, unsigned bytes) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_trap();   // unported PTX: cp.async.bulk.prefetch.L2.global
+#else
     asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"(bytes) : "memory");
+#endif
 }
 #endif
 
@@ -328,7 +342,11 @@ __device__ __forceinline__ void expert_stream_stage(int block, int blocks, int t
     };
     if (tid == 0 && i0 < i1) {
         for (int j = 0; j < NS; ++j) asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(gu_su(&bar[j])) : "memory");
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_trap();   // unported PTX: fence.mbarrier_init.release.cluster;
+#else
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
         for (int j = 0; j < NS && i0 + j < i1; ++j) request(i0 + j, j);
     }
     if constexpr (DEP) {

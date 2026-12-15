@@ -106,7 +106,7 @@ uint8_t* reserve(uint64_t bytes) {
     return static_cast<uint8_t*>(va);
 }
 
-void release_range(uint8_t* va, uint64_t bytes) {
+bool release_range(uint8_t* va, uint64_t bytes) {
     if (va != nullptr && bytes > 0) {
         if (hipMemAddressFree(va, static_cast<size_t>(bytes)) != hipSuccess) (void) hipGetLastError();
     }
@@ -184,7 +184,8 @@ bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle) {
     return ok;
 }
 
-unsigned long long create(uint64_t bytes) {
+unsigned long long create(uint64_t bytes, bool* out_of_memory) {
+    if (out_of_memory != nullptr) *out_of_memory = false;
     if (bytes == 0) return 0;
     const uint64_t gran = granularity();
     if (gran == 0) return 0;
@@ -195,8 +196,9 @@ unsigned long long create(uint64_t bytes) {
     grp->parts.reserve(n_parts);
     for (size_t i = 0; i < n_parts; ++i) {
         hipMemGenericAllocationHandle_t h = nullptr;
-        if (hipMemCreate(&h, static_cast<size_t>(piece), &prop, 0) != hipSuccess) {
+        if (const hipError_t r = hipMemCreate(&h, static_cast<size_t>(piece), &prop, 0); r != hipSuccess) {
             (void) hipGetLastError();
+            if (out_of_memory != nullptr && r == hipErrorOutOfMemory) *out_of_memory = true;
             for (hipMemGenericAllocationHandle_t prev : grp->parts) {
                 if (hipMemRelease(prev) != hipSuccess) (void) hipGetLastError();
             }
@@ -236,17 +238,22 @@ bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle) {
     return true;
 }
 
-void unmap_only(uint8_t* va, uint64_t bytes) {
-    if (va == nullptr || bytes == 0) return;
+bool unmap_only(uint8_t* va, uint64_t bytes) {
+    if (va == nullptr || bytes == 0) return true;
+    bool ok = true;
     const uint64_t gran = granularity();
     const uint64_t piece = (gran > 0 && bytes % gran == 0) ? gran : bytes;
     for (uint64_t off = 0; off < bytes; off += piece) {
-        if (hipMemUnmap(va + off, static_cast<size_t>(piece)) != hipSuccess) (void) hipGetLastError();
+        if (hipMemUnmap(va + off, static_cast<size_t>(piece)) != hipSuccess) {
+            (void) hipGetLastError();
+            ok = false;
+        }
     }
+    return ok;
 }
 
-void release(unsigned long long handle) {
-    if (handle == 0) return;
+bool release(unsigned long long handle) {
+    if (handle == 0) return true;
     HandleGroup* grp = ull_to_group(handle);
     for (hipMemGenericAllocationHandle_t h : grp->parts) {
         if (hipMemRelease(h) != hipSuccess) (void) hipGetLastError();

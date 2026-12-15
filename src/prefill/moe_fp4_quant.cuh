@@ -80,8 +80,24 @@ __device__ __forceinline__ void e2m1_block(const float* x, float inv, uint32_t* 
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         unsigned short c;
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_trap();   // Blackwell-only instruction: {
+#else
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_trap();   // Blackwell-only instruction: {
+#else
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_trap();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
+#else
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_trap();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
+#else
         asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
             : "=h"(c) : "f"(x[j] * inv), "f"(x[j + 8] * inv));
+#endif
+#endif
+#endif
+#endif
         w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
     }
 }
@@ -212,8 +228,12 @@ __global__ void quantize_kernel(const XT* __restrict__ x, const int32_t* __restr
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 unsigned short c;
+#if defined(__HIP_PLATFORM_AMD__)
+                    __builtin_trap();   // Blackwell-only instruction: {
+#else
                 asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
                     : "=h"(c) : "f"(v[j]), "f"(v[j + 8]));
+#endif
                 w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
             }
         }
