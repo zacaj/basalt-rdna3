@@ -90,6 +90,7 @@ def convert(text, outs, ins, clob):
     ops = outs + ins
     t = text.strip().rstrip(";").strip()
     t1 = re.sub(r"\s+", " ", t)
+    t1 = re.sub(r"^(ld|st)\.(acquire|release|relaxed)\.gpu\.(u32|u64)\b", r"\1.\2.gpu.global.\3", t1)   # the address space is implied
     t1 = re.sub(r"\s*,\s*", ", ", t1)
     t1 = re.sub(r"\{\s*", "{", t1); t1 = re.sub(r"\s*\}", "}", t1)
     mm = re.match(r"^([a-z0-9_.]+)\s*(.*)$", t1)

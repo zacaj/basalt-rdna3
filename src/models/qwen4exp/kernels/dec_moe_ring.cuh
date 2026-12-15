@@ -44,7 +44,7 @@ __device__ __forceinline__ bool dm_grid_sync(const DmWatch& w, unsigned int* bar
         bool ok = true;
         unsigned int v, spins = 0;
         while (true) {
-            asm volatile("ld.acquire.gpu.u32 %0, [%1];" : "=r"(v) : "l"(bar) : "memory");
+            v = ::basalt::kernels::ld_acquire_u32(bar);
             if (v >= target) break;
             spin_pause();
             if ((++spins & 255u) != 0u) continue;
