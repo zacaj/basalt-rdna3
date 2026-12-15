@@ -1,0 +1,31 @@
+# HIP / RDNA3 port - todo
+
+Profile basis: 2048-token prefill of Qwen4-35B-A3B-IQ3_XXS, `--spec 2 --prefill 512 --kv int8`, `rocprofv3 --kernel-trace --stats`
+(1145 ms GPU, 1546 tok/s after the WMMA ports).  Rule of thumb agreed: do everything worth 5%+ of prefill, then decode.
+
+## Prefill
+
+- [ ] `union_attn_kernel` (qsa_prompt_union_tile.cuh) - 130 ms, ~11%.  A warp per query, 8 heads as the 8 MMA columns, ~128 emulated
+  m16n8k16 MMAs per 64-key stage; the score / softmax / P-repack / PV register layouts are all NVIDIA m16n8, so swapping the MMA call
+  is not enough.  Plan: QK^T with A = Q (heads padded to 16 rows), B = K rows direct from LDS; P handed to PV through a small per-warp
+  LDS buffer (8 heads x 64 keys f16); V stored transposed in LDS by `expand()` so PV's B operand reads contiguous keys.  Q fragments
+  need ~128 VGPRs (16 k x 8) - watch for spills (or re-read Q from LDS and shrink the stage).  Will not be bit-identical (the
+  softmax-sum order changes); compare to CUDA with the same noise-floor method as the other ports.  LDS budget is 64 KiB.
+- [x] `gdn_chunk_kernel_wmma` (gdn_prompt.cu) - done: 112 ms -> 38 ms (BASALT_GDN_FMA=1 = the old FP32 kernel).  Further: a wave per
+  16-column tile is serial over chunks (~313 us a call); splitting the keys over waves would add parallelism.
+- [ ] Q8 gemm `gemm_amd_wmma_kernel` (q8_gemm.cu) - 79 ms: double-buffer the LDS stage / check occupancy.
+- [ ] memset fills `__amd_rocclr_fillBufferUnAligned` - 51 ms, 150 calls x 350 us: find the per-layer clears of big buffers.
+- [ ] 4 bf16 products still go to hipBLASLt (K or pointer alignment misses `gemm16_fits`).
+
+## Decode (not profiled yet)
+
+- [ ] ~50 tok/s vs Strata's ~94 (no spec); profile first.
+- [ ] other kernels still on the emulated m16n8 MMA helpers (`hip_wmma.cuh` mma_m16n8k*): QSA decode attention, gqa_mma, etc.
+- [ ] MTP draft chain is off (`cond_off_`, conditional graph nodes unavailable on HIP).
+- [ ] trapped Blackwell kernels not yet reached: `gdn_gating_proj` (cluster), `gqa_mma` f16-accumulate MMA, qsa_prompt_union named barriers.
+
+## Correctness / hygiene
+
+- [ ] bit-level compare against CUDA is not possible (different kernels); per-layer residual dumps would localize sub-noise bugs.
+- [ ] fp16-KV attention needs > 64 KiB LDS: only `--kv int8` runs.
+- [ ] review the ~150 asm trap sites.
