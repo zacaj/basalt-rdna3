@@ -274,7 +274,11 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_wmma_gfx12(
             const int sum_base = (j0 / 16 + n) * 8;
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
+#if defined(__GFX11__)
+                const int j = j_col + 2 * e + hi;   // RDNA3's accumulator: register e is token 2 e + (l >> 4)
+#else
                 const int j = j_col + hi * 8 + e;
+#endif
                 if (j > j_max) {
                     continue;
                 }
@@ -286,7 +290,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_wmma_gfx12(
 
 // The direct 16x16x16 int8 WMMA tiles are written for the gfx12 operand layout; gfx11 (RDNA3) runs the generic m16n8 path
 // (mma.cuh, over hip_wmma.cuh), which has a gfx11 backend.
-#if defined(__GFX11__)
+#if defined(BASALT_MMQ_GENERIC)   // the m16n8 emulation, for a bit-compare
 constexpr bool kMmqDirectWmma = false;
 #else
 constexpr bool kMmqDirectWmma = true;
