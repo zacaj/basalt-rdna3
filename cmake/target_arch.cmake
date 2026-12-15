@@ -11,6 +11,12 @@ else()
   set(BASALT_ARM64 OFF)
 endif()
 
+if(BASALT_BACKEND STREQUAL "HIP")
+  # the CUDA capability checks do not apply; 120 is the value the sources default to (core/cuda_cc.hpp)
+  set(BASALT_CUDA_CC 120)
+  set(BASALT_CUDA_ARCH_A OFF)
+  add_compile_definitions(BASALT_CUDA_CC=120)
+else()
 # _basalt_cuda_arch_default is set before project() when the caller named no architecture; compiler detection then
 # fills in the default of nvcc itself, which is replaced here.
 if(_basalt_cuda_arch_default)
@@ -32,6 +38,7 @@ endforeach()
 # the architecture of the targets that use the FP4 / block-scaled tensor-core instructions
 set(BASALT_CUDA_ARCH_A "${BASALT_CUDA_CC}a-real")
 add_compile_definitions(BASALT_CUDA_CC=${BASALT_CUDA_CC})
+endif()
 # CMake's finder looks in lib/x64 on Windows (3.31), and CUDA's windows-arm64 packages lay their import libraries in
 # lib/arm64 beside it, so name the directory when the toolkit has one. A caller that named it is left alone.
 if(BASALT_ARM64 AND WIN32 AND NOT CUDAToolkit_LIBRARY_DIR AND CMAKE_CUDA_COMPILER)
