@@ -54,7 +54,7 @@ struct DmWatch {
 
 __device__ __forceinline__ unsigned long long dm_now() {
     unsigned long long t;
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    t = ::basalt::kernels::globaltimer();
     return t;
 }
 

@@ -1,4 +1,5 @@
 // src/kernels/cuda/gqa_attn.cu - see include/basalt/kernels/gqa_attn.hpp.
+#include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/kv_cells.cuh"
 #include "basalt/kernels/kv_fp4.cuh"

@@ -2,6 +2,7 @@
 // kernels/cuda/expert_tile.cuh) with the experts' finish in the down's blocks: each segment's experts' sum, its
 // convolution over the rows before it in the window (the ring before the window) and the residual, run by the down block
 // that completes the segment's ticket for a range of channels: the same arithmetic whichever block runs it.
+#include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "kernels/cuda/expert_tile.cuh"

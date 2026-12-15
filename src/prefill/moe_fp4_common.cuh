@@ -38,8 +38,7 @@ void ck(cudaError_t e, const char* what) {
 __device__ __forceinline__ uint32_t smem_addr(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 
 __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned addr) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+    ::basalt::kernels::ldsm_x4(r0, r1, r2, r3, addr);
 }
 
 // c += A (16 tokens x 64 values, E2M1 with a UE4M3 scale per 16) * B (64 x 8 weight rows, same format)
@@ -54,13 +53,13 @@ __device__ __forceinline__ void mma_fp4(float* c, const unsigned* a, unsigned b0
 }
 
 __device__ __forceinline__ void cp_async8(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(smem_addr(dst)), "l"(src));
+    ::basalt::kernels::cp_async<8, false>(smem_addr(dst), src);
 }
 __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr(dst)), "l"(src));
+    ::basalt::kernels::cp_async<16, true>(smem_addr(dst), src);
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+__device__ __forceinline__ void cp_commit() { ::basalt::kernels::cp_async_commit(); }
+template <int N> __device__ __forceinline__ void cp_wait() { ::basalt::kernels::cp_async_wait<N>(); }
 
 // the byte of a 64-byte tile row holding logical byte lb of row rr: the four 16-byte chunks rotate with the row so
 // that eight rows of an ldmatrix read different banks

@@ -1,6 +1,7 @@
 // src/kernels/cuda/q80_screen.cu - see include/basalt/kernels/q80_screen.hpp.
 //
 // Built with --use_fast_math like native_mmvq.cu, whose one-column Q8_0 arithmetic the exact rows repeat.
+#include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/kernels/q80_screen.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/head_proxy.cuh"
@@ -314,9 +315,7 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
     #pragma unroll
                     for (int mi = 0; mi < 2; ++mi) {
                         int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
-                        asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                                     : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
-                                     : "r"(a[mi][0]), "r"(a[mi][1]), "r"(a[mi][2]), "r"(a[mi][3]), "r"(bw0), "r"(bw1));
+                        ::basalt::kernels::mma_m16n8k32_u8s8_acc(d0, d1, d2, d3, a[mi][0], a[mi][1], a[mi][2], a[mi][3], bw0, bw1);
                         acc[cg][mi * 2][0][0] += sg[mi][0] * (dd.x * (float) d0 - 1.5f * xx.x);
                         acc[cg][mi * 2][0][1] += sg[mi][0] * (dd.y * (float) d1 - 1.5f * xx.y);
                         acc[cg][mi * 2][1][0] += sg[mi][1] * (dd.x * (float) d2 - 1.5f * xx.x);

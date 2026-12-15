@@ -1,5 +1,6 @@
 // src/models/gemma4/kernels/glue.cu - the glue between the products (basalt/models/gemma4/kernels.hpp): a block per row,
 // its sums in a fixed order, so a row's bits do not depend on the rows beside it.
+#include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/models/gemma4/kernels.hpp"
 
 #include "basalt/kernels/bf16_bits.hpp"
