@@ -194,6 +194,122 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
             }
         }
 }
+#if defined(__HIP_PLATFORM_AMD__)
+// RDNA3's form of gr_up_mix_block: the same tiles, loads and shared-memory layout, the products on native 16 x 16 x 16 WMMA.  A warp's
+// 32 tokens x 16 columns d x HC streams are 2 x HC accumulators; lane l holds column d = 16 wn + (l & 15) and register i token
+// 2 i + (l >> 4) of each 16-token tile.  Each 16-deep product starts from zero and is added to the running sum, which is the chain
+// the emulated m16n8k16 formed, and the mix is the same arithmetic per value, so the bits are the same.
+template <class RT>
+__device__ __forceinline__ float um_rv1(const RT* p);
+template <>
+__device__ __forceinline__ float um_rv1<float>(const float* p) { return *p; }
+template <>
+__device__ __forceinline__ float um_rv1<uint16_t>(const uint16_t* p) { return bfv(*p); }
+using um_v16 = short __attribute__((ext_vector_type(16)));
+using um_f8 = float __attribute__((ext_vector_type(8)));
+template <class RT>
+__device__ void gr_up_mix_block_amd(const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ w_up,
+                                    const RT* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w,
+                                    float* __restrict__ mixed, uint16_t* __restrict__ mixed16,
+                                    uint16_t* __restrict__ mixed_h, uint16_t* __restrict__ mixed16_lo, int64_t T, int bd,
+                                    int64_t bm, uint16_t* smem) {
+#if defined(__GFX11__)
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = warp & 3, wn = warp >> 2;
+    const int64_t t0 = bm * UM_BM;
+    const int d0 = bd * UM_BD;
+    uint16_t* As = smem;
+    uint16_t* Bs = smem + UM_ST * UM_BM * UM_BK;
+    auto load = [&](int st, int kt) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int id = tid + i * 256, row = id >> 2, ch = id & 3;
+            const bool ok = t0 + row < T;
+            um_cp16(As + st * UM_BM * UM_BK + um_at(row, ch), lo16 + (ok ? (t0 + row) * LR : 0) + kt * UM_BK + ch * 8, ok);
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int id = tid + i * 256, row = id >> 2, ch = id & 3;
+            const int64_t wr = (int64_t) (row / UM_BD) * N + d0 + row % UM_BD;
+            um_cp16(Bs + st * UM_BN * UM_BK + um_at(row, ch), w_up + wr * LR + kt * UM_BK + ch * 8, true);
+        }
+        um_commit();
+    };
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int id = tid + i * 256;
+        const int64_t t = t0 + (id >> 2);
+        if (t < T) ::basalt::kernels::prefetch_l2(R + t * D + (id & 3) * N + d0);
+    }
+    um_f8 acc[2][HC];
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int c = 0; c < HC; ++c) acc[mt][c] = um_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int s = 0; s < UM_ST - 1; ++s) load(s, s);
+#pragma unroll 1
+    for (int kt = 0; kt < UM_KT; ++kt) {
+        ::basalt::kernels::cp_async_wait<UM_ST - 2>();
+        __syncthreads();
+        if (kt + UM_ST - 1 < UM_KT) load((kt + UM_ST - 1) % UM_ST, kt + UM_ST - 1);
+        else um_commit();
+        const uint16_t* a_s = As + (kt % UM_ST) * UM_BM * UM_BK;
+        const uint16_t* b_s = Bs + (kt % UM_ST) * UM_BN * UM_BK;
+#pragma unroll
+        for (int kk = 0; kk < UM_BK / 16; ++kk) {
+            int4 fa[2][2], fb[HC][2];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                for (int h = 0; h < 2; ++h)
+                    fa[mt][h] = *reinterpret_cast<const int4*>(a_s + um_at(wm * 32 + mt * 16 + (lane & 15), kk * 2 + h));
+#pragma unroll
+            for (int c = 0; c < HC; ++c)
+#pragma unroll
+                for (int h = 0; h < 2; ++h)
+                    fb[c][h] = *reinterpret_cast<const int4*>(b_s + um_at(c * UM_BD + wn * 16 + (lane & 15), kk * 2 + h));
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                for (int c = 0; c < HC; ++c) {
+                    const int4 av[2] = {fa[mt][0], fa[mt][1]}, bv[2] = {fb[c][0], fb[c][1]};
+                    um_f8 z = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                    z = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(__builtin_bit_cast(um_v16, av), __builtin_bit_cast(um_v16, bv), z);
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) acc[mt][c][e] += z[e];
+                }
+        }
+    }
+    const int d = d0 + wn * 16 + (lane & 15);
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int64_t t = t0 + wm * 32 + mt * 16 + 2 * i + (lane >> 4);
+            if (t >= T) continue;
+            const float4 r4 = *reinterpret_cast<const float4*>(rs + t * HC);
+            const float rsc[HC] = {r4.x, r4.y, r4.z, r4.w};
+            float s0 = 0.0f;
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                const float r = um_rv1<RT>(R + t * D + c * N + d);
+                const float x0 = r * rsc[c] * w[c * N + d];   // gr_norm_kernel's value
+                s0 = fmaf(x0, sigm(acc[mt][c][i]), s0);
+            }
+            s0 /= (float) HC;
+            const int64_t o = t * N + d;
+            if (mixed) mixed[o] = s0;
+            if (mixed16) {
+                const uint16_t h0 = bf(s0);
+                mixed16[o] = h0;
+                if (mixed16_lo) mixed16_lo[o] = bf_lo(s0, h0);
+            }
+            if (mixed_h) mixed_h[o] = hf(s0);
+        }
+#endif
+}
+#endif
 template <class RT>
 __global__ void __launch_bounds__(256, 2) gr_up_mix_kernel(const uint16_t* __restrict__ lo16,
                                                           const uint16_t* __restrict__ w_up, const RT* __restrict__ R,
@@ -202,8 +318,13 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_kernel(const uint16_t* __res
                                                           uint16_t* __restrict__ mixed_h,
                                                           uint16_t* __restrict__ mixed16_lo, int64_t T) {
     extern __shared__ __align__(16) uint16_t um_smem[];
+#if defined(__HIP_PLATFORM_AMD__)
+    gr_up_mix_block_amd(lo16, w_up, R, rs, w, mixed, mixed16, mixed_h, mixed16_lo, T, (int) blockIdx.x,
+                        (int64_t) blockIdx.y, um_smem);
+#else
     gr_up_mix_block(lo16, w_up, R, rs, w, mixed, mixed16, mixed_h, mixed16_lo, T, (int) blockIdx.x,
                     (int64_t) blockIdx.y, um_smem);
+#endif
 }
 // gr_up_mix on the int8 tensor cores (the pack's int8 hc up rows, prefill/i8_gemm.hpp's planes): the same tiles and
 // smem layout with a 16-byte chunk holding 16 int8 values (an m16n8k32 s8 fragment reads what an m16n8k16 b16 one
