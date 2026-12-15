@@ -653,6 +653,166 @@ __global__ void __launch_bounds__(AD * AKG) gdn_chunk_kernel_amd(float* __restri
 #pragma unroll
     for (int k = 0; k < AKN; ++k) state[(size_t) (kg * AKN + k) * rs + vcol] = st[k];
 }
+
+// The same recurrence on RDNA3's WMMA: a block is one wave over one value head's 16-column tile (the whole 128-key state is 64
+// registers a lane), every product that was an FMA loop over keys or tokens (K S, Q S, K^T Delta) on 16 x 16 x 16 BF16 WMMA with FP32
+// accumulate, the 16 x 16 solve and mqk products (FP32 in both kernels) on FMAs.  A D-layout lane l holds column l & 15 and rows
+// 2 i + (l >> 4): the state keys 16 kt + 2 i + h, a chunk's tokens 2 i + h.  An operand wants all 16 values of its row, so the half-waves
+// swap their parities with one shuffle; the two operands of a product use the same order of the shared index, which does not matter.
+using gdn_v16 = short __attribute__((ext_vector_type(16)));
+using gdn_f8 = float __attribute__((ext_vector_type(8)));
+constexpr int GD_LDK = S + 8, GD_LDT = CK + 8;   // a Ks / Qs row (bf16) and a transposed K row, padded off the bank period
+template <class In, int HV>
+__global__ void __launch_bounds__(32) gdn_chunk_kernel_wmma(float* __restrict__ state, const float* __restrict__ hist,
+                                                           const In* __restrict__ qkv, const float* __restrict__ conv_w,
+                                                           const QkChunk* __restrict__ qk, const Control* __restrict__ ctl,
+                                                           __nv_bfloat16* __restrict__ y, int T) {
+#if !defined(__GFX11__)
+    __builtin_trap();
+#else
+    __shared__ __attribute__((aligned(16))) uint16_t Ks[CK * GD_LDK], Qs[CK * GD_LDK], Kt[S * GD_LDT];
+    __shared__ float sv[CK * CK], mq[CK * CK], pre[CK], suf[CK], vraw[CK + 3][16];
+    constexpr int C = conv_channels<HV>();
+    const int lane = threadIdx.x, c = lane & 15, h = lane >> 4;
+    const int head = blockIdx.x / (S / 16), vstart = (blockIdx.x % (S / 16)) * 16;
+    const int chunks = (T + CK - 1) / CK;
+    const size_t rs = (size_t) HV * S;
+    const float scale = rsqrtf((float) S);
+    const int vcol = head * S + vstart + c;
+    const int ch = 2 * HK * S + vcol;
+    float w[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) w[i] = conv_w[ch * 4 + i];
+    const QkChunk* qsrc = qk + (int64_t) (head % HK) * chunks;
+    const Control* csrc = ctl + (int64_t) head * chunks;
+    const In* vsrc = qkv + 2 * HK * S + vcol;
+    float st[8][8];
+#pragma unroll
+    for (int kt = 0; kt < 8; ++kt)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) st[kt][i] = state[(size_t) (kt * 16 + 2 * i + h) * rs + vcol];
+    if (h == 0) {
+#pragma unroll
+        for (int i = 0; i < 3; ++i) vraw[i][c] = hist[ch * 3 + i];
+    }
+    const auto bfbits = [](float x) { return (uint32_t) __bfloat16_as_ushort(__float2bfloat16_rn(x)); };
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        __syncthreads();
+        if (chunk > 0 && h == 0) {
+#pragma unroll
+            for (int i = 0; i < 3; ++i) vraw[i][c] = vraw[CK + i][c];
+        }
+        const QkChunk& pk = qsrc[chunk];
+        for (int i = lane; i < CK * S; i += 32) {
+            const int r = i / S, cc = i % S;
+            const uint16_t kv = __bfloat16_as_ushort(pk.k[vector_index(r, cc)]), qv = __bfloat16_as_ushort(pk.q[vector_index(r, cc)]);
+            Ks[r * GD_LDK + cc] = kv;
+            Qs[r * GD_LDK + cc] = qv;
+            Kt[cc * GD_LDT + r] = kv;
+        }
+        const Control& pc = csrc[chunk];
+        for (int i = lane; i < CK * CK; i += 32) {
+            // (row, col) of fragment_index order -> [row][col]
+            sv[i] = 0.0f;
+        }
+        for (int r = 0; r < CK; ++r)
+            for (int cc = lane; cc < CK; cc += 32) {
+                sv[r * CK + cc] = pc.solve[fragment_index(r, cc)];
+                mq[r * CK + cc] = pc.mqk[fragment_index(r, cc)];
+            }
+        if (lane < CK) { pre[lane] = pc.prefix[lane]; suf[lane] = pc.suffix[lane]; }
+        for (int r = h; r < CK; r += 2) {
+            const int t = chunk * CK + r;
+            vraw[3 + r][c] = t < T ? ld1(vsrc + (int64_t) t * C) : 0.0f;
+        }
+        __syncthreads();
+        // P = K S and H = Q S: the state rounded to BF16 is the B operand, all 16 keys of a tile in natural order
+        gdn_f8 P = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f}, H = P;
+#pragma unroll
+        for (int kt = 0; kt < 8; ++kt) {
+            uint32_t own[4], oth[4], vec[8];
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                own[m] = bfbits(st[kt][2 * m]) | (bfbits(st[kt][2 * m + 1]) << 16);
+                oth[m] = __shfl_xor(own[m], 16, 32);
+            }
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {   // position 2 i is parity 0's key i, 2 i + 1 parity 1's
+                const uint32_t e0 = h ? oth[m] : own[m], o0 = h ? own[m] : oth[m];
+                vec[2 * m] = (e0 & 0xffffu) | (o0 << 16);
+                vec[2 * m + 1] = (e0 >> 16) | (o0 & 0xffff0000u);
+            }
+            const int4 bv[2] = {make_int4((int) vec[0], (int) vec[1], (int) vec[2], (int) vec[3]),
+                                make_int4((int) vec[4], (int) vec[5], (int) vec[6], (int) vec[7])};
+            const int4 ka[2] = {*reinterpret_cast<const int4*>(&Ks[c * GD_LDK + kt * 16]), *reinterpret_cast<const int4*>(&Ks[c * GD_LDK + kt * 16 + 8])};
+            const int4 qa[2] = {*reinterpret_cast<const int4*>(&Qs[c * GD_LDK + kt * 16]), *reinterpret_cast<const int4*>(&Qs[c * GD_LDK + kt * 16 + 8])};
+            P = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(__builtin_bit_cast(gdn_v16, ka), __builtin_bit_cast(gdn_v16, bv), P);
+            H = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(__builtin_bit_cast(gdn_v16, qa), __builtin_bit_cast(gdn_v16, bv), H);
+        }
+        // R = V - diag(prefix) K S (token 2 i + h of column c), the Q S rows kept for the output
+        float R[8], hq[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int tl = 2 * i + h;
+            const bool live = chunk * CK + tl < T;
+            const float v = live ? conv_silu<In>(vraw[tl][c], vraw[tl + 1][c], vraw[tl + 2][c], vraw[tl + 3][c], w) : 0.0f;
+            R[i] = v - pre[tl] * P[i];
+            hq[i] = H[i] * pre[tl];
+        }
+        float Ra[16];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float o = __shfl_xor(R[i], 16, 32);
+            Ra[2 * i] = h ? o : R[i];
+            Ra[2 * i + 1] = h ? R[i] : o;
+        }
+        float D[8], Da[16];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int tl = 2 * i + h;
+            float d = 0.0f;
+#pragma unroll
+            for (int u = 0; u < CK; ++u) d = fmaf(sv[tl * CK + u], Ra[u], d);
+            D[i] = d;
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float o = __shfl_xor(D[i], 16, 32);
+            Da[2 * i] = h ? o : D[i];
+            Da[2 * i + 1] = h ? D[i] : o;
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int tl = 2 * i + h, t = chunk * CK + tl;
+            float o = hq[i];
+#pragma unroll
+            for (int u = 0; u < CK; ++u) o = fmaf(mq[tl * CK + u], Da[u], o);
+            if (t < T) y[((int64_t) t * HV + head) * S + vstart + c] = __float2bfloat16_rn(o * scale);
+        }
+        // S = decay S + K^T diag(suffix) Delta, Delta rounded to BF16 for this product only
+        uint32_t db[8];
+#pragma unroll
+        for (int m = 0; m < 8; ++m) db[m] = bfbits(Da[2 * m] * suf[2 * m]) | (bfbits(Da[2 * m + 1] * suf[2 * m + 1]) << 16);
+        const int4 bd[2] = {make_int4((int) db[0], (int) db[1], (int) db[2], (int) db[3]),
+                            make_int4((int) db[4], (int) db[5], (int) db[6], (int) db[7])};
+        const float decay = pre[CK - 1];
+#pragma unroll
+        for (int kt = 0; kt < 8; ++kt) {
+            gdn_f8 acc;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[i] = st[kt][i] * decay;
+            const int4 ta[2] = {*reinterpret_cast<const int4*>(&Kt[(kt * 16 + c) * GD_LDT]), *reinterpret_cast<const int4*>(&Kt[(kt * 16 + c) * GD_LDT + 8])};
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(__builtin_bit_cast(gdn_v16, ta), __builtin_bit_cast(gdn_v16, bd), acc);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) st[kt][i] = acc[i];
+        }
+    }
+#pragma unroll
+    for (int kt = 0; kt < 8; ++kt)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) state[(size_t) (kt * 16 + 2 * i + h) * rs + vcol] = st[kt][i];
+#endif
+}
 #endif  // __HIP_PLATFORM_AMD__
 
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
@@ -817,7 +977,9 @@ template <class In, int HV, int DV> void launch_chunk(float* state, const float*
                                                       cudaStream_t s) {
 #if defined(__HIP_PLATFORM_AMD__)
     (void) dev;
-    gdn_chunk_kernel_amd<In, HV><<<HV * (S / AD), AD * AKG, 0, s>>>(state, hist, qkv, conv_w, qk, ctl, y, T);
+    static const bool fma_kernel = std::getenv("BASALT_GDN_FMA") != nullptr;   // the FP32 FMA kernel, for a comparison
+    if (!fma_kernel) gdn_chunk_kernel_wmma<In, HV><<<HV * (S / 16), 32, 0, s>>>(state, hist, qkv, conv_w, qk, ctl, y, T);
+    else gdn_chunk_kernel_amd<In, HV><<<HV * (S / AD), AD * AKG, 0, s>>>(state, hist, qkv, conv_w, qk, ctl, y, T);
     return;
 #endif
     static std::atomic<bool> attr[64];
