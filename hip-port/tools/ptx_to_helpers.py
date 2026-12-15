@@ -81,7 +81,7 @@ HELPERS = {
   # name: (outputs, helper)
   "div.approx.ftz.f32": ("div_approx_ftz", 1), "div.rn.f32": ("div_rn", 1), "fma.rn.ftz.f32": ("fma_rn_ftz", 1),
   "ex2.approx.ftz.f32": ("ex2_approx_ftz", 1), "add.ftz.f32": ("add_ftz", 1), "add.rn.ftz.f32": ("add_ftz", 1),
-  "mul.rn.ftz.f32": ("mul_ftz", 1), "mul.rn.f32": ("mul_ftz", 1), "mul.rn.bf16x2": ("mul_rn_bf16x2", 1), "max.f32": ("max_ieee", 1), "abs.f32": ("abs_ieee", 1), "rcp.approx.ftz.f32": ("rcp_approx_ftz", 1),
+  "mul.rn.ftz.f32": ("mul_ftz", 1), "mul.ftz.f32": ("mul_ftz", 1), "max.ftz.f32": ("max_ieee", 1), "mul.rn.f32": ("mul_ftz", 1), "mul.rn.bf16x2": ("mul_rn_bf16x2", 1), "max.f32": ("max_ieee", 1), "abs.f32": ("abs_ieee", 1), "rcp.approx.ftz.f32": ("rcp_approx_ftz", 1),
   "tanh.approx.f32": ("tanh_approx", 1), "cvt.rn.bf16x2.f32": ("cvt_bf16x2", 1), "sub.ftz.f32": ("sub_ftz", 1),
   "ld.acquire.gpu.global.u32": ("ld_acquire_u32", 1), "ld.relaxed.gpu.global.u64": ("ld_relaxed_u64", 1),
 }
@@ -102,8 +102,7 @@ def convert(text, outs, ins, clob):
     if op in HELPERS and "{" not in t1 and "[" not in t1.replace("[%", "[%"):
         h, n = HELPERS[op]
         if op.startswith("ld.") : return None
-    if op in ("div.approx.ftz.f32","div.rn.f32","fma.rn.ftz.f32","ex2.approx.ftz.f32","add.ftz.f32","add.rn.ftz.f32","mul.rn.ftz.f32",
-              "mul.rn.f32","mul.rn.bf16x2","max.f32","abs.f32","rcp.approx.ftz.f32","tanh.approx.f32","cvt.rn.bf16x2.f32","sub.ftz.f32"):
+    if op in HELPERS and not op.startswith(("ld.", "st.", "red.")):
         h = HELPERS[op][0]
         a = [lit(x, ops) for x in args]
         if len(outs) != 1 or not re.match(r"%0$", args[0]): return None
@@ -144,6 +143,20 @@ def convert(text, outs, ins, clob):
     if op == "cp.async.wait_all": return "::basalt::kernels::cp_async_wait_all()"
     if op == "cp.async.wait_group":
         return "::basalt::kernels::cp_async_wait<%s>()" % lit(args[0], ops)
+    # int8 mma whose C operand is not the D registers (zero or a separate value): D = C first, then the in-place form
+    ms = re.match(r"^mma\.sync\.aligned\.m16n8k(16|32)\.row\.col\.s32\.(u8|s8)\.s8\.s32$", op)
+    if ms and len(outs) == 4 and all(outs):
+        mc = re.match(r"^\{%0, %1, %2, %3\}, \{(%\d+(?:, %\d+)*)\}, \{(%\d+(?:, %\d+)*)\}, \{(%\d+, %\d+, %\d+, %\d+)\}$", rest)
+        if mc and mc.group(3) != "%0, %1, %2, %3":
+            av = [lit(x, ops) for x in mc.group(1).split(", ")]; bv = [lit(x, ops) for x in mc.group(2).split(", ")]
+            cv = [lit(x, ops) for x in mc.group(3).split(", ")]
+            kk, sg = ms.group(1), ms.group(2)
+            if kk == "32" and len(av) == 4 and len(bv) == 2: nm = "mma_m16n8k32_" + ("u8s8" if sg == "u8" else "s8")
+            elif kk == "16" and sg == "s8" and len(av) == 2 and len(bv) == 1: nm = "mma_m16n8k16_s8"
+            else: nm = None
+            if nm:
+                init = ", ".join("%s = %s" % (o, c) for o, c in zip(outs, cv))
+                return "(void) (%s), ::basalt::kernels::%s_acc(%s)" % (init, nm, ", ".join(outs + av + bv))
     mm3 = re.match(r"^mma\.sync\.aligned\.m16n8k(16|32)\.row\.col\.(s32\.(u8|s8)\.s8\.s32|f32\.(f16|bf16)\.\4\.f32)$", op)
     if mm3 and len(outs) == 4 and all(o for o in outs):
         kk, kind = mm3.group(1), mm3.group(2)

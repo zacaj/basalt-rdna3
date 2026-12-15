@@ -11,6 +11,13 @@
 # for the program that calls it: a source build finds the cuBLAS of the toolkit it was built with, ld.so.conf or not.
 # The release archives are built with -DBASALT_CUDA_RUNPATH=OFF (a build machine's folder means nothing elsewhere), and
 # there the loader's own search decides.
+if(BASALT_BACKEND STREQUAL "HIP")
+  # no cuBLAS on AMD: the sources that call it do not build yet (hipBLASLt is the counterpart)
+  add_library(cublas_library STATIC ${BASALT_CMAKE_ROOT}/src/platform/cublas_library_hip.cpp)
+  target_include_directories(cublas_library PUBLIC ${BASALT_CMAKE_ROOT}/include)
+  target_link_libraries(cublas_library PUBLIC platform warnings)
+  return()
+endif()
 add_library(cublas_library STATIC ${BASALT_CMAKE_ROOT}/src/platform/cublas_library.cpp)
 # PUBLIC: the code that calls cuBLAS reads its headers through this target
 target_include_directories(cublas_library PUBLIC ${BASALT_CMAKE_ROOT}/include ${CUDAToolkit_INCLUDE_DIRS})

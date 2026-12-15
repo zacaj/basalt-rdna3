@@ -53,6 +53,9 @@ function(basalt_check_build_tools)
                                "`cmake --workflow --preset release`")
   endif()
 
+  if(BASALT_BACKEND STREQUAL "HIP")
+    return()   # the HIP toolchain is found in the root CMakeLists (BASALT_ROCM_ROOT)
+  endif()
   # nvcc: the one the configure will use. A Visual Studio generator takes it from the toolset's cuda= path or from
   # CUDA_PATH; the other generators from CMAKE_CUDA_COMPILER, CUDACXX, PATH, CUDA_PATH or /usr/local/cuda, and the one
   # found is the one CMake is given.
