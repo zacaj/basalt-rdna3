@@ -108,7 +108,7 @@ union alignas(16) Storage {
 };
 
 template <int TileColumns, int kBlockK>
-__global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void topk_mma_kernel(
+__global__ __launch_bounds__((Schedule<TileColumns, kBlockK>::kThreads), 2) void topk_mma_kernel(
     const __nv_bfloat16* __restrict__ hidden, Map map, const uint8_t* __restrict__ weight_codes,
     const float* __restrict__ row_scales, const int32_t* __restrict__ row_ids, int valid_rows,
     uint64_t* __restrict__ partial_keys, int producer_groups, int columns) {

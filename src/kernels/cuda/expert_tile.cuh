@@ -60,9 +60,13 @@ struct Cfg {
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 
 __device__ __forceinline__ uint64_t evict_first_policy() {
+#if defined(__HIP_PLATFORM_AMD__)
+    return 0;   // no per-access L2 policy on AMD; the callers pass it to copies that ignore it there
+#else
     uint64_t p;
     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
     return p;
+#endif
 }
 // (the 8-byte copy takes no L2 cache hint: the hinted form traps on sm_120)
 __device__ __forceinline__ void cp_async8(void* dst, const void* src, uint64_t pol) {
@@ -90,10 +94,17 @@ __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], 
 // Branch free: the byte converts in both halves, its magnitude kept (bit 7 is E4M3's sign), and 0x7F's NaN becomes 0 in
 // the max with 0 (max takes the other operand of a NaN).
 __device__ __forceinline__ uint32_t ue4m3_f16x2(uint32_t x) {
+#if defined(__HIP_PLATFORM_AMD__)
+    uint32_t d = ::basalt::kernels::cvt_f16x2_e4m3x2((x & 0xFFu) * 0x0101u) & 0x7FFF7FFFu;   // both halves: the byte's magnitude
+    if ((d & 0xFFFFu) > 0x7C00u) d &= 0xFFFF0000u;   // NaN (0x7F) reads as 0, as the max with 0 does
+    if ((d >> 16) > 0x7C00u) d &= 0x0000FFFFu;
+    return d;
+#else
     uint32_t d;
     asm("{ .reg .b32 r, z; .reg .b16 t; prmt.b32 r, %1, 0, 0x4400; cvt.u16.u32 t, r; cvt.rn.f16x2.e4m3x2 %0, t;"
         " and.b32 %0, %0, 0x7FFF7FFF; mov.b32 z, 0; max.f16x2 %0, %0, z; }" : "=r"(d) : "r"(x));
     return d;
+#endif
 }
 // MXFP8's UE8M0 block scale (0xFF as 0, 0 as 2^-127)
 __device__ __forceinline__ float ue8m0_f32(uint32_t u) {

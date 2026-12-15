@@ -73,7 +73,7 @@ template <int F, int P> __device__ __forceinline__ int swz(int r) {
 template <int N> __device__ __forceinline__ void cp_async(void* smem, const void* gmem) {
     const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
     if constexpr (N == 16) ::basalt::kernels::cp_async<16, true>(s, gmem);
-    else asm volatile("cp.async.ca.shared.global [%0], [%1], %2;\n" ::"r"(s), "l"(gmem), "n"(N));
+    else ::basalt::kernels::cp_async<N, false>(s, gmem);
 }
 __device__ __forceinline__ void cp_commit() { ::basalt::kernels::cp_async_commit(); }
 template <int N> __device__ __forceinline__ void cp_wait() { ::basalt::kernels::cp_async_wait<N>(); }
@@ -92,7 +92,7 @@ __device__ __forceinline__ unsigned s8x2_bf16(unsigned x) {
 }
 __device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
     unsigned d;
-    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
+    d = ::basalt::kernels::mul_rn_bf16x2(a, b);
     return d;
 }
 __device__ __forceinline__ uint4 ld_nc16(const void* p) {
@@ -104,7 +104,7 @@ __device__ __forceinline__ uint4 ld_nc16(const void* p) {
 // CS: warps a row tile's columns are split over (each warp NT tiles of the call's CS NT): more warps an item for wide
 // windows, every column's sums still made by one warp in the same order
 template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1>
-__global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1) wgemm_kernel(const Args a) {
+__global__ void __launch_bounds__((Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW), 1) wgemm_kernel(const Args a) {
     using C = Cfg<F, RS, NM, CH, ST>;
     constexpr bool kBf16 = F == (int) Format::Bf16, kQ8 = F == (int) Format::Q8;
     constexpr int KB = CH / 64;                       // 64-value blocks per chunk
