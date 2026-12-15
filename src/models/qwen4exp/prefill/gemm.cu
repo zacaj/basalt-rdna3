@@ -297,6 +297,98 @@ void thin_launch(bool f16, const uint16_t* X, ThinSegs& sg, int64_t T, int64_t K
     }
 }
 
+
+#if defined(__HIP_PLATFORM_AMD__)
+// Y[T, N] (+)= X[T, K] . W[N, K]^T for any N, bf16 or f16 in, FP32 out, on RDNA3's 16 x 16 x 16 WMMA: a block is 128 tokens x 128 rows
+// (8 waves of 32 x 64) over K in steps of 64, the next step's global loads in flight while this one's products run.  Each output is
+// one FP32 chain over K in order (the accumulator goes through every product), so a token's bits depend on nothing but K - not on T,
+// the tile it falls in, or the launch around it.
+constexpr int GM_BM = 128, GM_BN = 128, GM_BK = 64, GM_LD = GM_BK + 8;
+template <bool F16>
+__global__ void __launch_bounds__(256) gemm16_amd_kernel(const uint16_t* __restrict__ X, const uint16_t* __restrict__ W, float* __restrict__ Y,
+                                                          int T, int N, int K, int64_t ldy, float beta) {
+#if !defined(__GFX11__)
+    __builtin_trap();
+#else
+    __shared__ __attribute__((aligned(16))) uint16_t As[GM_BM * GM_LD];
+    __shared__ __attribute__((aligned(16))) uint16_t Bs[GM_BN * GM_LD];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, wm = wave & 3, wn = wave >> 2;
+    const int64_t t0 = (int64_t) blockIdx.y * GM_BM;
+    const int n0 = (int) blockIdx.x * GM_BN, KT = K / GM_BK;
+    int4 ra[4], rb[4];
+    auto gload = [&](int kt) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int id = tid + i * 256, row = id >> 3, ch = id & 7;
+            ra[i] = t0 + row < T ? *reinterpret_cast<const int4*>(X + (t0 + row) * K + kt * GM_BK + ch * 8) : make_int4(0, 0, 0, 0);
+            rb[i] = n0 + row < N ? *reinterpret_cast<const int4*>(W + (int64_t) (n0 + row) * K + kt * GM_BK + ch * 8) : make_int4(0, 0, 0, 0);
+        }
+    };
+    th_f8 acc[2][4];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 4; ++b) acc[a][b] = th_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    gload(0);
+#pragma unroll 1
+    for (int kt = 0; kt < KT; ++kt) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int id = tid + i * 256, row = id >> 3, ch = id & 7;
+            *reinterpret_cast<int4*>(&As[row * GM_LD + ch * 8]) = ra[i];
+            *reinterpret_cast<int4*>(&Bs[row * GM_LD + ch * 8]) = rb[i];
+        }
+        __syncthreads();
+        if (kt + 1 < KT) gload(kt + 1);
+#pragma unroll
+        for (int kk = 0; kk < GM_BK / 16; ++kk) {
+            int4 fa[2][2], fb[4][2];
+#pragma unroll
+            for (int a = 0; a < 2; ++a)
+#pragma unroll
+                for (int h = 0; h < 2; ++h)
+                    fa[a][h] = *reinterpret_cast<const int4*>(&As[(wm * 32 + a * 16 + (lane & 15)) * GM_LD + kk * 16 + h * 8]);
+#pragma unroll
+            for (int b = 0; b < 4; ++b)
+#pragma unroll
+                for (int h = 0; h < 2; ++h)
+                    fb[b][h] = *reinterpret_cast<const int4*>(&Bs[(wn * 64 + b * 16 + (lane & 15)) * GM_LD + kk * 16 + h * 8]);
+#pragma unroll
+            for (int a = 0; a < 2; ++a)
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const int4 av[2] = {fa[a][0], fa[a][1]}, bv[2] = {fb[b][0], fb[b][1]};
+                    if constexpr (F16)
+                        acc[a][b] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(__builtin_bit_cast(th_v16h, av), __builtin_bit_cast(th_v16h, bv), acc[a][b]);
+                    else
+                        acc[a][b] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(__builtin_bit_cast(th_v16s, av), __builtin_bit_cast(th_v16s, bv), acc[a][b]);
+                }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const int n = n0 + wn * 64 + b * 16 + (lane & 15);
+            if (n >= N) continue;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int64_t t = t0 + wm * 32 + a * 16 + 2 * i + (lane >> 4);
+                if (t >= T) continue;
+                float* y = Y + t * ldy + n;
+                *y = beta != 0.0f ? *y + acc[a][b][i] : acc[a][b][i];
+            }
+        }
+#endif
+}
+bool gemm16_fits(const uint16_t* X, const uint16_t* W, int64_t T, int64_t N, int64_t K, float beta) {
+    static const bool off = std::getenv("BASALT_GEMM_BLAS") != nullptr;   // hipBLASLt, for a comparison
+    return !off && T > 0 && N > 0 && K % GM_BK == 0 && ((uintptr_t) X & 15) == 0 && ((uintptr_t) W & 15) == 0 &&
+           (beta == 0.0f || beta == 1.0f);
+}
+#endif
+
 // One handle made ahead of time per device, taken by the first Gemm that starts there.
 cublasHandle_t g_prepared[16] = {};
 
@@ -648,6 +740,17 @@ void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int
         thin(type == CUDA_R_16F, X, W, Y, T, N, K, ldy, beta, (cudaStream_t) stream_);
         return;
     }
+    if (std::getenv("BASALT_GEMM_TRACE") != nullptr)
+        std::fprintf(stderr, "GT type %d T %lld N %lld K %lld ldy %lld beta %g\n", type, (long long) T, (long long) N, (long long) K, (long long) ldy, (double) beta);
+#if defined(__HIP_PLATFORM_AMD__)
+    if ((type == CUDA_R_16BF || type == CUDA_R_16F) && gemm16_fits(X, W, T, N, K, beta)) {
+        const dim3 grid((unsigned) ((N + GM_BN - 1) / GM_BN), (unsigned) ((T + GM_BM - 1) / GM_BM));
+        if (type == CUDA_R_16F) gemm16_amd_kernel<true><<<grid, 256, 0, (cudaStream_t) stream_>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
+        else gemm16_amd_kernel<false><<<grid, 256, 0, (cudaStream_t) stream_>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
+        ck(cudaGetLastError() == cudaSuccess ? CUBLAS_STATUS_SUCCESS : HIPBLAS_STATUS_EXECUTION_FAILED, "gemm16");
+        return;
+    }
+#endif
     const float alpha = 1.0f;
     if (lt_ != nullptr && (device_ == 0 || basalt::core::diagnostics().main_card_bits)) {
         // The shape's one algorithm, whatever this launch's width (#132).  A peer stage keeps its own cuBLAS choice
