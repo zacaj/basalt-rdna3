@@ -25,7 +25,43 @@ Profile basis: 2048-token prefill of Qwen4-35B-A3B-IQ3_XXS, `--spec 2 --prefill 
   the 140 fills during prefill total ~1 ms.
 - [ ] 4 bf16 products still go to hipBLASLt (K or pointer alignment misses `gemm16_fits`).
 
-## Decode (not profiled yet)
+## Decode
+
+- NOTE (2026-12-16): the "91.9 tok/s" decode figures below came from prompt p_c, where the prompt-lookup (suffix) drafter happened to hit; that prompt
+  swings 76.6 greedy / 90.8 sampled with it on.  Real plain decode on the 7900 XT (code/prose prompts, drafting off) is ~78 tok/s greedy AND sampled
+  (temp 0.5 / 1.0, top-k 20 or off: 75-79) - there is no sampler slowdown.  Strata's no-spec is 94 (code) / 88 (prose), so plain decode is ~17-20%
+  behind; with MTP spec 3 basalt is already at par (142 vs 146-148 code, 108 vs 109.5 prose).  Profile decode on the code/prose prompts, not p_c.
+- Plain decode profile (code prompt, drafting off, rocprofv3, 2026-12-16): ONE token = 1090 kernels (~27 a layer), 14.4 ms wall under the profiler.  Idle
+  gaps between kernels: 84k gaps of 2-5 us (avg 3.6 us, ~660 a token = ~2.4 ms/token, 16% of the decode region), kernel union busy 77%.  CAUTION: rocprofv3 inflates these - the profiled run was 15.2 ms/token against 12.7 ms
+  unprofiled, i.e. ~2.5 ms of profiler cost, about the size of the measured gaps - so the real launch gap is at most ~1.6 ms (12.7 wall - 11.1 busy) and
+  probably less.  Kernel busy time (~11.1 ms/token) is the bigger target: reaching Strata's 94 tok/s (10.6 ms/token) needs kernel efficiency, not just fewer launches.  Per token: native_small_q80 150 x 15.8 us (16%,
+  ~35% of bandwidth), hc8_down+hc8_up 81+81 x ~12 us (13%), Q6K mmvq_multi 61 x 30 us (13%), native_quantize_q8_1 111 x 2.7 us (fuse into the producers),
+  bf16 mmvf pair/multi 40 x 24 us, MoE gu/down multi, route_plan_few 40 x 11 us, gdn_commit_* 3 x ~200 us per token (the commit kernels, ~5%).
+- [x] hc8_down (AMD form) ran the four streams one after another in one 256-thread block; now one 1024-thread block, a 256-thread group a stream
+  (bit-identical row hashes): 13.5 -> 10.5 us, plain decode 78.6 -> 80.2 tok/s.  Still latency bound (bandwidth floor ~3 us).
+- Strata comparison (2026-12-16, same model, no-spec, rocprofv3 kernel trace of a 150-token window; Strata 9.38 ms/token busy, 1172 launches/token, 94 tok/s
+  unprofiled; basalt 1090 launches).  Strata's profile: `~/tmp/llama-ab/qwen4-nospec-1216/` (made with `bash ~/tmp/llama-ab/prof-strata.sh TAG CFG`; the
+  config's `exe` must be the rocprof wrapper `~/tmp/llama-ab/qwen4-prof-tools/rocprof-engine.sh`, which reads STRATA_PROF_OUT - a plain server run under
+  rocprofv3 never writes the engine's trace).  ms/token basalt vs Strata (basalt's sum overcounts a little, its second stream overlaps):
+  MoE experts gu/down 2.52 vs 1.38 (+1.14; basalt native_down_multi ~28 us vs Strata native_down_lds ~14 us, gu 26-31 vs ~20), bf16 matvec 1.11 vs 0.44
+  (+0.67), hyper-connection 2.17 vs 1.62 (+0.55; Strata gr_down_q8_fast is 7.2 us vs our hc8_down ~10.5), Q8_0 dense 1.88 vs 1.45 (+0.43; Strata runs a
+  PACKED layout - STRATA_Q8_PACKED, 18.9 us big / 3.6-5 us small kernels - the 34-byte Q80Block cannot take 16-byte loads), GDN 1.00 vs 0.72 (+0.28),
+  Q6K 2.01 vs 1.77 (+0.25; Strata's rdna_q6k is also ~29 us a launch, so Q6K is NOT the gap), attention equal, routing -0.18.  Order: MoE gu/down, bf16
+  mmvf, hc8_down, Q8_0 packed layout.
+- [x] MoE down for 16-call rows (IQ3_S / IQ4_XS at n_ff 512): `native_down_sub16_kernel` (iq_kernels_down.cuh, AMD-only dispatch in launch_down): the 32-lane
+  generic path left lanes 16..31 idle; now 16 lanes a row, 2 rows a warp, 64 rows a block, the group's activations in LDS.  Bit-identical row hashes;
+  down<21> 33 -> 20 us, down<23> 25 -> 21.5 us; plain decode 80.2 -> 82.8 tok/s.  Strata's native_down_lds is ~14.5 us: the rest is its staged
+  codebook (Split<21>::load<STAGE_GRID> takes the grid + sign masks from LDS: `(g ^ m) + (m & 0x01010101)`; basalt's Split<21> ignores STAGE_GRID).
+- [x] shim `__vcmpne4` / `__vcmpeq4` / `__vsub4` as SWAR (exact: 524M random pairs checked on the GPU, row hashes identical): NO decode gain (82.6-83.5 either
+  way), kept because it is exact and cheaper.  Like `__vsubss4`: these kernels are bound by memory access / structure, not byte-SIMD ALU.
+- Result of today's decode work (hc8_down + sub16 down), 3 seeds sampled temp 1.0 top-p 0.95 top-k 20, 600 tokens: plain 77.7 -> 83.1 code / 78.6 -> 83.7 prose;
+  MTP spec 3: code 142.1 -> 152.0 tok/s (accepted 0.80, 2.39 tokens/round), prose 108.0 -> 113.5 (Strata: 146-148 / 109.5).
+- [ ] MoE gate/up (still ~32 us a launch, Strata's fused ~20 us): port Strata's `native_gu_fused_kernel` (EXP_MODE 8 on gfx11: gate/up + SwiGLU + q8_1
+  requantization in ONE launch, the group's activations and codebook grid in LDS; iq_kernels.cu in Strata/engine/src/kernels/cuda, comment "dflash2-kern")
+  and stage the IQ3_S / IQ3_XXS codebooks for the down kernel too.  That also removes 2 of the 4 small launches around each MoE layer.
+- [ ] other Strata deltas (ms/token): bf16 matvec +0.67 (basalt bf16_f32_mmvf_pair 16-24 us vs Strata's 4 us class), hc8 +0.5, Q8_0 dense +0.4 (packed layout), GDN +0.3.
+- [ ] next: fuse the 111 quantize_q8_1 launches into their producers, fewer/larger small_q80 launches, look at what Strata's decode launches per token
+  (profile its engine under rocprofv3) for the kernel count to aim for.
 
 - [~] decode was 50-54 tok/s vs Strata's ~94 (no spec).  Found: HIP's `__byte_perm` is a ~15-op software loop, and the IQ4 table lookup
   (get_int_from_table_16) used it - `native_down_multi_kernel<23>` was 27% of GPU time.  Fixed in two places: the lookup now uses
