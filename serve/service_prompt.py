@@ -231,6 +231,7 @@ class ServicePrompt:
         connection may name as an image; without one, the remote policy."""
         self.embeddings.path = None
         kwargs = self.thinking_kwargs(kwargs)
+        self.request_ctx.effort = kwargs.get("reasoning_effort")     # reported in basalt_effective
         try:
             return self._prepare(messages, tools, kwargs, max_new, force, image_access or self.image_sources)
         except BaseException:

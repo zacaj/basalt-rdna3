@@ -27,7 +27,7 @@ class ServiceRaw:
         ("piece", str) per decoded piece, ("ping", None) as heartbeat, ("done", {...}) last (finish,
         completion_tokens, prompt_tokens, reused, timings).  `text` may be a PromptText (the engine tokenizes)
         or a list of ids.  The server's sampling defaults fill the fields the request leaves out, as on the chat path."""
-        sampling = self.with_defaults(sampling)
+        req, sampling = sampling, self.with_defaults(sampling)
         par = bool(getattr(self.engine, "batch", 0))
         st = {} if par else self.status
         rate = collections.deque(maxlen=RATE_SAMPLES) if par else self.rate
@@ -244,7 +244,9 @@ class ServiceRaw:
         if stops is not None and stops.hit is None and stops.held:
             yield "piece", stops.flush()                # the held tail was not a stop string
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
-                "timings": timings, "prompt_tokens": len(ids)}
+                "timings": timings, "prompt_tokens": len(ids),
+                "effective": self.effective_settings(req, sampling, max_new=max_new, prompt_tokens=len(ids),
+                                                     completion_tokens=n, thinking=False)}
         if stops is not None and stops.hit is not None:
             done["stop_sequence"] = stops.hit
         yield "done", done

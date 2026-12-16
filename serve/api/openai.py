@@ -158,6 +158,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             last["usage"] = None if include_usage else usage
             if x.get("timings"):
                 last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
+            if x.get("effective"):
+                last["basalt_effective"] = x["effective"]
             yield last
             if include_usage:                          # OpenAI's shape: the counts in a chunk of their own
                 yield {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
@@ -252,4 +254,6 @@ def openai_collect(chunks) -> dict:
            "usage": usage}
     if last.get("timings"):
         out["timings"] = last["timings"]
+    if last.get("basalt_effective"):
+        out["basalt_effective"] = last["basalt_effective"]
     return out
