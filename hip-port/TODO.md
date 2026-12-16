@@ -19,8 +19,11 @@ Profile basis: 2048-token prefill of Qwen4-35B-A3B-IQ3_XXS, `--spec 2 --prefill 
   int8 WMMA peak.  Each 16x16 tile pays ~28 VALU (cvt, scale, fma) + 4 dB LDS reads per 2 WMMAs, one block a CU (LDS 53 KiB of 64) with
   barriers between load and compute, so nothing overlaps.  Ideas: halve tile_x per sync (32 KiB blocks -> 2 a CU), prefetch the next
   weight tile into registers during the products, fold dA*dB once per j-tile instead of per element, I=64 tiles.
-- [ ] Q8 gemm `gemm_amd_wmma_kernel` (q8_gemm.cu) - 79 ms: double-buffer the LDS stage / check occupancy.
-- [ ] memset fills `__amd_rocclr_fillBufferUnAligned` - 51 ms, 150 calls x 350 us: find the per-layer clears of big buffers.
+- [x] Q8 gemm `gemm_amd_wmma_kernel<TM, TN>` (q8_gemm.cu): picks 128x128 / 64x128 / 64x64 tiles so the card fills (a 512-token chunk over a
+  2048-row weight was 64 blocks on 84 CUs): 76 -> 67 ms, bit-identical.  It is at ~14% of the int8 peak, for the same reason as MMQ: the
+  per-element scale epilogue (cvt + mul + fma per accumulator per 32-K block) costs about as much as the two WMMAs it follows.
+- [x] memset fills: not a prefill cost - the 43 ms were two 21 ms start-up zeroings of the expert cache (cache_size.cpp / cache_fill.cpp);
+  the 140 fills during prefill total ~1 ms.
 - [ ] 4 bf16 products still go to hipBLASLt (K or pointer alignment misses `gemm16_fits`).
 
 ## Decode (not profiled yet)
