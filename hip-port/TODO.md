@@ -27,7 +27,10 @@ Profile basis: 2048-token prefill of Qwen4-35B-A3B-IQ3_XXS, `--spec 2 --prefill 
 
 ## Decode (not profiled yet)
 
-- [ ] ~50 tok/s vs Strata's ~94 (no spec); profile first.
+- [ ] ~50-54 tok/s vs Strata's ~94 (no spec).  Profile (128 tokens, spec 2, prompt p_a, 2359 ms GPU, 126k launches): `native_down_multi_kernel<23,true,0>`
+  (IQ4_XS MoE down) 27% at 710 us/call (its gu twin is 181 us - 4x for the same layers: look here first); Q6K mmvq multi 8.5%;
+  native_small_q80 7.5% (15k launches x 11.5 us); native_gu<23> 6.9%; verify_attn 5.2% (110 us); hc8_down + hc8_up 9% (8.3k launches
+  each, ~13 us); native_gu/down<18/21> 7.3%; bf16 mmvf pair/multi 5%.  Many small launches: launch overhead / graph capture also worth a look.
 - [ ] other kernels still on the emulated m16n8 MMA helpers (`hip_wmma.cuh` mma_m16n8k*): QSA decode attention, gqa_mma, etc.
 - [ ] MTP draft chain is off (`cond_off_`, conditional graph nodes unavailable on HIP).
 - [ ] trapped Blackwell kernels not yet reached: `gdn_gating_proj` (cluster), `gqa_mma` f16-accumulate MMA, qsa_prompt_union named barriers.

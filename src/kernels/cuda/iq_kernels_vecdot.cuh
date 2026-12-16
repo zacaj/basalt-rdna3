@@ -51,6 +51,22 @@ __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
 }
 __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_t* table) {
     const uint32_t* table32 = (const uint32_t*) table;
+#if defined(__HIP_PLATFORM_AMD__)
+    // HIP's __byte_perm is ~15 scalar ops a call; v_perm_b32 takes one byte selector (0..7) per output byte, so the two tables of
+    // eight go through it with the index's low three bits and the fourth bit picks between them
+    const uint32_t uq = (uint32_t) q4;
+    uint32_t r[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const uint32_t idx = uq >> (4 * h);
+        const uint32_t sel = idx & 0x07070707u;
+        const uint32_t lo = __builtin_amdgcn_perm(table32[1], table32[0], sel);
+        const uint32_t hi = __builtin_amdgcn_perm(table32[3], table32[2], sel);
+        const uint32_t m = ((idx >> 3) & 0x01010101u) * 0xffu;
+        r[h] = (lo & ~m) | (hi & m);
+    }
+    return make_int2((int) r[0], (int) r[1]);
+#else
     uint32_t tmp[2];
     const uint32_t low_high_selection_indices = (0x32103210 | ((q4 & 0x88888888) >> 1));
 #pragma unroll
@@ -61,6 +77,7 @@ __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_
         tmp[i] = __byte_perm(low, high, low_high_selection_indices >> shift);
     }
     return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
+#endif
 }
 
 // E2M1 values doubled to signed bytes via register prmt.b32 (zero LUT/constant loads).
