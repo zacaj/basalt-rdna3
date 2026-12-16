@@ -87,12 +87,18 @@ __global__ void __launch_bounds__(256, 2)
     // barrier), never the CTA. Both warps hold the pair's rows (lane L: key L%16), so no rows go through shared memory.
     // immediate barrier ids: a register id makes the compiler reserve all sixteen, one CTA an SM
     const auto pair_sync = [&]() {
+#if defined(__HIP_PLATFORM_AMD__)
+        // no named barriers on AMD: a CTA barrier.  Every thread runs the same stage loop (its bound `end` is the CTA's), so all
+        // eight warps reach each call, and the pair's ordering is implied.
+        __syncthreads();
+#else
         switch (seq) {
             case 0: BASALT_PTX_ONLY(asm volatile("bar.sync 1, 64;\n" ::: "memory")); break;
             case 1: BASALT_PTX_ONLY(asm volatile("bar.sync 2, 64;\n" ::: "memory")); break;
             case 2: BASALT_PTX_ONLY(asm volatile("bar.sync 3, 64;\n" ::: "memory")); break;
             default: BASALT_PTX_ONLY(asm volatile("bar.sync 4, 64;\n" ::: "memory")); break;
         }
+#endif
     };
     const int first_key = seq * 16;
     // the stage's rows: the cell, then the page table (dependent loads), then the row. Each step is issued a stage
