@@ -4,7 +4,8 @@ the way those runs were (temperature 1.0, top_p 0.95, top_k 20, thinking off), b
 
     TMPDIR=/some/writable/dir .venv/bin/python hip-port/bench_mtp.py [--runs 3] [--specs 0,2,3,4] [--out FILE.md]
 
-"off" = the plain pack with `--spec 2 --suffix-draft 0` (generate mode needs --spec >= 2, and --spec 0 is serve-only); the others are the MTP pack with `--drafter mtp --spec N`.  Prints a table of decode tok/s (median of the runs), accepted drafts and
+"off" = the plain pack served with `"spec": 0` (always measure through serve: generate mode needs --spec >= 2 and runs 2-row windows), benched through
+model-configs/bench/bench.py like the Strata runs, first (expert-adaptation warm-up) run discarded; the others are the MTP pack with `--drafter mtp --spec N`.  Prints a table of decode tok/s (median of the runs), accepted drafts and
 tokens per round.  Strata's numbers for the same prompts and card live in bench/results.jsonl of model-configs (engine strata, prompt
 code.json / prose.json, model Qwen4-35B-A3B-UD-IQ3_XXS).
 """
@@ -23,7 +24,9 @@ from tokenizer import Tokenizer  # noqa: E402
 PROMPTS = Path("/var/home/zacaj/bin/model-configs/bench/prompts")
 GGUF = "/mnt/S980-A/export/models/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf"
 PACK = "/mnt/S980-A/export/models/Qwen4-35B-A3B-IQ3_XXS-mtp.basalt"
-PLAIN = "/mnt/S980-A/export/models/Qwen4-35B-A3B-IQ3_XXS.basalt"   # no drafter in it: the "off" rows
+PLAIN = "/mnt/S980-A/export/models/Qwen4-35B-A3B-IQ3_XXS.basalt"   # no drafter in it: the "off" rows (it is faster than the MTP pack with spec 0)
+BENCH = "/var/home/zacaj/bin/model-configs/bench/bench.py"
+SERVE_PORT = 3013
 
 
 def chat_ids(tok, content):
@@ -49,6 +52,43 @@ def run(cmd):
     return r
 
 
+def run_off(name, runs, pack, max_new):
+    """spec off: `basalt serve` with spec 0 on the pack, the prompt replayed through bench.py; returns one result per run."""
+    import os
+    import tempfile
+    import time
+    import urllib.request
+    tmp = Path(os.environ.get("TMPDIR", "/tmp"))
+    cfg = tmp / "bench_mtp_off.json"
+    cfg.write_text(json.dumps({"version": 2, "models": [{"alias": "Qwen4-35B-A3B-IQ3_XXS", "model": pack, "kv": "int8", "kv-resident": 32768,
+                                                        "max-context": 131072, "max-running": 1, "spec": 0, "adapt-swaps": 12}],
+                               "server": {"host": "127.0.0.1", "port": SERVE_PORT}}))
+    log = open(tmp / "bench_mtp_off.log", "w")
+    srv = subprocess.Popen([str(ROOT / "bin/basalt"), "serve", "--config", str(cfg)], stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        for _ in range(200):
+            if srv.poll() is not None:
+                raise RuntimeError("basalt serve exited, see " + str(tmp / "bench_mtp_off.log"))
+            try:
+                if json.load(urllib.request.urlopen(f"http://127.0.0.1:{SERVE_PORT}/health", timeout=2)).get("loaded"):
+                    break
+            except Exception:
+                pass
+            time.sleep(3)
+        env = {**os.environ, "BENCH_RESULTS": str(tmp / "bench_mtp_off.jsonl")}
+        out = subprocess.run([sys.executable, BENCH, "run", name, "-n", str(runs + 1), "--port", str(SERVE_PORT), "--keep-going",
+                              "--set", "temperature=1.0", "--set", "top_p=0.95", "--set", "top_k=20", "--set", "presence_penalty=0",
+                              "--max-tokens", str(max_new)], capture_output=True, text=True, timeout=1800, env=env)
+        speeds = [float(m) for m in re.findall(r"^\s*Gen speed\s*:\s*([\d.]+) tok/s", out.stdout, re.M)]
+        return [{"ok": True, "tps": v} for v in speeds[1:]]   # the first run adapts the expert cache
+    finally:
+        srv.terminate()
+        try:
+            srv.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            srv.kill()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--runs", type=int, default=3)
@@ -56,6 +96,7 @@ def main():
     ap.add_argument("--prompts", default="code,prose")
     ap.add_argument("--max-new", type=int, default=600)
     ap.add_argument("--pack", default=PACK)
+    ap.add_argument("--off-pack", default=PLAIN, help="the pack of the off rows (served with spec 0)")
     ap.add_argument("--out")
     a = ap.parse_args()
     tok = Tokenizer.from_gguf(GGUF)
@@ -68,11 +109,16 @@ def main():
         tf.write_text(",".join(map(str, ids)))
         for spec in [int(s) for s in a.specs.split(",")]:
             res = []
-            for seed in range(1, a.runs + 1):
-                cmd = [str(ROOT / "bin/basalt"), "--model", PLAIN if spec == 0 else a.pack, "--prefill", "512", "--kv", "int8",
+            if spec == 0:
+                res = run_off(name, a.runs, a.off_pack, a.max_new)
+                print(name, "spec off", res, flush=True)
+            for seed in range(1, 1 if spec == 0 else a.runs + 1):
+                cmd = [str(ROOT / "bin/basalt"), "--model", a.pack, "--prefill", "512", "--kv", "int8",
                        "--tokens-file", str(tf), "--max-new", str(a.max_new), "--seed", str(seed),
                        "--temperature", "1.0", "--top-p", "0.95", "--top-k", "20"]
-                cmd += ["--spec", "2", "--suffix-draft", "0"] if spec == 0 else ["--drafter", "mtp", "--spec", str(spec)]
+                cmd += ["--drafter", "mtp", "--spec", str(spec)]
+                if spec == 0:
+                    break
                 r = run(cmd)
                 res.append(r)
                 print(name, "spec", spec, "seed", seed, r, flush=True)
