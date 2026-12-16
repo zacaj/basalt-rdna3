@@ -371,5 +371,66 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
     }
 }
 
+// native_down_multi_kernel's generic path for a split format whose down row is 16 calls (IQ3_S / IQ4_XS at n_ff 512: two 256-value blocks of 8
+// calls), with a 16-lane sub-warp a row (two rows a warp, 64 rows a block in 4 passes): the 32-lane form leaves lanes 16..31 with nothing, and
+// its butterfly's first step adds their zeros, so the 16-lane xor butterfly (8, 4, 2, 1) gives the same bits.  The group's activations (GRP_NC
+// entries of hb q8_1 blocks) sit in LDS once for all 64 rows.  Each lane decodes its call once and applies it to every entry of the chunk.
+// DEP: launched as a programmatic dependent, the block's rows are prefetched into L2 before the wait.
+constexpr int kDownSub16Rows = 64;
+template<int TD, bool DEP = false>
+__global__ void __launch_bounds__(256) native_down_sub16_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                                const int32_t* __restrict__ grp_start,
+                                                                const int32_t* __restrict__ n_groups,
+                                                                const int32_t* __restrict__ ent_dst,
+                                                                const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+                                                                float* __restrict__ out) {
+    const int ng = *n_groups;
+    if (blockIdx.y >= ng) return;
+    if constexpr (DEP) {
+        const int r0 = blockIdx.x * kDownSub16Rows, nr = min(kDownSub16Rows, (int) L.n_embd - r0);
+        const uint8_t* p = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r0 * L.d_row;
+        for (int o = threadIdx.x * 128; o < nr * (int) L.d_row; o += 256 * 128)
+            ::basalt::kernels::prefetch_l2(p + o);
+        pdl_wait();
+        pdl_launch_dependents();
+    }
+    using F = Fmt<TD>;
+    __shared__ uint32_t s_hq_buf[GRP_NC * 20 * 9];
+    const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_buf);
+    const int hb = (int) (down_k(TD, L.n_ff) / 32);
+    const int sub_row = threadIdx.x >> 4, t = threadIdx.x & 15;
+    const int kbx = t / F::ipb, iqs = F::step * (t % F::ipb);   // this lane's one call of the row
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        for (int e = e0; e < e1; e += GRP_NC) {
+            const int n = min(GRP_NC, e1 - e);
+            const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * hb);
+            __syncthreads();
+            for (int i = threadIdx.x; i < n * hb * 9; i += 256) s_hq_buf[i] = src[i];
+            __syncthreads();
+            for (int p = 0; p < kDownSub16Rows / 16; ++p) {
+                const int r = blockIdx.x * kDownSub16Rows + p * 16 + sub_row;
+                if (r >= (int) L.n_embd) break;   // whole 16-lane groups leave together: the shuffles stay within the group
+                const uint8_t* w = blob + L.down_off + (size_t) r * L.d_row;
+                const auto rw = Split<TD>::load(w, kbx, iqs);
+                float s[GRP_NC];
+#pragma unroll
+                for (int j = 0; j < GRP_NC; ++j) {
+                    s[j] = 0.0f;
+                    if (j < n) s[j] = Split<TD>::apply(rw, s_hq + (size_t) j * hb + kbx * (F::qk / 32), iqs);
+                }
+#pragma unroll
+                for (int j = 0; j < GRP_NC; ++j) {
+                    float v = s[j];
+#pragma unroll
+                    for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                    if (j < n && t == 0) out[(size_t) ent_dst[e + j] * L.n_embd + r] = v;
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 }  // namespace basalt::kernels
