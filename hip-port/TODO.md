@@ -56,6 +56,33 @@ Profile basis: 2048-token prefill of Qwen4-35B-A3B-IQ3_XXS, `--spec 2 --prefill 
   way), kept because it is exact and cheaper.  Like `__vsubss4`: these kernels are bound by memory access / structure, not byte-SIMD ALU.
 - Result of today's decode work (hc8_down + sub16 down), 3 seeds sampled temp 1.0 top-p 0.95 top-k 20, 600 tokens: plain 77.7 -> 83.1 code / 78.6 -> 83.7 prose;
   MTP spec 3: code 142.1 -> 152.0 tok/s (accepted 0.80, 2.39 tokens/round), prose 108.0 -> 113.5 (Strata: 146-148 / 109.5).
+- [x] MoE gate/up structure experiments (2026-12-16), all NEGATIVE: gate/up stays ~32 us a launch (IQ3_XXS; Strata's ~20) whatever the row mapping.
+  (1) `native_gu_rows2_kernel` (two rows a warp, existing, `--exp gu_rows2=1`) extended to IQ3_XXS/IQ3_S/IQ4_XS: bit-identical, 5 interleaved pairs 81.7 vs 80.1 tok/s (noise / slightly worse).
+  (2) `g_gu_stage` (native_gu_multi_sx_kernel, activations in LDS): bit-identical, ~77 vs 82 tok/s.
+  (3) 16-lane sub-warp per gate+up pair (4 calls a lane, calls (t, t+32) and (t+16, t+48) paired so the bits equal the 32-lane butterfly's): bit-identical,
+  `<18>` 32.2 us (same), `<21>` 34.7 (worse), `<23>` IQ4_XS 56 us (much worse: the table-lookup decode of 8 loads in flight).
+  So the gap is not MLP, activation reads or reduction shuffles.  Still untested: Strata's fused SwiGLU + q8_1 epilogue (saves the gate/up round trip and
+  the 2 us swiglu launch, ~0.5%), fewer/fatter blocks (Strata: 64 rows a block, ours 8: 1024 blocks a launch, each re-staging the grid), and whether Strata's
+  20 us was measured on the same expert mix (re-profile its gu kernels per format before more work).
+- [x] long context (code-25k, 26180-token tool-use prompt, bench/bench.py via `basalt serve`, temp 1.0 / top-p 0.95 / top-k 20, 600 tokens, 3-4 runs, 7900 XT,
+  max-context 131072, kv int8, kv-resident 32768).  FIRST it crashed: `split_d_kernel` (qsa_prompt_union_split_d.cuh, the union-attention fallback for a tile whose
+  union passed the cap; reached from ~13k tokens of prompt) used `bar.sync N, 64` named barriers = `__builtin_trap()` on AMD (HSA exception 0x1016 at chunk 13312).
+  Fixed: `pair_sync` is `__syncthreads()` on AMD (every thread runs the same stage loop, bound `end`).  CHECKED (2026-12-16): an 11245-token prompt (code-25k's text), prefill 2048,
+  `BASALT_QSA_UNION_CAP=1` (every tile through split-D) vs the default cap (union kernel): top-5 logits of the three comparable positions differ by 0.06 / 0.08 / 0.16 mean
+  (worst 0.35 on a near-tie), the size of the AMD-vs-CUDA noise floor (~0.14); the split-D run is bit-identical across 3 repeats (no barrier race).  Not compared with CUDA
+  directly.
+  Results: basalt MTP spec 3 148.5 tok/s median (142.4-153.5, accepted 0.77-0.85); basalt spec 0 (MTP pack, drafter unused) ~99.7 steady (the first two
+  runs 62 / 82 were warm-up of the expert adaptation); prompt eval 3000-3400 tok/s (first, uncached run).  Strata, same prompt and card, the user's terminal config
+  (STRATA_ATTN_PRE75=1, _SLOTS=1, ATTN_LANECELL=0): spec 3 137.2 (126.8-138.3, accepted 0.81, avg depth 1.7), spec off 92.7; same with PRE75=0/SLOTS=0: 128.7
+  (101.8-132.8) = the PRE75 attention kernel is worth ~6% there.  So at 26k basalt is AHEAD of Strata (MTP +8%, plain +7%) while on the short prompts plain is
+  behind (83 vs 94): different expert routing per prompt, so do not read the two as one trend.  NOTE: the plain pack (no drafter) was gone from
+  /mnt/S980-A/export/models when this was run (only the -mtp pack remains); bench_mtp.py's "off" rows need it.
+- [!] CORRECTION (2026-12-16, late): the "plain decode ~83 tok/s" baseline used all day came from the CLI (`--spec 2 --suffix-draft 0`), which runs every token as a
+  2-row verify window; the user's rule is to measure through `basalt serve`, so ignore CLI plain numbers.  Served with `"spec": 0` on the PLAIN pack
+  (bench/bench.py, 5 runs after one discarded warm-up, temp 1.0 / top-p 0.95 / top-k 20, 600 tokens): code 101.2 tok/s (100.9-101.7), prose 100.5 (99.3-100.7),
+  very stable.  Strata no-spec, same card: 94 code / 88 prose.  So basalt plain decode is AHEAD of Strata (+7% code, +14% prose), and the per-kernel gaps (MoE gate/up,
+  bf16, hc8, Q8_0) are not showing in the end-to-end number.  The MTP pack with spec 0 (drafter loaded, unused) is slower and noisy: code ~100 but prose 68-100;
+  its cost (drafter memory / expert cache?) is a todo.  bench_mtp.py "off" rows serve the plain pack (`--off-pack`).  The kernel changes of today stand (bit-identical).
 - [ ] MoE gate/up (still ~32 us a launch, Strata's fused ~20 us): port Strata's `native_gu_fused_kernel` (EXP_MODE 8 on gfx11: gate/up + SwiGLU + q8_1
   requantization in ONE launch, the group's activations and codebook grid in LDS; iq_kernels.cu in Strata/engine/src/kernels/cuda, comment "dflash2-kern")
   and stage the IQ3_S / IQ3_XXS codebooks for the down kernel too.  That also removes 2 of the 4 small launches around each MoE layer.
