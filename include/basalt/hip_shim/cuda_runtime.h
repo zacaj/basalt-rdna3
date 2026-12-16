@@ -574,14 +574,20 @@ inline hipError_t cudaDeviceGetAttribute(int* value, hipDeviceAttribute_t attr, 
 }
 #endif
 
-// HIP's __byte_perm is a software loop (~15 scalar ops a call).  v_perm_b32 does it in one instruction with a byte selector (0..7)
-// per output byte where PTX's prmt has a nibble: {x, y} are the bytes 0..3, 4..7 in both.  The sign-replicate bit of a nibble
-// (8..15) has no direct form: a selector that is a constant with such a bit keeps the software version.
+// HIP's __byte_perm is a software loop (~15 scalar ops a call).  v_perm_b32 does the byte selection in one instruction with a byte selector
+// (0..7) per output byte where PTX's prmt has a nibble: {x, y} are the bytes 0..3, 4..7 in both.  A nibble's bit 3 in prmt means "the selected
+// byte's sign, replicated" (0x00 or 0xff), which v_perm_b32 spells differently, so a selector that may have such a bit (a runtime one, or a
+// constant with one) gets the selection first and the replication after: exact for every selector, and a constant without the bit costs one
+// instruction.  (The Q2_0 expert decoders of the MTP drafter pass runtime selectors with the bit set.)
 #if defined(__HIP_PLATFORM_AMD__) && defined(__HIPCC__)
-__device__ __forceinline__ unsigned int basalt_byte_perm_sw(unsigned int x, unsigned int y, unsigned int s) { return __byte_perm(x, y, s); }
 __device__ __forceinline__ unsigned int basalt_byte_perm(unsigned int x, unsigned int y, unsigned int s) {
     const unsigned int sel = (s & 0x7u) | ((s & 0x70u) << 4) | ((s & 0x700u) << 8) | ((s & 0x7000u) << 12);
-    return __builtin_amdgcn_perm(y, x, sel);
+    const unsigned int r = __builtin_amdgcn_perm(y, x, sel);
+    if (__builtin_constant_p(s) && (s & 0x8888u) == 0u) return r;
+    const unsigned int rep = ((s >> 3) & 0x1u) | ((s << 1) & 0x100u) | ((s << 5) & 0x10000u) | ((s << 9) & 0x1000000u);   // bit 3 of each nibble, one per byte
+    const unsigned int m = rep * 0xffu;
+    const unsigned int sign = ((r >> 7) & 0x01010101u) * 0xffu;
+    return (r & ~m) | (sign & m);
 }
-#define __byte_perm(x, y, s) (__builtin_constant_p(s) && (((unsigned) (s)) & 0x8888u) ? basalt_byte_perm_sw(x, y, s) : basalt_byte_perm(x, y, s))
+#define __byte_perm(x, y, s) basalt_byte_perm(x, y, s)
 #endif

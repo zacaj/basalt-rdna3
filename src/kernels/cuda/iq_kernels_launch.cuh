@@ -95,6 +95,11 @@ std::atomic<long> g_mmvq_mma_launches{0};
 // else 0; per device
 int mmvq_mma_sms() {
     static std::atomic<int> known[64];   // 0 unknown, -1 no, else the SM count
+#if defined(__HIP_PLATFORM_AMD__)
+    // these kernels' bodies are sm_80+ (`__CUDA_ARCH__ >= 800`: cp.async, mma.sync) and compile to nothing under HIP, while the shim's
+    // cc 8.0 would pass every check below: a product sent here would leave its output unwritten
+    return 0;
+#endif
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return 0; }
     int v = known[dev].load(std::memory_order_acquire);
