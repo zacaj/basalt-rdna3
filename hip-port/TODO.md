@@ -29,8 +29,8 @@ Profile basis: 2048-token prefill of Qwen4-35B-A3B-IQ3_XXS, `--spec 2 --prefill 
 
 - [~] decode was 50-54 tok/s vs Strata's ~94 (no spec).  Found: HIP's `__byte_perm` is a ~15-op software loop, and the IQ4 table lookup
   (get_int_from_table_16) used it - `native_down_multi_kernel<23>` was 27% of GPU time.  Fixed in two places: the lookup now uses
-  `v_perm_b32` (iq_kernels_vecdot.cuh) and the shim redefines `__byte_perm` through `v_perm_b32` (cuda_runtime.h; selectors with a
-  nibble >= 8 keep the software form when constant).  Now 87.5 tok/s, bit-identical logits.  Remaining top (GPU 1.6 s / 128 tok):
+  `v_perm_b32` (iq_kernels_vecdot.cuh) and the shim redefines `__byte_perm` through `v_perm_b32` (cuda_runtime.h; exact for every selector - a nibble >= 8
+  (sign replicate) gets a fix-up after the perm, checked against the PTX semantics on 262M random inputs).  Now 87.5 tok/s, bit-identical logits.  Remaining top (GPU 1.6 s / 128 tok):
   [verify_attn now native WMMA (INT8 path; FP4 path still emulated): 100 -> 30 us, no scratch spill, decode 91.9 tok/s, logit drift 0.12 vs the
   emulated one on prompt c.]  Q6K mmvq multi 12% (31 us x 6283), native_small_q80 11% (15k launches), verify_attn 8% (115 us), hc8_down+up 13% (8.3k launches
   each), native_gu/down<18,21> 12%, bf16 mmvf 7%.  Launch count (~990 a token) is itself worth a look.
@@ -53,11 +53,29 @@ Profile basis: 2048-token prefill of Qwen4-35B-A3B-IQ3_XXS, `--spec 2 --prefill 
   drafting 1.5-2.7 ms/round (per-step graphs: HIP has no conditional graph nodes).  Not bitwise the same as drafting off (window shapes pick
   different kernels): mean |dlogit| 0.26 over 370 top-5 logits, one near-tie flip at token 79 (gap 0.02).
   Next: profile the draft path (emulated MMA in draft_attn_chunk, per-step graph launches), other prompts (code, structured output) for acceptance.
+- [x] MTP acceptance gap vs CUDA (found 2026-12-16): the same pack on the NAS 5060 Ti (CUDA) accepted 0.80 (code) / 0.59 (prose) of drafts, the
+  7900 XT 0.69 / 0.49.  Drafts made from the same context as a *prompt* were equal on both builds (first draft right 10/12 on each), but drafts
+  made in decode after a `T >= 2` window (T=2 any `a`, T=3 with a=1) were weak (p0 mean 0.39-0.61 vs 0.9) - AMD only.  Cause:
+  `native_q80_mma_kernel` (and the `_seg_`, IQ3_S and IQ4_XS MMA kernels) have bodies under `#if __CUDA_ARCH__ >= 800`, which hipcc never
+  defines, so they compile to nothing, while `mmvq_mma_sms()` read the shim's cc 8.0 and sent any Q8_0 product of >= 7 columns there: the
+  draft layer's `fc_hidden` / `fc_embedding` (4 columns a row, so any window of 2+ rows) left their outputs stale.  `mmvq_mma_sms()` now
+  returns 0 under HIP (iq_kernels_launch.cuh, native_mmvq_iq4xs_mma.cuh).  Greedy code: acceptance 0.754 -> 0.826, 2.03 -> 2.50 tokens a
+  round, 127 -> 147 tok/s.  LESSON: a kernel whose body is `__CUDA_ARCH__`-guarded compiles to an empty kernel here, with no trap; audit the
+  other `__CUDA_ARCH__ >= 800/900` bodies (dense_tc_*, mx_mma, nvfp4_grouped_mma, expert_tma, moe_fused_*) for a launcher the shim's cc lets
+  through.  `BASALT_DRAFT_TRACE=1` prints one `DT pos T a n tok:prob...` line a draft round (CUDA and AMD) - how this was found.
 
 - [ ] later: build the pack's MTP section from Strata's `mtp-Qwen4-35B-A3B-Q4_0.gguf` (blk.40, 4-bit experts) instead of basalt's Q2_0-from-BF16 and
   compare draft acceptance and decode speed.  Needs an importer to the `mtp.*` BF16 directory + manifest `tools/convert/mtp_fetch.py` writes
   (dequantize Q4_0, map blk.40.* / nextn.* names and check the layout against the HF tensors); the experts would still be requantized to Q2_0
   unless the converter learns a Q4_0 expert blob (the engine's `mtp/experts` layout is Q2_0 only).  Basalt's way (BF16 -> Q2_0) goes first.
+
+- [ ] `--max-context` costs decode speed even with `--kv-resident` (found 2026-12-16, MTP pack, `--spec 3`, sampled, 3 seeds): code on the NAS 5060 Ti
+  135 tok/s with no context flags, ~125 at max-context 300000, ~108-113 at 400000 (kv-resident 20480 or 32768 makes no difference in that range);
+  prose is unaffected.  `--max-context 400000` alone (no kv-resident) is worse: NAS 80 code, 7900 XT 110 code (-23%), 95 prose (-13%).  On the 7900 XT
+  with kv-resident the cost is ~2% (140 vs 143), so it is the same effect but much smaller there (more VRAM left for experts).  Suspect something
+  sized by max-context in VRAM (per-cell index / selection buffers) that takes room from the expert cache; find it and see if it can be trimmed
+  or kept on the host.  The user runs `max-running 2`, so a high max-context is needed.  Measure with hip-port/bench_mtp.py-style runs plus
+  `--max-context N` at 100k/200k/300k/400k, and check VRAM use and the expert-cache size the start-up prints.
 
 ## KV cache formats (later)
 
