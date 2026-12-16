@@ -93,7 +93,13 @@ __device__ __forceinline__ Cand warp_merge_tree(Cand (&c)[n]) {
 // reports lanes of warp 0 arriving apart.  The non-aligned form is defined for divergent lanes and orders memory
 // the same way.
 constexpr int kTailBarrier = 1;
+#if defined(__HIP_PLATFORM_AMD__)
+// no named barriers: the other warps have returned before the tail (`if (warp > 1) return`), and a finished wave no longer counts at a
+// workgroup barrier, so the two tail warps' __syncthreads is the 64-thread barrier
+__device__ __forceinline__ void tail_pair_sync() { __syncthreads(); }
+#else
 __device__ __forceinline__ void tail_pair_sync() { BASALT_PTX_ONLY(asm volatile("barrier.sync %0, 64;" ::"n"(kTailBarrier) : "memory")); }
+#endif
 
 struct TailShared {
     double e1[kSortSpan];                    // top_p's terms, then its quotients
