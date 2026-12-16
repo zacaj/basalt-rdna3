@@ -229,6 +229,28 @@ bool launch_split_d(const void* q, const QsaAttnPools& pools, const int32_t* ids
 template <bool Q8, bool GATE, bool BF>
 bool launch_attn(const void* q, const QsaAttnPools& pools, const UnionTile* tiles, int groups, int64_t n_q,
                  const QsaShapes& s, float* attn, const void* qf, uint16_t* o16, RowQ rq, cudaStream_t st) {
+#if defined(__HIP_PLATFORM_AMD__)
+    if constexpr (Q8) {
+        static const bool old_kernel = std::getenv("BASALT_UNION_EMU") != nullptr;   // the m16n8 emulation, for a comparison
+        if (!old_kernel) {
+            static std::atomic<bool> attr[64];
+            int dev = 0;
+            cudaGetDevice(&dev);
+            if (dev < 0 || dev >= 64) return false;
+            if (!attr[dev].load(std::memory_order_acquire)) {
+                if (cudaFuncSetAttribute(union_attn_kernel_wmma<GATE, BF>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                         (int) sizeof(UnionSmemW)) != cudaSuccess) {
+                    cudaGetLastError();
+                    return false;
+                }
+                attr[dev].store(true, std::memory_order_release);
+            }
+            union_attn_kernel_wmma<GATE, BF><<<dim3((unsigned) groups, (unsigned) s.n_head_kv), 256, (int) sizeof(UnionSmemW), st>>>(
+                q, pools, tiles, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq);
+            return true;
+        }
+    }
+#endif
     if (!union_attn_ready<Q8, GATE, BF>()) return false;
     const int bytes = (int) sizeof(UnionSmem<Q8>);
     union_attn_kernel<Q8, GATE, BF><<<dim3((unsigned) groups, (unsigned) s.n_head_kv), 512, bytes, st>>>(
