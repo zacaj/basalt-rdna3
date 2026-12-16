@@ -1,16 +1,15 @@
 # HIP / RDNA3 port - todo
 
 Profile basis: 2048-token prefill of Qwen4-35B-A3B-IQ3_XXS, `--spec 2 --prefill 512 --kv int8`, `rocprofv3 --kernel-trace --stats`
-(1145 ms GPU, 1546 tok/s after the WMMA ports).  Rule of thumb agreed: do everything worth 5%+ of prefill, then decode.
+(now ~927 ms GPU, ~1885 tok/s; was 5.3 s / 360 tok/s).  Rule of thumb agreed: do everything worth 5%+ of prefill, then decode.
 
 ## Prefill
 
-- [ ] `union_attn_kernel` (qsa_prompt_union_tile.cuh) - 130 ms, ~11%.  A warp per query, 8 heads as the 8 MMA columns, ~128 emulated
-  m16n8k16 MMAs per 64-key stage; the score / softmax / P-repack / PV register layouts are all NVIDIA m16n8, so swapping the MMA call
-  is not enough.  Plan: QK^T with A = Q (heads padded to 16 rows), B = K rows direct from LDS; P handed to PV through a small per-warp
-  LDS buffer (8 heads x 64 keys f16); V stored transposed in LDS by `expand()` so PV's B operand reads contiguous keys.  Q fragments
-  need ~128 VGPRs (16 k x 8) - watch for spills (or re-read Q from LDS and shrink the stage).  Will not be bit-identical (the
-  softmax-sum order changes); compare to CUDA with the same noise-floor method as the other ports.  LDS budget is 64 KiB.
+- [x] `union_attn_kernel_wmma` (qsa_prompt_union_tile.cuh, int8 pool, GATE/BF variants): 127 -> 37 ms (3172 -> 918 us a call), prefill
+  ~1885 tok/s, GPU 927 ms.  Native 16x16x16 F16 WMMA: QK^T with the decoded K tile as A and the resident queries as B, PV with V
+  decoded transposed; 32-key stages (queries stay in LDS).  `BASALT_UNION_EMU=1` selects the old kernel.  Not bit-identical (softmax
+  order): vs the old kernel on the 2048-token prompt mean|dlogit| 0.30, same top-1 on all 9 rows, and the 8 generated tokens match the
+  CUDA build.  Further: P goes through 32 shuffles a 32-key tile and scores through 16 - an LDS round trip may be cheaper.
 - [x] `gdn_chunk_kernel_wmma` (gdn_prompt.cu) - done: 112 ms -> 38 ms (BASALT_GDN_FMA=1 = the old FP32 kernel).  Further: a wave per
   16-column tile is serial over chunks (~313 us a call); splitting the keys over waves would add parallelism.
 - [ ] `mul_mat_q` (src/prefill/mmq) - ~440 ms, ~43% of prefill GPU; tuning so far: J=112 now runs two x-tiles a warp (-16..20% on that
