@@ -8,6 +8,7 @@ from serve.engine.errors import EngineDied, EngineStuck, GpuBusy
 from serve.config_edit import Conflict
 from serve.docs_api import INDEX as DOCS_INDEX, DocsError
 from serve.service_core import LOG_FIRST_LINES, LOG_MAX_LINES
+from serve.service_finish import engine_settings
 from serve.handler_body import BadBody
 from serve.security import may_save, on_this_machine, own_page
 
@@ -50,6 +51,12 @@ def page_routes(router, shared):
                      "is_sleeping": not svc.loaded(), "chat_template_caps": dict(svc.dialect.caps)}
             if getattr(svc.engine, "model_path", None):
                 props["model_path"] = svc.engine.model_path
+            info = getattr(svc.engine, "info", {}) or {}
+            # what a benchmark records, under llama.cpp's and Strata's keys: the drafter, its length, the KV format and
+            # the default temperature (the engine's own start-up report, as basalt_effective has them)
+            es = engine_settings(info)
+            props["launch"] = {"spec": es.get("drafting"), "draft_max": es.get("draft_max"), "kv_k": es.get("kv_k"),
+                               "kv_v": es.get("kv_v"), "lookup": es.get("lookup"), "temp": params.get("temperature")}
             build = router.build()
             version = build["version"] if build else None
             if version:

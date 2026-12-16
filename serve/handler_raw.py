@@ -175,6 +175,8 @@ class RawRoutes:
                                 "stop_reason": stop_hit}],
                    "usage": {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
                              "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}}
+            if d.get("effective"):
+                out["basalt_effective"] = d["effective"]
             return self._json(200, out)
         stream_gen = primed(pieces(), prompt_text)
         self._sse()
@@ -191,6 +193,8 @@ class RawRoutes:
                     last["choices"][0]["stop_reason"] = d.get("stop_sequence")
                     last["usage"] = {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
                                      "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}
+                    if d.get("effective"):
+                        last["basalt_effective"] = d["effective"]
                     self.wfile.write(b"data: " + json.dumps(last).encode() + b"\n\n")
                     self.wfile.write(b"data: [DONE]\n\n")
                 else:

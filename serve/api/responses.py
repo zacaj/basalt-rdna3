@@ -919,6 +919,8 @@ class Assembler:
             "total_tokens": prompt + n}
         if done.get("reasoning_wrap_up"):
             self.response["usage"]["output_tokens_details"]["reasoning_wrap_up"] = done["reasoning_wrap_up"]
+        if done.get("effective"):
+            self.response["basalt_effective"] = done["effective"]
         if length or unfinished:
             self.response["status"] = "incomplete"
             if length:

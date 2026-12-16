@@ -183,3 +183,16 @@ generated token.
 
 The model's GGUF metadata keys `general.sampling.temp`, `top_p`, `top_k`, `min_p`, `penalty_repeat` and `penalty_last_n` are the defaults of
 the matching fields. A bad value stops the start. The defaults in effect print on the model's line (`temp=1.0 top_p=0.95 ...`).
+
+## What a request ran with
+
+Every generation reply carries `basalt_effective`: on the finish chunk of a Chat Completions or Completions stream, on
+`message_delta`, on the Responses object, and at the top level of each non-streamed reply. It holds `sampling` (after the
+server's defaults, with the engine's value for a key neither set; `defaulted` lists the keys the server filled in),
+`max_tokens` and `max_tokens_requested`, `thinking`, `reasoning_effort`, `reasoning_budget` with `reasoning_budget_requested`
+and `reasoning_budget_source` (`request`, `server` or `answer_room`), `reasoning_tokens`, `answer_tokens`, `prompt_tokens`,
+`context`, `answer_room`, `fit_max_tokens`, and the engine's own `drafting`, `draft_max`, `lookup`, `kv_k` and `kv_v` (each
+left out when the engine does not report it).
+
+`/props` has the per-model part of it as `launch`: `spec` (the drafter), `draft_max`, `kv_k`, `kv_v`, `lookup` and `temp`
+(the default temperature).

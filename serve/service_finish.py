@@ -10,8 +10,64 @@ from serve.service_core import done_line, prompt_tokens_seen, request_timings
 _COUNTER_GROUPS = (("drafts_offered", "drafts_accepted"), ("hits", "lookups"), ("offloaded",), ("file_reads",))
 
 
+# what the engine samples with for a key the GEN line does not carry (src/program/serve/request_parse.cpp)
+ENGINE_SAMPLING = {"temperature": 0.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0, "repetition_penalty": 1.0,
+                   "frequency_penalty": 0.0, "presence_penalty": 0.0}
+# echoed only when set: the engine has no fixed value for them
+OPTIONAL_SAMPLING = ("penalty_last_n", "seed", "thinking_temperature")
+
+
+def engine_settings(info: dict) -> dict:
+    """drafting, draft_max, lookup, kv_k and kv_v from the engine's own INFO words; what it does not say is left out."""
+    out = {}
+    spec = info.get("spec")
+    if isinstance(spec, int):
+        if spec < 2:                                    # windows of one row: no speculation
+            out["drafting"] = "off"
+        else:
+            out["draft_max"] = str(spec - 1)            # a window is the last accepted token plus spec-1 drafts
+            if info.get("drafter") not in (None, "", "none"):
+                out["drafting"] = str(info["drafter"])
+    if isinstance(info.get("lookup"), int):
+        out["lookup"] = info["lookup"]
+    if info.get("kv"):                                  # one format names both halves (k8v4: int8 K, 4-bit V)
+        out["kv_k"] = out["kv_v"] = str(info["kv"])
+    return out
+
+
 class ServiceFinish:
     """Service's request accounting: what a request writes to the status, the totals, the history and the log."""
+
+    def effective_settings(self, req, sampling, *, max_new, prompt_tokens, completion_tokens, thinking,
+                           reasoning_tokens=0, budget_asked=None, budget_armed=None) -> dict:
+        """`basalt_effective`: what a request ran with. `req` is what the client sent, `sampling` the same with the
+        server's defaults merged in."""
+        req, s = req or {}, sampling or {}
+        used = {k: default if s.get(k) is None else s[k] for k, default in ENGINE_SAMPLING.items()}
+        used.update({k: s[k] for k in OPTIONAL_SAMPLING if s.get(k) is not None})
+        asked_cap = next((req[k] for k in ("max_completion_tokens", "max_tokens", "max_output_tokens")
+                          if req.get(k) is not None), None)
+        if not budget_armed:
+            source = None
+        elif budget_armed != budget_asked:
+            source = "answer_room"
+        else:
+            source = "request" if self.reasoning_budget(req, use_default=False) else "server"
+        effort = getattr(self.request_ctx, "effort", None)
+        out = {"sampling": used, "max_tokens": max_new, "max_tokens_requested": asked_cap,
+               "thinking": bool(thinking), "reasoning_budget": budget_armed or None,
+               "reasoning_budget_requested": budget_asked, "reasoning_budget_source": source,
+               "reasoning_effort": "none" if not thinking else effort if effort is not None else "model default",
+               "reasoning_tokens": reasoning_tokens, "answer_tokens": completion_tokens - reasoning_tokens,
+               "prompt_tokens": prompt_tokens,
+               "context": self.engine.max_context or getattr(self.engine, "known_ctx", 0),
+               "answer_room": self.answer_room, "fit_max_tokens": self.fit_max_tokens,
+               **engine_settings(getattr(self.engine, "info", None) or {})}
+        defaulted = sorted(k for k in self.sampling_defaults
+                           if (k in ENGINE_SAMPLING or k in OPTIONAL_SAMPLING) and req.get(k) is None and s.get(k) is not None)
+        if defaulted:
+            out["defaulted"] = defaulted
+        return out
 
     def _start_request(self, st, rate, par, wait_key, path, ids, max_new) -> None:
         """The request leaves the queue and the engine starts reading its prompt."""
