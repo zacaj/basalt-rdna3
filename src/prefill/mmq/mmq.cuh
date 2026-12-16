@@ -11,6 +11,9 @@
 #include <cstdint>
 #include "basalt/log.hpp"
 
+#ifndef BASALT_MMQ_ABLATE
+#define BASALT_MMQ_ABLATE 0   // timing probes: 1 skips the products, 2 skips the weight tile loads
+#endif
 #define MMQ_ITER_K             256
 #define MMQ_NWARPS               8
 
@@ -199,6 +202,20 @@ static constexpr __host__ int ggml_cuda_mmq_get_nbytes_shared_x(const ggml_cuda_
     return config.I * ggml_cuda_mmq_get_sram_stride(config.sram_layout) * 4;
 }
 
+// The direct WMMA tiles' x-tiles a warp takes at once: two (16 rows each) whenever the tokens allow a pair of 16-token tiles.  On RDNA3 a
+// J that is 16 past a multiple of 32 (48, 80, 112) takes two too, the pair's second token tile idle in the last step: the warp
+// that has it reads each activation fragment once for both x-tiles.
+template <int J>
+static constexpr __host__ __device__ int mmq_direct_ntx() {
+#if defined(__GFX11__)
+    return (J >= 32 && (J % 32 == 0 || J == 112)) ? 2 : 1;   // 80 and 48 measured slower with an idle token tile
+#else
+    return (J >= 32 && J % 32 == 0) ? 2 : 1;
+#endif
+}
+// the accumulators a thread of the direct path keeps: the most any warp takes (a warp's token tiles round up to a pair)
+template <int J>
+static constexpr __host__ __device__ int mmq_direct_sum_size() { return mmq_direct_ntx<J>() == 2 ? ((J + 31) / 32) * 16 : J / 2; }
 #include "mmq_load_tiles.cuh"
 #include "mmq_vec_dot.cuh"
 
@@ -257,7 +274,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_wmma_gfx12(
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int l16  = lane & 15;
     const int hi   = lane >> 4;
-    constexpr int ntx = (J >= 32 && J % 32 == 0) ? 2 : 1;
+    constexpr int ntx = mmq_direct_ntx<J>();
     const int wx = static_cast<int>(threadIdx.y) / ntx;
     const int wy = static_cast<int>(threadIdx.y) % ntx;
     const int i0 = wx * (ntx * 16);
@@ -265,6 +282,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_wmma_gfx12(
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += ntx * 16) {
         const int j_col = j0 + wy * 16;
+        if (j_col >= J) continue;
 #pragma unroll
         for (int n = 0; n < ntx; ++n) {
             const int i = i0 + n * 16 + l16;
@@ -559,12 +577,19 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr int ITER_K          = ggml_cuda_mmq_get_K_vram(type, J, fallback);
     constexpr int blocks_per_iter = ITER_K / qk;
 
-    float sum[J*I / (nwarps*warp_size)] = {0.0f};
+#if defined(__HIP_PLATFORM_AMD__)
+    constexpr int n_sum = (J % 16 == 0 && kMmqDirectWmma) ? mmq_direct_sum_size<J>() : J*I / (nwarps*warp_size);
+#else
+    constexpr int n_sum = J*I / (nwarps*warp_size);
+#endif
+    float sum[n_sum] = {0.0f};
 
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
+#if BASALT_MMQ_ABLATE != 2
         load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
+#endif
         {
             const int * by0 = y + (offset_y + ncols_y * (kb0 * qk / ne_block) * sz);
 #pragma unroll
@@ -577,7 +602,9 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
         __syncthreads();
 
+#if BASALT_MMQ_ABLATE != 1
         vec_dot(tile_x, tile_y, sum, 0);
+#endif
 
         __syncthreads();
 
@@ -593,7 +620,9 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
         __syncthreads();
 
+#if BASALT_MMQ_ABLATE != 1
         vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
+#endif
 
         __syncthreads();
     }
