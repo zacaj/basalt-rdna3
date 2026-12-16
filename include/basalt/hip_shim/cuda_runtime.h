@@ -573,3 +573,15 @@ inline hipError_t cudaDeviceGetAttribute(int* value, hipDeviceAttribute_t attr, 
     return e;
 }
 #endif
+
+// HIP's __byte_perm is a software loop (~15 scalar ops a call).  v_perm_b32 does it in one instruction with a byte selector (0..7)
+// per output byte where PTX's prmt has a nibble: {x, y} are the bytes 0..3, 4..7 in both.  The sign-replicate bit of a nibble
+// (8..15) has no direct form: a selector that is a constant with such a bit keeps the software version.
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIPCC__)
+__device__ __forceinline__ unsigned int basalt_byte_perm_sw(unsigned int x, unsigned int y, unsigned int s) { return __byte_perm(x, y, s); }
+__device__ __forceinline__ unsigned int basalt_byte_perm(unsigned int x, unsigned int y, unsigned int s) {
+    const unsigned int sel = (s & 0x7u) | ((s & 0x70u) << 4) | ((s & 0x700u) << 8) | ((s & 0x7000u) << 12);
+    return __builtin_amdgcn_perm(y, x, sel);
+}
+#define __byte_perm(x, y, s) (__builtin_constant_p(s) && (((unsigned) (s)) & 0x8888u) ? basalt_byte_perm_sw(x, y, s) : basalt_byte_perm(x, y, s))
+#endif
