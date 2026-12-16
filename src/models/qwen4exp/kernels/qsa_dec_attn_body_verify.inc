@@ -54,6 +54,20 @@ __device__ __forceinline__ void nv4_expand_block(const unsigned char* row, int b
             *reinterpret_cast<uint4*>(out + h * 16 + c * 8) = make_uint4(v[h][4 * c], v[h][4 * c + 1], v[h][4 * c + 2], v[h][4 * c + 3]);
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+// RDNA3: the INT8 path's two products run on native 16 x 16 x 16 F16 WMMA (the emulated m16n8k16 costs ~24 shuffles an MMA): K . Q^T with the
+// expanded K tile as A and the query heads (8 of the 16 columns, the rest repeats) as B, V^T . P with V stored TRANSPOSED in the tile's
+// space (the tile is 32 x 264 halves, V^T 256 x 32: its 16-byte pieces swizzled by (dim >> 1) & 3 so eight lanes' reads miss each other).
+// The D layout (lane = column, register i = row 2 i + (lane >> 4)) is the softmax's too: a lane owns one head and eight of a tile's 16 entries.
+constexpr bool kVNative = true;
+using vw_v16 = _Float16 __attribute__((ext_vector_type(16)));
+using vw_f8 = float __attribute__((ext_vector_type(8)));
+__device__ __forceinline__ int vt_at(int dim, int key) { return dim * VT + ((((key >> 3) ^ ((dim >> 1) & 3))) << 3) + (key & 7); }
+static_assert(HD * VT <= VT * VROW, "V^T fits in the tile");
+#else
+constexpr bool kVNative = false;
+#endif
+
 // STG tiles' INT8 codes in flight, one fp16 tile (K, then V)
 template <int STG> struct VSmem {
     alignas(16) int8_t kc[STG][VT][HD];
@@ -62,6 +76,9 @@ template <int STG> struct VSmem {
     alignas(16) uint16_t vs[STG][VT][NSC];
     alignas(16) __half tile[VT][VROW];
     int row[VSPAN];                  // pool row of each entry of the span, -1 masked
+#if defined(__HIP_PLATFORM_AMD__)
+    alignas(16) __half qs[2][G][VROW];   // the packet's query heads as fp16 (B operands)
+#endif
 };
 // NVFP4: STG tiles' raw rows in flight (NV4_SROW apart), one fp16 tile. The smaller staging leaves room for one more
 // block on an SM than the INT8 layout does.
@@ -173,7 +190,8 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
         const int n_ids = __ldg(a.steps + (size_t) row * kStepCount + kStepWidth);
         // the query heads as the B operand (dimensions x heads), fp16
         uint32_t qf[HD / 16][2];
-        {
+        constexpr bool NATIVE = kVNative && !FP4;
+        if constexpr (!NATIVE) {
             const float* q = a.q + ((size_t) row * (a.n_kv_heads * G) + kvh * G + gid) * HD + 2 * lid;
 #pragma unroll
             for (int k = 0; k < HD / 16; ++k) {
@@ -182,6 +200,21 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
                 qf[k][0] = pack_h2(x0.x, x0.y);
                 qf[k][1] = pack_h2(x1.x, x1.y);
             }
+        }
+        if constexpr (NATIVE) {
+#if defined(__HIP_PLATFORM_AMD__)
+            static_assert(RP <= 2, "verify_attn: query rows in shared memory");
+            for (int j = t; j < RP * G * (HD / 8); j += NT) {
+                const int gg = j / (G * (HD / 8)), hh = (j / (HD / 8)) % G, d8 = (j % (HD / 8)) * 8;
+                uint4 v = make_uint4(0, 0, 0, 0);
+                if (gg < nr) {
+                    const float4* src = reinterpret_cast<const float4*>(a.q + ((size_t) (r0 + gg) * (a.n_kv_heads * G) + kvh * G + hh) * HD + d8);
+                    const float4 x = __ldg(src), y = __ldg(src + 1);
+                    v = make_uint4(pack_h2(x.x, x.y), pack_h2(x.z, x.w), pack_h2(y.x, y.y), pack_h2(y.z, y.w));
+                }
+                *reinterpret_cast<uint4*>(&sm.qs[gg][hh][d8]) = v;
+            }
+#endif
         }
         for (int j = t; j < ntiles * VT; j += NT) {
             const int e = e0 + j;
@@ -236,8 +269,22 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
                 for (int j = t; j < VT * (HD / 8); j += NT) {
                     const int c = j / (HD / 8), o = j % (HD / 8);
                     const uint2 packed = *reinterpret_cast<const uint2*>(&src[c][o * 8]);
-                    *reinterpret_cast<uint4*>(&sm.tile[c][o * 8]) =
-                        v_expand8(packed, __ushort_as_half(sc[c][o * 8 / KV_Q8_GROUP]));
+                    const uint4 ex = v_expand8(packed, __ushort_as_half(sc[c][o * 8 / KV_Q8_GROUP]));
+                    if constexpr (NATIVE) {
+                        if (!key) {   // V transposed: [dim][entry]
+#if defined(__HIP_PLATFORM_AMD__)
+                            uint16_t* vt = reinterpret_cast<uint16_t*>(&sm.tile[0][0]);
+                            const unsigned wv[4] = {ex.x, ex.y, ex.z, ex.w};
+#pragma unroll
+                            for (int q2 = 0; q2 < 4; ++q2) {
+                                vt[vt_at(o * 8 + 2 * q2, c)] = (uint16_t) (wv[q2] & 0xffffu);
+                                vt[vt_at(o * 8 + 2 * q2 + 1, c)] = (uint16_t) (wv[q2] >> 16);
+                            }
+#endif
+                            continue;
+                        }
+                    }
+                    *reinterpret_cast<uint4*>(&sm.tile[c][o * 8]) = ex;
                 }
             }
         };
@@ -247,6 +294,16 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
 #pragma unroll
         for (int n = 0; n < HD / 16; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
         float m_run[2] = {NEG, NEG}, l_run[2] = {0.0f, 0.0f};   // heads 2 lid and 2 lid + 1, log2 domain
+#if defined(__HIP_PLATFORM_AMD__)
+        vw_f8 accn[HD / 16];   // native path: dims (16 n + 2 i + hi) x this lane's head
+        if constexpr (NATIVE) {
+#pragma unroll
+            for (int n = 0; n < HD / 16; ++n) accn[n] = vw_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        }
+        float m_n = NEG, l_n = 0.0f;
+        uint32_t pbw[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        float aln = 1.0f;
+#endif
         __syncthreads();   // the span's rows
         // commit groups K0 V0 K1 V1 ...: tile j's K is group 2 j, its V group 2 j + 1
         const int pro = min(STG, ntiles);
@@ -270,6 +327,52 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
             }
             uint32_t pb[2] = {0u, 0u};
             float al[2] = {1.0f, 1.0f};
+            if constexpr (NATIVE) {
+#if defined(__GFX11__)
+                if (live) {
+                    const int hq = lane & 7, hi = lane >> 4;
+                    vw_f8 sd = vw_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                    const __half* qrow = &sm.qs[g][hq][0];
+                    const __half* krow = &sm.tile[w * 16 + (lane & 15)][0];
+#pragma unroll
+                    for (int k = 0; k < HD / 16; ++k) {
+                        const int4 ka[2] = {*reinterpret_cast<const int4*>(krow + k * 16), *reinterpret_cast<const int4*>(krow + k * 16 + 8)};
+                        const int4 qb[2] = {*reinterpret_cast<const int4*>(qrow + k * 16), *reinterpret_cast<const int4*>(qrow + k * 16 + 8)};
+                        sd = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(__builtin_bit_cast(vw_v16, ka), __builtin_bit_cast(vw_v16, qb), sd);
+                    }
+                    float x[8];
+                    float mx = NEG;
+#pragma unroll
+                    for (int ii = 0; ii < 8; ++ii) {
+                        const int et = i * VT + w * 16 + 2 * ii + hi;
+                        const bool v = e0 + et < n_ids && sm.row[et] >= 0;
+                        x[ii] = v ? sd[ii] * SL2 : NEG;
+                        mx = fmaxf(mx, x[ii]);
+                    }
+                    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 16));
+                    const float mn = fmaxf(m_n, mx);
+                    const float b = mn == NEG ? 0.0f : mn;
+                    aln = mn == NEG ? 1.0f : v_ex2(m_n - mn);
+                    m_n = mn;
+                    float ls = 0.0f;
+                    uint32_t own[4], oth[4];
+#pragma unroll
+                    for (int j2 = 0; j2 < 4; ++j2) {
+                        const float p0 = v_ex2(x[2 * j2] - b), p1 = v_ex2(x[2 * j2 + 1] - b);
+                        ls += p0 + p1;
+                        own[j2] = pack_h2(p0, p1);
+                    }
+                    l_n = fmaf(l_n, aln, ls);
+#pragma unroll
+                    for (int j2 = 0; j2 < 4; ++j2) oth[j2] = __shfl_xor_sync(0xffffffffu, own[j2], 16);
+#pragma unroll
+                    for (int ii = 0; ii < 8; ++ii) {   // keys 2 ii (the hi = 0 lane's) and 2 ii + 1 (hi = 1's)
+                        const uint32_t oh = (own[ii >> 1] >> (16 * (ii & 1))) & 0xffffu, th = (oth[ii >> 1] >> (16 * (ii & 1))) & 0xffffu;
+                        pbw[ii] = hi ? (th | (oh << 16)) : (oh | (th << 16));
+                    }
+                }
+#endif
+            } else
             if (live) {
                 // four independent accumulators over the dimensions (k mod 4), added pairwise
                 float sq[4][4] = {};
@@ -319,6 +422,24 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
                 stage(i + STG, false);
                 cp_async_commit();
             }
+            if constexpr (NATIVE) {
+#if defined(__GFX11__)
+                if (live) {
+                    const int4 pb2[2] = {make_int4((int) pbw[0], (int) pbw[1], (int) pbw[2], (int) pbw[3]),
+                                         make_int4((int) pbw[4], (int) pbw[5], (int) pbw[6], (int) pbw[7])};
+                    const uint16_t* vt = reinterpret_cast<const uint16_t*>(&sm.tile[0][0]);
+#pragma unroll
+                    for (int n = 0; n < HD / 16; ++n) {
+                        const int r = n * 16 + (lane & 15), f = (r >> 1) & 3;
+                        const int4 va[2] = {*reinterpret_cast<const int4*>(vt + r * VT + (((2 * w) ^ f) << 3)),
+                                            *reinterpret_cast<const int4*>(vt + r * VT + (((2 * w + 1) ^ f) << 3))};
+#pragma unroll
+                        for (int q2 = 0; q2 < 8; ++q2) accn[n][q2] *= aln;
+                        accn[n] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(__builtin_bit_cast(vw_v16, va), __builtin_bit_cast(vw_v16, pb2), accn[n]);
+                    }
+                }
+#endif
+            } else
             if (live) {
 #pragma unroll
                 for (int n = 0; n < HD / 16; ++n) {
@@ -331,6 +452,42 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
                     mma_16816(acc[n], af, pb[0], pb[1]);
                 }
             }
+        }
+        if constexpr (NATIVE) {
+#if defined(__GFX11__)
+            const int hq = lane & 7, hi = lane >> 4;
+            const float ln = l_n + __shfl_xor_sync(0xffffffffu, l_n, 16);
+            VCombine<RP>& cbn = *reinterpret_cast<VCombine<RP>*>(smem_raw);
+            __syncthreads();   // every tile read
+            if (live && w == 1) {
+                if ((lane & 15) < 8) {
+#pragma unroll
+                    for (int n = 0; n < HD / 16; ++n)
+#pragma unroll
+                        for (int q2 = 0; q2 < 8; ++q2) cbn.acc[g][hq][16 * n + 2 * q2 + hi] = accn[n][q2];
+                }
+                if (lane < 8) { cbn.m[g][hq] = m_n; cbn.l[g][hq] = ln; }
+            }
+            __syncthreads();
+            if (!live || w != 0) return;
+            const float m1 = cbn.m[g][hq], l1 = cbn.l[g][hq];
+            const float mc = fmaxf(m_n, m1);
+            const float w0 = ln > 0.0f ? v_ex2(m_n - mc) : 0.0f, w1 = l1 > 0.0f ? v_ex2(m1 - mc) : 0.0f;
+            const float lt = fmaf(l1, w1, ln * w0);
+            float* part_acc = a.scratch + (size_t) row * (size_t) a.stride;
+            float* part_m = part_acc + (size_t) a.n_chunks * a.n_kv_heads * G * HD;
+            float* part_l = part_m + (size_t) a.n_chunks * a.n_kv_heads * G;
+            const int slot = kvh * a.n_chunks + span;
+            float* pa = part_acc + (size_t) slot * G * HD;
+            if ((lane & 15) < 8) {
+#pragma unroll
+                for (int n = 0; n < HD / 16; ++n)
+#pragma unroll
+                    for (int q2 = 0; q2 < 8; ++q2) pa[hq * HD + 16 * n + 2 * q2 + hi] = fmaf(cbn.acc[g][hq][16 * n + 2 * q2 + hi], w1, accn[n][q2] * w0);
+            }
+            if (lane < 8) { part_m[slot * G + hq] = mc; part_l[slot * G + hq] = lt; }
+#endif
+            return;
         }
 #pragma unroll
         for (int o = 4; o <= 16; o <<= 1) {
