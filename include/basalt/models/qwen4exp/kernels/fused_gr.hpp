@@ -36,6 +36,7 @@ struct FusedGrArgs {
     float* rs = nullptr;               ///< workspace, hc floats
     float* inject_out = nullptr;       ///< hc floats (when w_inject)
     float* mixed = nullptr;            ///< n_embd
+    void* xq = nullptr;                ///< q8_1 rows of `mixed` (n_embd / 32 blocks), written by the 8-bit read on AMD when hc8_gr_q8_ok(); else untouched
 };
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);
@@ -56,6 +57,8 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
 /// Up to kHc8MaxT tokens in one call: tiles of 8 tokens side by side.
 constexpr int kHc8MaxT = 64;
 bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t hc, void* stream);
+/// Whether hc8_gr_read_multi would take these arguments AND write their `xq` (the q8_1 rows of `mixed`, bitwise native_quantize_q8_1's): AMD only.
+bool hc8_gr_q8_ok(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t hc);
 /// The multi read's variants, all computing every output with the plain read's operations in its order, so bitwise
 /// the plain read's and the single-token read's: plain (the norm one block per token, the down projection on 41 blocks), split (the norm
 /// one block per token and stream, then the plain down projection) and staged (split's norm, and the down

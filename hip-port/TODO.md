@@ -83,6 +83,26 @@ Profile basis: 2048-token prefill of Qwen4-35B-A3B-IQ3_XXS, `--spec 2 --prefill 
   very stable.  Strata no-spec, same card: 94 code / 88 prose.  So basalt plain decode is AHEAD of Strata (+7% code, +14% prose), and the per-kernel gaps (MoE gate/up,
   bf16, hc8, Q8_0) are not showing in the end-to-end number.  The MTP pack with spec 0 (drafter loaded, unused) is slower and noisy: code ~100 but prose 68-100;
   its cost (drafter memory / expert cache?) is a todo.  bench_mtp.py "off" rows serve the plain pack (`--off-pack`).  The kernel changes of today stand (bit-identical).
+- [x] SERVED plain decode profile (2026-12-16; plain pack, spec 0, rocprofv3 on the engine via a wrapper passed as `python -m serve.server --engine-bin WRAP --config ...`, then SIGINT the
+  server so the trace flushes; 1200 decode tokens): 1120 launches / 10.5 ms of kernel time a token (profiled; 84 tok/s profiled vs 101 unprofiled).  By duration: <4 us 399
+  launches 0.84 ms, 4-10 us 307 launches 2.1 ms, 10-30 us 336 launches 4.3 ms, >=30 us 78 launches 3.3 ms.  Top kernels: native_q6_k_mmvq 1.93 ms (61/token; the 8192-row
+  launches 27 us ~60% of bandwidth, LM head 664 us ~78%), native_small_q80 1.67 ms (150/token), hc8_up 0.85, hc8_down 0.63, gu<18> 0.45 + gu<21>/<23> 0.32, bf16 mmvf 0.73,
+  down 0.55, verify_attn 0.32, route_plan1 0.23.  Steady 60 ms window: kernels merge to 72% busy (28% idle, part of it profiler gaps), 6.3 ms of 49.5 ms summed kernel time is
+  overlap between queues.  The "tail" kernels (gdn_commit_layers_dyn 204 us, gdn_commit_finish 198 us) are ~100% overlapped by main-stream work (their own queue): FREE.  The one
+  real tail cost is `wait_flag_ge_kernel` ~225 us/token, ~196 us of it not overlapped = the GPU spinning on the host flag between tokens (logits -> CPU sampler -> next token):
+  ~2%.  Candidates: GPU-side sampling (remove the round trip), fusing the ~150 quantize_q8_1 launches a token (~0.3 ms + their gaps), small_q80, route_plan/combine/sigmoid_scale.
+  Q6_K with 2 / 4 rows a block: bit-identical, 98.9-99.4 vs 100.5-100.7 tok/s (no gain, reverted).
+  The per-token flag wait is NOT sampling (basalt samples on the GPU: sampler_greedy/sort/split/wide + Philox; the sort sampler was ported to AMD in 763b942d7) and NOT the n-gram (PLE)
+  rows: served A/B (6 runs each, interleaved twice) `ple-io ram` 101.2 vs `direct` 101.1 tok/s, `exp: "ple_dev=1"` (device gather; the served config accepts `"exp"`) 101.5 / 101.3 vs 101.0 / 101.1 =
+  noise.  One wait a token, not one per MoE layer, so not the CPU expert pool; probably the inter-graph hand-off (record_inputs.cpp:93, `m_flag_ + 12`).  ~2%, left alone.
+- [x] quantize_q8_1 fusion into hc8_up (2026-12-16), no gain on the 7900 XT, KEPT behind `--exp hc8_q8=1` (served config: `"exp": "hc8_q8=1"`; default off; AMD only, `hc8_gr_q8_ok`; try it on other cards): hc8_up with 32 columns / 1024 threads a CTA so a whole q8_1 block of `mixed` is in one CTA (smem transpose, one warp a
+  token quantizes), flag `FusedGrArgs.xq`, `hc8_gr_q8_ok()`, recorder skips the quantize after the half-0 read (40 of the ~112 quantize launches a token).  Bit-identical (row hashes),
+  but served plain decode 100.6-100.8 code / 100.0-100.8 prose vs 101.2 / 100.5 before: hc8_up got ~1.3 us slower (15.4 vs 14.1 in 2-token windows), which cancels the 1.6 us launch.
+  Lesson: removing a launch is worth ~its kernel time on the GPU (~1.5 us), NOT an extra 2-3 us of "gap"; fusing the other tiny kernels (route_plan 5.7 us, combine 2.4, sigmoid_scale 3.3,
+  quantize 1.4-2.1) can pay at most ~their own time, ~1-2% in total, so it is not worth the plumbing unless the fused kernel is also faster.
+  Useful side result: on AMD, `q8_1_fm.cuh`'s `fm_div` is a plain IEEE division, which differs from native_quantize_q8_1 (built with -ffast-math) in 8 of 524,288 random blocks; the bits of
+  the fast-math build are `d = amax * (1/127)`, `q = round(xi * __builtin_amdgcn_rcpf(d))` (0 differences over 16.7M values, test in the 2026-12-16 session scratchpad q8t/).  Anyone using
+  q8_1_store_fm on AMD to match native_quantize (gemma4 glue, deepseek41, qwen4exp qsa_dec_attn) gets 1-in-65k-block mismatches.
 - [ ] MoE gate/up (still ~32 us a launch, Strata's fused ~20 us): port Strata's `native_gu_fused_kernel` (EXP_MODE 8 on gfx11: gate/up + SwiGLU + q8_1
   requantization in ONE launch, the group's activations and codebook grid in LDS; iq_kernels.cu in Strata/engine/src/kernels/cuda, comment "dflash2-kern")
   and stage the IQ3_S / IQ3_XXS codebooks for the down kernel too.  That also removes 2 of the 4 small launches around each MoE layer.

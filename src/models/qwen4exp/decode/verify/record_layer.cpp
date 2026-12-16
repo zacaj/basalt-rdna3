@@ -117,7 +117,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         }
         pending = false;
     }
-    auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
+    // want_q8: the q8_1 rows of `mixed` come from the read itself when `--exp hc8_q8=1` and the 8-bit read can write them (AMD); returns whether they did
+    auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out, bool want_q8 = false) -> bool {
         std::vector<FusedGrArgs> fa((size_t) std::max(T, 1));   // a window may be wider than one read's tile
         for (int t = 0; t < T; ++t) {
             FusedGrArgs& a = fa[t];
@@ -128,8 +129,13 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             a.eps = EPS; a.lo = v_.lo_ + t * g.hc_lr; a.rs = v_.rs_ + t * HC;
             a.inject_out = inj_out + t * HC; a.mixed = v_.mixed_ + t * N;
         }
+        // off by default: bit-identical but no faster on the 7900 XT (hc8_up gets ~1.3 us slower, the quantize launch it removes cost ~1.6 us)
+        static const bool hc8_q8 = basalt::core::exp_flag("hc8_q8", 0) != 0;
+        const bool q8 = hc8_q8 && want_q8 && !v_.prof_on_ && hc8_gr_q8_ok(fa.data(), n, N, HC);
+        if (q8) for (int t = 0; t < n; ++t) fa[t].xq = v_.xq_ + (size_t) t * (N / 32) * 36;   // a q8_1 block: half2 ds + 32 codes
         fused_gr_read_multi(fa.data(), n, v_.xn_, cs, v_.prof_on_ ? v_.prof_ : nullptr,
                             (int) (l * kProfPer + (half == 0 ? 27 : 30)));
+        return q8;
     };
     auto hc_args = [&](int half, bool apply, float* inj_prev, float* inj_out) {
         HcFusedArgs h;
@@ -151,6 +157,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         return h;
     };
     const bool read_q8 = dec_hc && hc_fused_q8_rows_ok();
+    bool gr_q8 = false;   // the 8-bit gr read wrote mixed's q8_1 rows (AMD, --exp hc8_q8=1): the quantize after it is skipped
     const WeightRef* w_router = v.get("ffn_gate_inp.weight");
     const bool router_multi = w_router != nullptr && native_router_supported(NE, K);
     const bool router_hc = router_multi && NE == 512 && K == 10;   // the fused hc read's router is built for 512 experts, 10 picks
@@ -235,7 +242,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             }
             hc_fused_read(h, cs);
         } else {
-            gr_read_group(0, pending, v_.inj2_, v_.inj_);
+            gr_q8 = gr_read_group(0, pending, v_.inj2_, v_.inj_, true);
         }
     }
     stamp(l, 1);
@@ -277,9 +284,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         if (mid_ok) {
             // the middle ran in the mid chain
         } else if (!is_qsa_layer(g, l)) {
-            if (!gdn(l, v, read_q8, gs_split)) return false;
+            if (!gdn(l, v, read_q8 || gr_q8, gs_split)) return false;
         } else {
-            if (!qsa(l, v, read_q8)) return false;
+            if (!qsa(l, v, read_q8 || gr_q8)) return false;
         }
     } catch (const std::exception& e) {
         err = "verify layer " + std::to_string(l) + ": " + e.what();

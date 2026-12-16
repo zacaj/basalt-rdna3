@@ -9,6 +9,8 @@
 // Every token's values come from the same operations in the same order whatever the token count.
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
+#include "basalt/kernels/q8_1_fm.cuh"
 
 #include <cooperative_groups.h>
 #include <cuda_fp16.h>
@@ -29,6 +31,7 @@ constexpr int G8 = 32;
 constexpr int DOWN_ROWS = 4;      // rows per cluster (even)
 constexpr int DOWN_THREADS = 256;   // two halves of one stream's columns
 constexpr int UP_THREADS = 256;
+constexpr int UP_THREADS_Q8 = 1024;   // 32 columns a CTA: a whole q8_1 block of `mixed` per token (AMD, xq requested)
 
 struct Hc8Gr {
     const float* R[MT];
@@ -39,6 +42,7 @@ struct Hc8Gr {
     float* rs[MT];
     float* inj_out[MT];
     float* mixed[MT];
+    basalt::kernels::Q81Fm* xq[MT];   // q8_1 rows of mixed (AMD, up kernel with Q8)
     const float* w_norm;
     const int8_t* qd;
     const uint16_t* sd;
@@ -308,14 +312,39 @@ __global__ void __cluster_dims__(MAX_HC, 1, 1) __launch_bounds__(DOWN_BLOCK) hc8
 __device__ __forceinline__ uint32_t pick4(const uint4& w, int j) {
     return j == 0 ? w.x : j == 1 ? w.y : j == 2 ? w.z : w.w;
 }
-template <int TT>
+// native_quantize_q8_1's 32-value block (its file is built with -ffast-math: reciprocal multiplies, not IEEE divisions) from a warp
+// that holds the block's values; checked bit-for-bit against a fast-math build on 16.7M values.  AMD only.
+__device__ __forceinline__ void hc8_q8_store(float xi, basalt::kernels::Q81Fm* y, int lane) {
+#if defined(__HIP_PLATFORM_AMD__)
+    float amax = fabsf(xi), sum = xi;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    const float d = basalt::kernels::q8_1_finite(amax * (1.0f / 127.0f));
+    int8_t q = 0;
+    if (amax != 0.0f) {
+        const float r = roundf(xi * __builtin_amdgcn_rcpf(d));
+        q = (int8_t) (r > 127.0f ? 127.0f : r < -127.0f ? -127.0f : r);
+    }
+    y->qs[lane] = q;
+    if (lane == 0) y->ds = basalt::kernels::q8_1_ds(d, sum);
+#else
+    (void) xi; (void) y; (void) lane;
+    __trap();
+#endif
+}
+
+template <int TT, bool Q8>
 __device__ void hc8_up(const Hc8Gr& p, int blk) {
+    constexpr int NTH = Q8 ? UP_THREADS_Q8 : UP_THREADS;
+    __shared__ float smx[Q8 ? TT * 32 : 1];
     constexpr int MAXCH = MAX_HC * MAX_LR / 16 / 32;   // chunks per lane at most
     constexpr int P = pow2_at_least(MAX_HC * TT);
     __shared__ __align__(16) float slo[TT * MAX_LR];
     const int lr = p.lr, U = lr / 16, nch = p.hc * U;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int d = blk * (UP_THREADS / 32) + warp;
+    const int d = blk * (NTH / 32) + warp;
     uint4 w[MAXCH];
     float sc[MAXCH];
     float xr[MAX_HC], xb = 0.0f, xw[MAX_HC], xs[MAX_HC];   // lane t: token t's R, bo, w_norm and rs for this column
@@ -407,13 +436,36 @@ __device__ void hc8_up(const Hc8Gr& p, int blk) {
         float* mixed = p.mixed[t0];
 #pragma unroll
         for (int tt = 1; tt < TT; ++tt) if (tt == t) mixed = p.mixed[t0 + tt];
-        mixed[d] = m / (float) p.hc;
+        const float mv = m / (float) p.hc;
+        mixed[d] = mv;
+        if constexpr (Q8) smx[t * 32 + warp] = mv;
+    }
+    if constexpr (Q8) {   // n_embd % 32 == 0: every warp is here.  Warp t quantizes token t's block `blk`, from the stored values
+        __syncthreads();
+        if (warp < TT) hc8_q8_store(smx[warp * 32 + lane], p.xq[t0 + warp] + blk, lane);
     }
 }
-template <int TT>
-__global__ void __launch_bounds__(UP_THREADS) hc8_up_kernel(Hc8Gr p) { hc8_up<TT>(p, blockIdx.x); }
+template <int TT, bool Q8>
+__global__ void __launch_bounds__(Q8 ? UP_THREADS_Q8 : UP_THREADS) hc8_up_kernel(Hc8Gr p) { hc8_up<TT, Q8>(p, blockIdx.x); }
 
 }  // namespace
+
+bool hc8_gr_q8_ok(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t hc) {
+#if defined(__HIP_PLATFORM_AMD__)
+    if (!hc8_enabled() || n_tok < 1 || n_tok > MT || a == nullptr || n_embd % G8 != 0 || n_embd % 32 != 0) return false;
+    if (hc_fp8_mix_has(a[0].w_down)) return false;   // the FP8 form reads (no xq)
+    Hc8View vd, vu, vi;
+    if (!hc8_view(a[0].w_down, vd) || !hc8_view(a[0].w_up, vu)) return false;
+    const bool inj = a[0].w_inject != nullptr;
+    if (inj && !hc8_view(a[0].w_inject, vi)) return false;
+    const int64_t D = n_embd * hc;
+    return hc >= 1 && hc <= MAX_HC && vd.cols == D && vu.rows == D && vu.cols == vd.rows && vd.rows <= MAX_LR &&
+           (!inj || (vi.rows == hc && vi.cols == D));
+#else
+    (void) a; (void) n_tok; (void) n_embd; (void) hc;
+    return false;
+#endif
+}
 
 bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t hc, void* stream) {
     if (!hc8_enabled() || n_tok < 1 || a == nullptr) return false;
@@ -447,6 +499,12 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
         p.R[t] = x.R; p.R_out[t] = x.R_out; p.bo[t] = x.bo_prev; p.inj_prev[t] = x.inj_prev;
         p.lo[t] = x.lo; p.rs[t] = x.rs; p.inj_out[t] = x.inject_out; p.mixed[t] = x.mixed;
     }
+    bool q8 = false;
+#if defined(__HIP_PLATFORM_AMD__)
+    q8 = a[0].xq != nullptr && n_embd % 32 == 0 && n_tok <= MT;
+    for (int t = 0; q8 && t < n_tok; ++t) q8 = a[t].xq != nullptr;
+    if (q8) for (int t = 0; t < n_tok; ++t) p.xq[t] = static_cast<basalt::kernels::Q81Fm*>(a[t].xq);
+#endif
     p.w_norm = a[0].w_norm;
     p.qd = vd.q; p.sd = vd.s; p.sd_row = vd.srow;
     p.qu = vu.q; p.su = vu.s; p.su_row = vu.srow;
@@ -455,26 +513,32 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
     p.apply = a[0].apply; p.eps = a[0].eps;
     cudaStream_t st = (cudaStream_t) stream;
     const unsigned rows = (unsigned) ((p.lr + p.ninj + DOWN_ROWS - 1) / DOWN_ROWS);
-    const unsigned cols = (unsigned) ((n_embd + UP_THREADS / 32 - 1) / (UP_THREADS / 32));
+    const unsigned cols = q8 ? (unsigned) (n_embd / 32) : (unsigned) ((n_embd + UP_THREADS / 32 - 1) / (UP_THREADS / 32));
+    // the up kernel's launch for TT tokens (grid z tiles), with the q8_1 epilogue and 1024-thread CTAs when xq is wanted
+    const auto up = [&](auto tt, dim3 grid) {
+        constexpr int TTv = decltype(tt)::value;
+        if (q8) hc8_up_kernel<TTv, true><<<grid, UP_THREADS_Q8, 0, st>>>(p);
+        else hc8_up_kernel<TTv, false><<<grid, UP_THREADS, 0, st>>>(p);
+    };
     // whole tiles of 8 tokens side by side in one launch pair, then the rest: every token's values are the same
     // operations whatever its tile or the window's width
     const int full = n_tok / TILE, rest = n_tok % TILE;
     if (full > 0) {
         p.t_base = 0;
         hc8_down_kernel<TILE><<<dim3((unsigned) DOWN_GX, rows, (unsigned) full), DOWN_BLOCK, 0, st>>>(p);
-        hc8_up_kernel<TILE><<<dim3(cols, 1, (unsigned) full), UP_THREADS, 0, st>>>(p);
+        up(std::integral_constant<int, TILE>{}, dim3(cols, 1, (unsigned) full));
     }
     p.t_base = full * TILE;
     const dim3 down_grid((unsigned) DOWN_GX, rows), up_grid(cols);
     switch (rest) {
         case 0: break;
-        case 1: hc8_down_kernel<1><<<down_grid, DOWN_BLOCK, 0, st>>>(p); hc8_up_kernel<1><<<up_grid, UP_THREADS, 0, st>>>(p); break;
-        case 2: hc8_down_kernel<2><<<down_grid, DOWN_BLOCK, 0, st>>>(p); hc8_up_kernel<2><<<up_grid, UP_THREADS, 0, st>>>(p); break;
-        case 3: hc8_down_kernel<3><<<down_grid, DOWN_BLOCK, 0, st>>>(p); hc8_up_kernel<3><<<up_grid, UP_THREADS, 0, st>>>(p); break;
-        case 4: hc8_down_kernel<4><<<down_grid, DOWN_BLOCK, 0, st>>>(p); hc8_up_kernel<4><<<up_grid, UP_THREADS, 0, st>>>(p); break;
-        case 5: hc8_down_kernel<5><<<down_grid, DOWN_BLOCK, 0, st>>>(p); hc8_up_kernel<5><<<up_grid, UP_THREADS, 0, st>>>(p); break;
-        case 6: hc8_down_kernel<6><<<down_grid, DOWN_BLOCK, 0, st>>>(p); hc8_up_kernel<6><<<up_grid, UP_THREADS, 0, st>>>(p); break;
-        default: hc8_down_kernel<7><<<down_grid, DOWN_BLOCK, 0, st>>>(p); hc8_up_kernel<7><<<up_grid, UP_THREADS, 0, st>>>(p); break;
+        case 1: hc8_down_kernel<1><<<down_grid, DOWN_BLOCK, 0, st>>>(p); up(std::integral_constant<int, 1>{}, up_grid); break;
+        case 2: hc8_down_kernel<2><<<down_grid, DOWN_BLOCK, 0, st>>>(p); up(std::integral_constant<int, 2>{}, up_grid); break;
+        case 3: hc8_down_kernel<3><<<down_grid, DOWN_BLOCK, 0, st>>>(p); up(std::integral_constant<int, 3>{}, up_grid); break;
+        case 4: hc8_down_kernel<4><<<down_grid, DOWN_BLOCK, 0, st>>>(p); up(std::integral_constant<int, 4>{}, up_grid); break;
+        case 5: hc8_down_kernel<5><<<down_grid, DOWN_BLOCK, 0, st>>>(p); up(std::integral_constant<int, 5>{}, up_grid); break;
+        case 6: hc8_down_kernel<6><<<down_grid, DOWN_BLOCK, 0, st>>>(p); up(std::integral_constant<int, 6>{}, up_grid); break;
+        default: hc8_down_kernel<7><<<down_grid, DOWN_BLOCK, 0, st>>>(p); up(std::integral_constant<int, 7>{}, up_grid); break;
     }
     static_assert(TILE == 8, "one instantiation per token count below a tile");
     const cudaError_t e = cudaGetLastError();
