@@ -84,6 +84,9 @@ add_library(engine_session STATIC src/program/engine_session.cpp src/program/loa
 target_include_directories(engine_session PUBLIC include)
 find_package(Threads REQUIRED)
 target_link_libraries(engine_session PUBLIC platform model_file kernels_cpu Threads::Threads)   # the pool's sizing rule (auto_pool_workers)
+if(BASALT_BACKEND STREQUAL "HIP")
+  target_link_libraries(engine_session PUBLIC basalt_hip_runtime)   # gpu_select.cpp calls HIP, and basalt-bench links nothing else that does
+endif()
 # the flight recorder over the trace rings (trace_recorder.hpp): its thread and its JSON dumps (CPU only)
 add_library(trace_recorder STATIC src/core/trace_recorder.cpp)
 target_include_directories(trace_recorder PUBLIC include)
