@@ -13,6 +13,12 @@ Profile basis: 2048-token prefill of Qwen4-35B-A3B-IQ3_XXS, `--spec 2 --prefill 
   softmax-sum order changes); compare to CUDA with the same noise-floor method as the other ports.  LDS budget is 64 KiB.
 - [x] `gdn_chunk_kernel_wmma` (gdn_prompt.cu) - done: 112 ms -> 38 ms (BASALT_GDN_FMA=1 = the old FP32 kernel).  Further: a wave per
   16-column tile is serial over chunks (~313 us a call); splitting the keys over waves would add parallelism.
+- [ ] `mul_mat_q` (src/prefill/mmq) - ~440 ms, ~43% of prefill GPU; tuning so far: J=112 now runs two x-tiles a warp (-16..20% on that
+  tile, bit-identical; J=80 measured slower with it).  Findings: the products, not the weight-tile loads, are ~2/3 of a call (ablation
+  with `BASALT_MMQ_ABLATE` 1/2 in mmq.cuh - the call mix changes with routing, so compare per-(type, J) averages); only ~19% of the
+  int8 WMMA peak.  Each 16x16 tile pays ~28 VALU (cvt, scale, fma) + 4 dB LDS reads per 2 WMMAs, one block a CU (LDS 53 KiB of 64) with
+  barriers between load and compute, so nothing overlaps.  Ideas: halve tile_x per sync (32 KiB blocks -> 2 a CU), prefetch the next
+  weight tile into registers during the products, fold dA*dB once per j-tile instead of per element, I=64 tiles.
 - [ ] Q8 gemm `gemm_amd_wmma_kernel` (q8_gemm.cu) - 79 ms: double-buffer the LDS stage / check occupancy.
 - [ ] memset fills `__amd_rocclr_fillBufferUnAligned` - 51 ms, 150 calls x 350 us: find the per-layer clears of big buffers.
 - [ ] 4 bf16 products still go to hipBLASLt (K or pointer alignment misses `gemm16_fits`).
