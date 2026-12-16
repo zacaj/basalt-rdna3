@@ -10,11 +10,16 @@ namespace {
 constexpr int DCH = 256;   // the most cells one CTA takes
 constexpr int DTHREADS = 256;
 constexpr int DROW = HD + 16;   // smem row bytes: fragment loads from 8 cells land in distinct banks
+#if defined(__HIP_PLATFORM_AMD__)
+constexpr int DNB = 1;   // one tile buffer: two would be 79 KiB of the 64 KiB an AMD workgroup has (the next tile loads after this one is done)
+#else
+constexpr int DNB = 2;
+#endif
 struct DSmem {
-    alignas(16) unsigned char k[2][DT][DROW];
-    alignas(16) unsigned char v[2][DT][DROW];
-    alignas(16) uint16_t ks[2][DT][NSC];
-    alignas(16) uint16_t vs[2][DT][NSC];
+    alignas(16) unsigned char k[DNB][DT][DROW];
+    alignas(16) unsigned char v[DNB][DT][DROW];
+    alignas(16) uint16_t ks[DNB][DT][NSC];
+    alignas(16) uint16_t vs[DNB][DT][NSC];
     alignas(16) float s[16][DT + 4];
     alignas(16) __half p[16][DT + 8];
     float alpha[16];
@@ -107,11 +112,17 @@ __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
 #pragma unroll
     for (int j = 0; j < 2; ++j) { m_run[j] = -FLT_MAX; l_run[j] = 0.0f; }
     const int ntiles = (n_here + DT - 1) / DT;
-    load_tile(0, 0);
-    cp_async_commit();
+    if (DNB == 2) {
+        load_tile(0, 0);
+        cp_async_commit();
+    }
     for (int ti = 0; ti < ntiles; ++ti) {
-        const int buf = ti & 1;
-        if (ti + 1 < ntiles) {
+        const int buf = DNB == 2 ? (ti & 1) : 0;
+        if (DNB == 1) {
+            load_tile(ti, 0);
+            cp_async_commit();
+            cp_async_wait<0>();
+        } else if (ti + 1 < ntiles) {
             load_tile(ti + 1, buf ^ 1);
             cp_async_commit();
             cp_async_wait<1>();

@@ -44,6 +44,21 @@ Profile basis: 2048-token prefill of Qwen4-35B-A3B-IQ3_XXS, `--spec 2 --prefill 
   (`load_int_b2` = two 16-bit loads, 4 warps a row, 8192 one-row blocks) instead.  `#pragma unroll 4` on the block loop: no change either
   (bit-identical, 89-92 tok/s noise) - reverted.  Q6K blocks are 210 B (2-byte aligned) so 16-byte vector loads need funnel-shifts from aligned words.
 
+## MTP drafter
+
+- [x] MTP drafting works on the 7900 XT: new pack `Qwen4-35B-A3B-IQ3_XXS-mtp.basalt` (reconverted from the UD-IQ3_XXS gguf with
+  `convert.py --gguf ... --mtp-source /mnt/S980-A/export/mtp-qwen4-35b-a3b-bf16 --compat-bf16 --no-vision`, 62 s; the BF16 `mtp.*` tensors from
+  `mtp_fetch.py fetch --repo Qwen/Qwen4-35B-A3B`).  `draft_attn_chunk` needed a one-buffer tile on AMD (two were 79 KiB of LDS).  Prompt p_a,
+  `--drafter mtp`: --spec 2: 101 tok/s, --spec 3: 105 (best), --spec 4: 98, --spec 6: 96 (no MTP: 91.9); acceptance ~0.57 of drafts;
+  drafting 1.5-2.7 ms/round (per-step graphs: HIP has no conditional graph nodes).  Not bitwise the same as drafting off (window shapes pick
+  different kernels): mean |dlogit| 0.26 over 370 top-5 logits, one near-tie flip at token 79 (gap 0.02).
+  Next: profile the draft path (emulated MMA in draft_attn_chunk, per-step graph launches), other prompts (code, structured output) for acceptance.
+
+- [ ] later: build the pack's MTP section from Strata's `mtp-Qwen4-35B-A3B-Q4_0.gguf` (blk.40, 4-bit experts) instead of basalt's Q2_0-from-BF16 and
+  compare draft acceptance and decode speed.  Needs an importer to the `mtp.*` BF16 directory + manifest `tools/convert/mtp_fetch.py` writes
+  (dequantize Q4_0, map blk.40.* / nextn.* names and check the layout against the HF tensors); the experts would still be requantized to Q2_0
+  unless the converter learns a Q4_0 expert blob (the engine's `mtp/experts` layout is Q2_0 only).  Basalt's way (BF16 -> Q2_0) goes first.
+
 ## KV cache formats (later)
 
 - [ ] look into other KV formats for AMD: Q8_0 (32-value groups, inline fp16 scale; basalt's INT8 KV is 64-value groups with separate scales and
