@@ -1,4 +1,6 @@
 #include "basalt/core/device_copy.hpp"
+#include <cstdio>
+#include <cstdlib>
 #include "common.hpp"
 #include "basalt/core/spin_wait.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -188,6 +190,12 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
     run_launch_hook();   // no graph ran: the hook still runs, once
     for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
     if (n_drafts) *n_drafts = n;
+    static const bool trace = std::getenv("BASALT_DRAFT_TRACE") != nullptr;
+    if (trace) {   // debug: the first drafts of a window, keyed by the position they follow
+        std::fprintf(stderr, "DT %lld T=%d a=%d n=%d", (long long) (p + a), T, a, n);
+        for (int j = 0; j < n && j < 3; ++j) std::fprintf(stderr, " %d:%.4f", (int) drafts[j], probs ? (double) probs[j] : -1.0);
+        std::fprintf(stderr, "\n");
+    }
     decode_gaps().mark(9);
     if (gstamp_ != nullptr && !async_) {   // --profile: the GPU's idle time before the round and the draft's span
         unsigned long long st[2] = {0, 0};
