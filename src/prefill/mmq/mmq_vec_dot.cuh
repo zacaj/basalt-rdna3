@@ -388,7 +388,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_wmma_gfx12_impl(
     static_assert(I == 128 && nthreads == 256 && J % 16 == 0, "gfx12 WMMA MMQ requires 256 threads, I=128, J%16==0");
 
     constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback);
-    constexpr int ntx         = (J >= 32 && J % 32 == 0) ? 2 : 1;
+    constexpr int ntx         = mmq_direct_ntx<J>();
 
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int l16  = lane & 15;
@@ -437,6 +437,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_wmma_gfx12_impl(
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += ntx * 16) {
             const int j_col = j0 + wy * 16;
+            if (j_col >= J) continue;
             const int y_row = (j_col + l16) * MMQ_TILE_Y_K + k01;
             const i32x4_t wY0{y_qs[y_row + 0], y_qs[y_row + 1], y_qs[y_row + 2], y_qs[y_row + 3]};
             const i32x4_t wY1{y_qs[y_row + 4], y_qs[y_row + 5], y_qs[y_row + 6], y_qs[y_row + 7]};
