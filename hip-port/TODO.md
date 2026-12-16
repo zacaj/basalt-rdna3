@@ -27,10 +27,12 @@ Profile basis: 2048-token prefill of Qwen4-35B-A3B-IQ3_XXS, `--spec 2 --prefill 
 
 ## Decode (not profiled yet)
 
-- [ ] ~50-54 tok/s vs Strata's ~94 (no spec).  Profile (128 tokens, spec 2, prompt p_a, 2359 ms GPU, 126k launches): `native_down_multi_kernel<23,true,0>`
-  (IQ4_XS MoE down) 27% at 710 us/call (its gu twin is 181 us - 4x for the same layers: look here first); Q6K mmvq multi 8.5%;
-  native_small_q80 7.5% (15k launches x 11.5 us); native_gu<23> 6.9%; verify_attn 5.2% (110 us); hc8_down + hc8_up 9% (8.3k launches
-  each, ~13 us); native_gu/down<18/21> 7.3%; bf16 mmvf pair/multi 5%.  Many small launches: launch overhead / graph capture also worth a look.
+- [~] decode was 50-54 tok/s vs Strata's ~94 (no spec).  Found: HIP's `__byte_perm` is a ~15-op software loop, and the IQ4 table lookup
+  (get_int_from_table_16) used it - `native_down_multi_kernel<23>` was 27% of GPU time.  Fixed in two places: the lookup now uses
+  `v_perm_b32` (iq_kernels_vecdot.cuh) and the shim redefines `__byte_perm` through `v_perm_b32` (cuda_runtime.h; selectors with a
+  nibble >= 8 keep the software form when constant).  Now 87.5 tok/s, bit-identical logits.  Remaining top (GPU 1.6 s / 128 tok):
+  Q6K mmvq multi 12% (31 us x 6283), native_small_q80 11% (15k launches), verify_attn 8% (115 us), hc8_down+up 13% (8.3k launches
+  each), native_gu/down<18,21> 12%, bf16 mmvf 7%.  Launch count (~990 a token) is itself worth a look.
 - [ ] other kernels still on the emulated m16n8 MMA helpers (`hip_wmma.cuh` mma_m16n8k*): QSA decode attention, gqa_mma, etc.
 - [ ] MTP draft chain is off (`cond_off_`, conditional graph nodes unavailable on HIP).
 - [ ] trapped Blackwell kernels not yet reached: `gdn_gating_proj` (cluster), `gqa_mma` f16-accumulate MMA, qsa_prompt_union named barriers.
