@@ -777,59 +777,67 @@ __global__ __launch_bounds__(256) void gemm_amd_kernel(const AmdArgs p) {
 using wmma_i32x4 = int __attribute__((ext_vector_type(4)));
 using wmma_i32x8 = int __attribute__((ext_vector_type(8)));
 constexpr int WM_KB = 4, WM_TILE = 128, WM_LDW = 36;   // K blocks a stage; tile edge; LDS row stride in words (144 B)
+template <int TM, int TN>
 __global__ __launch_bounds__(256) void gemm_amd_wmma_kernel(const AmdArgs p) {
 #if !defined(__GFX11__)
     __builtin_trap();   // RDNA3's WMMA form only
 #else
-    __shared__ __attribute__((aligned(16))) int As[WM_TILE][WM_LDW];
-    __shared__ __attribute__((aligned(16))) int Ws[WM_TILE][WM_LDW];
-    __shared__ float asc[WM_KB][WM_TILE], wsc[WM_KB][WM_TILE];
-    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, wm = wave & 3, wn = wave >> 2;
+    // 8 waves in WM x WN, each 32 tokens x TN / WN rows: TM = 128 is the 4 x 2 layout, TM = 64 a 2 x 4
+    constexpr int WM = TM / 32, WN = 8 / WM, NB = TN / WN / 16;
+    static_assert(WM * WN == 8 && NB >= 1 && TN % (WN * 16) == 0, "wmma tile");
+    __shared__ __attribute__((aligned(16))) int As[TM][WM_LDW];
+    __shared__ __attribute__((aligned(16))) int Ws[TN][WM_LDW];
+    __shared__ float asc[WM_KB][TM], wsc[WM_KB][TN];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, wm = wave % WM, wn = wave / WM;
     const int tt = blockIdx.x % p.tok_tiles, rt = blockIdx.x / p.tok_tiles;
     int si = 0;
     while (si + 1 < p.nseg && rt >= p.seg[si + 1].tile0) ++si;
     const AmdSeg& sg = p.seg[si];
-    const int tok0 = tt * WM_TILE, row0 = (rt - sg.tile0) * WM_TILE;
-    float acc[2][4][8];
+    const int tok0 = tt * TM, row0 = (rt - sg.tile0) * TN;
+    float acc[2][NB][8];
 #pragma unroll
     for (int a = 0; a < 2; ++a)
 #pragma unroll
-        for (int b = 0; b < 4; ++b)
+        for (int b = 0; b < NB; ++b)
 #pragma unroll
             for (int i = 0; i < 8; ++i) acc[a][b][i] = 0.0f;
     for (int kb0 = 0; kb0 < p.k_blocks; kb0 += WM_KB) {
         const int nkb = min(WM_KB, p.k_blocks - kb0);
-        for (int c = tid; c < WM_TILE * 8; c += 256) {   // 16-byte pieces: 8 a row, the 8 threads of a row contiguous
+        for (int c = tid; c < TM * 8; c += 256) {   // 16-byte pieces: 8 a row, the 8 threads of a row contiguous
             const int r = c >> 3, q = c & 7;
-            int4 av = make_int4(0, 0, 0, 0), wv = av;
-            if (q < nkb * 2) {
-                if (tok0 + r < p.ntok) av = *reinterpret_cast<const int4*>(p.act + (int64_t) (tok0 + r) * p.cols + kb0 * 32 + q * 16);
-                if (row0 + r < sg.rows) wv = *reinterpret_cast<const int4*>(sg.w + (int64_t) (row0 + r) * p.cols + kb0 * 32 + q * 16);
-            }
+            int4 av = make_int4(0, 0, 0, 0);
+            if (q < nkb * 2 && tok0 + r < p.ntok) av = *reinterpret_cast<const int4*>(p.act + (int64_t) (tok0 + r) * p.cols + kb0 * 32 + q * 16);
             *reinterpret_cast<int4*>(&As[r][q * 4]) = av;
+        }
+        for (int c = tid; c < TN * 8; c += 256) {
+            const int r = c >> 3, q = c & 7;
+            int4 wv = make_int4(0, 0, 0, 0);
+            if (q < nkb * 2 && row0 + r < sg.rows) wv = *reinterpret_cast<const int4*>(sg.w + (int64_t) (row0 + r) * p.cols + kb0 * 32 + q * 16);
             *reinterpret_cast<int4*>(&Ws[r][q * 4]) = wv;
         }
-        for (int i = tid; i < WM_KB * WM_TILE; i += 256) {
-            const int kbi = i / WM_TILE, j = i % WM_TILE;
-            float av = 0.0f, wv = 0.0f;
-            if (kbi < nkb) {
-                if (tok0 + j < p.ntok) av = p.a_scale[(int64_t) (kb0 + kbi) * p.a_sc_ld + tok0 + j];
-                if (row0 + j < sg.rows) wv = __half2float(sg.w_scale[(int64_t) (kb0 + kbi) * sg.w_sc_ld + row0 + j]);
-            }
+        for (int i = tid; i < WM_KB * TM; i += 256) {
+            const int kbi = i / TM, j = i % TM;
+            float av = 0.0f;
+            if (kbi < nkb && tok0 + j < p.ntok) av = p.a_scale[(int64_t) (kb0 + kbi) * p.a_sc_ld + tok0 + j];
             asc[kbi][j] = av;
+        }
+        for (int i = tid; i < WM_KB * TN; i += 256) {
+            const int kbi = i / TN, j = i % TN;
+            float wv = 0.0f;
+            if (kbi < nkb && row0 + j < sg.rows) wv = __half2float(sg.w_scale[(int64_t) (kb0 + kbi) * sg.w_sc_ld + row0 + j]);
             wsc[kbi][j] = wv;
         }
         __syncthreads();
         for (int kbi = 0; kbi < nkb; ++kbi) {
-            wmma_i32x4 fa[2][2], fb[4][2];
+            wmma_i32x4 fa[2][2], fb[NB][2];
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
 #pragma unroll
                 for (int a = 0; a < 2; ++a)
                     fa[a][h] = *reinterpret_cast<const wmma_i32x4*>(&As[wm * 32 + a * 16 + (lane & 15)][kbi * 8 + h * 4]);
 #pragma unroll
-                for (int b = 0; b < 4; ++b)
-                    fb[b][h] = *reinterpret_cast<const wmma_i32x4*>(&Ws[wn * 64 + b * 16 + (lane & 15)][kbi * 8 + h * 4]);
+                for (int b = 0; b < NB; ++b)
+                    fb[b][h] = *reinterpret_cast<const wmma_i32x4*>(&Ws[wn * (TN / WN) + b * 16 + (lane & 15)][kbi * 8 + h * 4]);
             }
 #pragma unroll
             for (int a = 0; a < 2; ++a) {
@@ -837,11 +845,11 @@ __global__ __launch_bounds__(256) void gemm_amd_wmma_kernel(const AmdArgs p) {
 #pragma unroll
                 for (int i = 0; i < 8; ++i) as[i] = asc[kbi][wm * 32 + a * 16 + 2 * i + (lane >> 4)];
 #pragma unroll
-                for (int b = 0; b < 4; ++b) {
+                for (int b = 0; b < NB; ++b) {
                     wmma_i32x8 d = {0, 0, 0, 0, 0, 0, 0, 0};
                     d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, fa[a][0], true, fb[b][0], d, false);
                     d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, fa[a][1], true, fb[b][1], d, false);
-                    const float ws = wsc[kbi][wn * 64 + b * 16 + (lane & 15)];
+                    const float ws = wsc[kbi][wn * (TN / WN) + b * 16 + (lane & 15)];
 #pragma unroll
                     for (int i = 0; i < 8; ++i) acc[a][b][i] = fmaf((float) d[i], as[i] * ws, acc[a][b][i]);
                 }
@@ -852,8 +860,8 @@ __global__ __launch_bounds__(256) void gemm_amd_wmma_kernel(const AmdArgs p) {
 #pragma unroll
     for (int a = 0; a < 2; ++a)
 #pragma unroll
-        for (int b = 0; b < 4; ++b) {
-            const int r = row0 + wn * 64 + b * 16 + (lane & 15);
+        for (int b = 0; b < NB; ++b) {
+            const int r = row0 + wn * (TN / WN) + b * 16 + (lane & 15);
             if (r >= sg.rows) continue;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -1000,13 +1008,26 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         {
         static const bool dp4a_only = std::getenv("BASALT_Q8_DP4A") != nullptr;   // the reference kernel, for a bit-compare
         if (!dp4a_only && ((uintptr_t) q.act & 15) == 0 && (w_cols & 15) == 0) {
+            // the largest tile that still fills the card (two blocks a CU where they fit): a 128 x 128 block over a 512-token chunk of a
+            // 2048-row weight is 64 blocks on an 84-CU card
+            const auto blocks_of = [&](int tm, int tn) {
+                int wt = 0;
+                for (int i = 0; i < nseg; ++i) wt += (int) ((seg[i].rows + tn - 1) / tn);
+                return (int) ((rows + tm - 1) / tm) * wt;
+            };
+            int tm = 128, tn = 128;
+            if (blocks_of(128, 128) < 160) { tm = 64; tn = 128; }
+            if (blocks_of(64, 128) < 160) { tm = 64; tn = 64; }
             int wt = 0;
             for (int i = 0; i < nseg; ++i) {
                 q.seg[i].tile0 = wt;
-                wt += (int) ((seg[i].rows + 127) / 128);
+                wt += (int) ((seg[i].rows + tn - 1) / tn);
             }
-            q.tok_tiles = (int) ((rows + 127) / 128);
-            gemm_amd_wmma_kernel<<<(unsigned) (q.tok_tiles * wt), 256, 0, (cudaStream_t) stream>>>(q);
+            q.tok_tiles = (int) ((rows + tm - 1) / tm);
+            const unsigned nb = (unsigned) (q.tok_tiles * wt);
+            if (tm == 128) gemm_amd_wmma_kernel<128, 128><<<nb, 256, 0, (cudaStream_t) stream>>>(q);
+            else if (tn == 128) gemm_amd_wmma_kernel<64, 128><<<nb, 256, 0, (cudaStream_t) stream>>>(q);
+            else gemm_amd_wmma_kernel<64, 64><<<nb, 256, 0, (cudaStream_t) stream>>>(q);
             ck("gemm");
             return;
         }
