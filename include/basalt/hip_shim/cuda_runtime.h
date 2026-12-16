@@ -221,29 +221,20 @@ template <typename T> __device__ __forceinline__ void __stcg(T* p, T v) { *p = v
 template <typename T> __device__ __forceinline__ void __stwb(T* p, T v) { *p = v; }
 template <typename T> __device__ __forceinline__ void __stwt(T* p, T v) { *p = v; }
 
-__device__ __forceinline__ unsigned int __vcmpeq4(unsigned int a, unsigned int b) {
-    unsigned int res = 0u;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        if (((a >> (8 * i)) & 0xffu) == ((b >> (8 * i)) & 0xffu)) res |= 0xffu << (8 * i);
-    }
-    return res;
+// Per-byte compare/subtract as word-wide (SWAR) arithmetic: a few ALU ops instead of a four-iteration loop of shifts, compares and selects
+// (gfx11 has no SDWA to make the loop cheap).  Exact for every input (checked against the loop forms on the GPU).
+__device__ __forceinline__ unsigned int __vcmpne4(unsigned int a, unsigned int b) {
+    const unsigned int x = a ^ b;
+    const unsigned int t = (((x & 0x7f7f7f7fu) + 0x7f7f7f7fu) | x) & 0x80808080u;   // bit 7 of a byte: the byte is not zero
+    return (t << 1) - (t >> 7);                                                       // 0x80 -> 0xff per byte
 }
+__device__ __forceinline__ unsigned int __vcmpeq4(unsigned int a, unsigned int b) { return ~__vcmpne4(a, b); }
 __device__ __forceinline__ unsigned int __vabs4(unsigned int a) {
     unsigned int res = 0u;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int v = (int) (signed char) ((a >> (8 * i)) & 0xffu);
         res |= (((unsigned) (v < 0 ? -v : v)) & 0xffu) << (8 * i);
-    }
-    return res;
-}
-
-__device__ __forceinline__ unsigned int __vcmpne4(unsigned int a, unsigned int b) {
-    unsigned int res = 0u;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        if (((a >> (8 * i)) & 0xffu) != ((b >> (8 * i)) & 0xffu)) res |= 0xffu << (8 * i);
     }
     return res;
 }
@@ -255,13 +246,7 @@ __device__ __forceinline__ unsigned int __vadd4(unsigned int a, unsigned int b) 
 }
 
 __device__ __forceinline__ unsigned int __vsub4(unsigned int a, unsigned int b) {
-    unsigned int res = 0u;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const unsigned int d = (((a >> (8 * i)) & 0xffu) - ((b >> (8 * i)) & 0xffu)) & 0xffu;
-        res |= d << (8 * i);
-    }
-    return res;
+    return ((a | 0x80808080u) - (b & 0x7f7f7f7fu)) ^ ((a ^ ~b) & 0x80808080u);   // per byte a - b mod 256, no borrow across bytes
 }
 
 __device__ __forceinline__ int __vsubss4(int a, int b) {
