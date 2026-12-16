@@ -74,7 +74,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         budget_asked = budget           # the request's own budget, before the answer room
         budget_req = sampling
         budget_ready = False
+        budget_armed = budget           # `budget` is cleared once it fires; basalt_effective keeps this
         sampling = self.with_defaults(sampling)
+        sampling_used = sampling
         parser = self.dialect.parser(thinking, tools, stream_tools=stream_tools)
         declared = [t.get("name") for t in tools or [] if t.get("name")]
         # The answer's text from a call opener at the start of a line is held until the reply shows whether it was a
@@ -215,6 +217,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         if thinking and not budget_ready and not (isinstance(ids, PromptText) and ids.clip):
                             budget = self.answer_budget(budget_req, max_new, budget)
                             budget_ready = True
+                        budget_armed = budget or budget_armed
                         cap = max_new - n
                         may_think = parser.state == "reasoning" or (
                             self.dialect.thinks_in_blocks and parser.state == "between" and thought == 0 and not answered)
@@ -273,6 +276,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     # the pass the engine settled ends on the budget only if the budget is past its cap;
                                     # a block dialect is still "between" before its thinking block opens (same rule as may_think)
                                     capped = bool(budget) and may_think and budget - thought >= cap
+                                    budget_armed = budget or budget_armed
                                 if t is None:               # heartbeat
                                     if isinstance(ids, PromptText) and ids.n is not None and st.get("prompt_tokens") != ids.n:
                                         with self.status_lock:  # the engine has counted the prompt
@@ -596,7 +600,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
             yield "event", Event("content", stops.flush())     # the held tail was not a stop string
         # prompt_tokens: the engine's count, now known; a text prompt's length before the engine reads it is an estimate
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
-                "timings": timings, "reasoning_tokens": thinking_n, "prompt_tokens": len(ids)}
+                "timings": timings, "reasoning_tokens": thinking_n, "prompt_tokens": len(ids),
+                "effective": self.effective_settings(
+                    budget_req, sampling_used, max_new=max_new, prompt_tokens=len(ids), completion_tokens=n,
+                    thinking=thinking, reasoning_tokens=thinking_n, budget_asked=budget_asked, budget_armed=budget_armed)}
         if stops is not None and stops.hit is not None:
             done["stop_sequence"] = stops.hit
         if markup_retried is not None:

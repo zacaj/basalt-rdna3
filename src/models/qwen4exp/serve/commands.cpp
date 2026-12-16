@@ -232,7 +232,7 @@ std::string Engine::info_words() {
     char line[1200];
     std::snprintf(line, sizeof line,
                   "kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld "
-                  "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
+                  "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d drafter=%s "
                   "vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                   "conversation_cache_mib=%lld conversation_cache_slots=%d "
                   "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%d tail_role_token=%lld vram_elastic=%d "
@@ -242,7 +242,7 @@ std::string Engine::info_words() {
                                    ? ss.qsa_states[ss.qsa_primary()].n_slots * 4 : 0),
                   (long long) slots_all, (long long) mib_all,
                   (long long) slots_primary, (long long) mib_primary,
-                  o.spec,
+                  o.spec, dm_on ? "dmtp" : df_on ? "dflash2" : mtp_on ? "mtp" : "none",
                   (long long) (free_b >> 20), cvec_summary.c_str(),
                   (long long) ((o.mmap_experts ? src.resident_bytes() : basalt::kernels::cpu::expert_layout().total) >> 20),
                   pool.workers(), o.pcie_frac,
