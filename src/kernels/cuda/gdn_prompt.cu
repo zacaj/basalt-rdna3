@@ -703,18 +703,31 @@ __global__ void __launch_bounds__(32) gdn_chunk_kernel_wmma(float* __restrict__ 
             for (int i = 0; i < 3; ++i) vraw[i][c] = vraw[CK + i][c];
         }
         const QkChunk& pk = qsrc[chunk];
-        for (int i = lane; i < CK * S; i += 32) {
-            const int r = i / S, cc = i % S;
-            const uint16_t kv = __bfloat16_as_ushort(pk.k[vector_index(r, cc)]), qv = __bfloat16_as_ushort(pk.q[vector_index(r, cc)]);
-            Ks[r * GD_LDK + cc] = kv;
-            Qs[r * GD_LDK + cc] = qv;
-            Kt[cc * GD_LDT + r] = kv;
+        // Linear staging: the packet is read as 16-byte pieces at consecutive global positions (the swizzle moves to
+        // the LDS-write side - an 8-element group lands on 8 consecutive columns, the xor preserving the low 3 bits),
+        // so Ks/Qs take vector stores and only the Kt transpose scatter stays scalar.  This was 128 scalar uint16
+        // loads a lane per chunk through the vector_index scatter - the serial LDG->STS chain that dominated the
+        // per-chunk latency (step 1 of plan-gdn-chunk-amd.md).  The sv zeroing loop that used to sit here was dead:
+        // the fragment loop below writes every entry.
+        {
+            constexpr int NP = CK * S / 8 / 32;   // uint4 a lane, per array
+            const uint4* q4 = reinterpret_cast<const uint4*>(pk.q);
+            const uint4* k4 = reinterpret_cast<const uint4*>(pk.k);
+#pragma unroll
+            for (int m = 0; m < NP; ++m) {
+                const int p = (lane + 32 * m) * 8;             // element offset, a multiple of 8
+                const int r = p / S, cc0 = (p % S) ^ (r * 8);  // p % S is 8-aligned; the xor keeps the 8-group together
+                const uint4 uq = q4[lane + 32 * m], uk = k4[lane + 32 * m];
+                // bf16 bit patterns pass through untouched; the 8-element group is 16 consecutive LDS bytes
+                // (rows are 272 B and cc0 a multiple of 8, so both targets stay 16B-aligned).
+                *reinterpret_cast<uint4*>(&Ks[r * GD_LDK + cc0]) = uk;
+                *reinterpret_cast<uint4*>(&Qs[r * GD_LDK + cc0]) = uq;
+                const uint32_t wds[4] = {uk.x, uk.y, uk.z, uk.w};   // the transpose scatter is inherently scalar
+#pragma unroll
+                for (int j = 0; j < 8; ++j) Kt[(cc0 + j) * GD_LDT + r] = (uint16_t) (wds[j >> 1] >> (16 * (j & 1)));
+            }
         }
         const Control& pc = csrc[chunk];
-        for (int i = lane; i < CK * CK; i += 32) {
-            // (row, col) of fragment_index order -> [row][col]
-            sv[i] = 0.0f;
-        }
         for (int r = 0; r < CK; ++r)
             for (int cc = lane; cc < CK; cc += 32) {
                 sv[r * CK + cc] = pc.solve[fragment_index(r, cc)];
