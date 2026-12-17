@@ -14,6 +14,48 @@ from serve.util.loglevel import STAMP_FORMAT
 from serve.engine.progress import server_line
 
 
+class DraftsPairing:
+    """A DRAFTS line waits for the DONE that follows it. The pump thread notes and pairs; the consumer takes."""
+
+    def _note_drafts_line(self, line):
+        """Pump thread: a DRAFTS line waits for the DONE that follows it (paired by _take_drafts)."""
+        self._pending_drafts = line
+
+    def _pair_drafts(self, done_line):
+        """Pump thread: a DONE line takes the DRAFTS line printed before it (None when there was none)."""
+        pairs = self.__dict__.setdefault("_drafts_pairs", [])
+        pairs.append((done_line, self.__dict__.pop("_pending_drafts", None)))
+        del pairs[:-64]                                  # a DONE that is never parsed must not grow this forever
+
+    def _take_drafts(self, done_line):
+        """Consumer thread: the DRAFTS line that went with this DONE line, or None."""
+        for i, (done, drafts) in enumerate(self.__dict__.get("_drafts_pairs", [])):
+            if done == done_line:
+                del self._drafts_pairs[i]
+                return drafts
+        return None
+
+
+def drafts_figures(line: str | None) -> dict | None:
+    """A DRAFTS line (`DRAFTS <rounds> <min> <max> <sum> <acc>/<tested>,...`) as {depth, pos}: depth = the drafts per
+    round (min, max, avg over the rounds), pos = [accepted, tested] per draft position. None without rounds or a line."""
+    if not line:
+        return None
+    f = line.split()
+    if len(f) < 6 or not all(x.isdigit() for x in f[1:5]):
+        return None
+    rounds, lo, hi, total = (int(x) for x in f[1:5])
+    if rounds <= 0:
+        return None
+    pos = []
+    for part in f[5].split(","):
+        acc, _, tested = part.partition("/")
+        if not (acc.isdigit() and tested.isdigit()):
+            return None
+        pos.append([int(acc), int(tested)])
+    return {"depth": {"min": lo, "max": hi, "rounds": rounds, "avg": round(total / rounds, 3)}, "pos": pos}
+
+
 def conversation_facts(line: str) -> dict:
     """The facts of a `CONV` line (`CONV parked=N bytes=N retained=N evictions=N dropped=N refused=N[ locked_mib=N
     lock_skipped_mib=N][ refused_*][ not_stored=N yield_short=N][ restored=N restored_ms=X][ disk_*]`): the cache's

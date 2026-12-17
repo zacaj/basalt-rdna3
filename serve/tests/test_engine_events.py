@@ -19,6 +19,7 @@ from serve.frontend import ChatTemplate  # noqa: E402
 from serve.engine.errors import EngineDied  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.engine.process import ProcessEngine  # noqa: E402
+from serve.engine.process_lines import DraftsPairing  # noqa: E402
 from serve.engine.progress import start_failure_hint  # noqa: E402
 from serve.handler import serve  # noqa: E402
 from serve.service import Service  # noqa: E402
@@ -204,6 +205,9 @@ class EngineDeath(unittest.TestCase):
 
 class DoneLineEngine(MockEngine):
     """The mock engine whose `last` comes from a DONE line, parsed as ProcessEngine parses it."""
+
+    # _parse_done pairs each DONE with the DRAFTS line before it (process.py); this mock takes the real method
+    _take_drafts = DraftsPairing._take_drafts
 
     def __init__(self, *a, done_lines=(), **kw):
         super().__init__(*a, **kw)

@@ -6,7 +6,7 @@ import time
 
 from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines
 from serve.engine.process_control import slot_progress
-from serve.engine.process_lines import AUTO_FLAGS, PreemptClock, conversation_facts, engine_line, info_facts, log_unparsed
+from serve.engine.process_lines import AUTO_FLAGS, DraftsPairing, PreemptClock, conversation_facts, engine_line, info_facts, log_unparsed
 
 
 # Engine lines for an unrecoverable verifier: the process may stay alive and print DONE, but must take no more requests.
@@ -14,7 +14,7 @@ FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed ou
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished")
 
 
-class EngineRun:
+class EngineRun(DraftsPairing):
     """The reader holds only this run, even if a new child starts before the old pipe closes."""
 
     def __init__(self, *, ended: bool):
@@ -131,6 +131,9 @@ class EngineRun:
                     except OSError:
                         pass
                     break                                   # publish EOF, never the trailing DONE
+                if line.startswith("DRAFTS "):              # a request's draft figures, printed just before its DONE
+                    self._note_drafts_line(line)
+                    continue
                 if line.startswith("PROMPT "):              # the answer to a held prompt, for whoever sent it
                     prompt_q.put(line)
                     continue
@@ -151,6 +154,8 @@ class EngineRun:
                         continue
                     except (IndexError, ValueError):
                         pass
+                if line.startswith("DONE"):
+                    self._pair_drafts(line)
                 lines.put(line)
         except (OSError, ValueError):                       # pipe closed under us (killed or closed)
             pass
