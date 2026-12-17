@@ -25,6 +25,7 @@ Flow Request::decode_loop(B& b) {
     produced_n = 0;
     draft_offered = 0;
     draft_accepted = 0;
+    draft_tally = DraftTally{};
     windows = 0;
     const int64_t row_cap = ppl != nullptr ? std::max<int64_t>(b.max_window(), b.max_verify_window()) : (int64_t) b.max_window();
     const size_t win_cap = (size_t) std::max<int64_t>(row_cap, n - fold_p0);
@@ -266,6 +267,7 @@ Flow Request::decode_loop(B& b) {
         for (int i = 0; i < keep; ++i) consumed.push_back(window[(size_t) i]);
         draft_offered += T - 1 - e0;
         draft_accepted += std::max(0, emit_a - e0);
+        draft_tally.add(T - 1 - e0, std::max(0, emit_a - e0));
         ++windows;
         first_window = false;
         bool commit_ok = true, after_ran = false, eos = false;

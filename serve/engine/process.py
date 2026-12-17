@@ -77,7 +77,7 @@ from serve.engine.slots import AdmissionQueue
 from serve.prompt import CLIP_KEY, REPLY_KEY
 from serve.util.loglevel import unstamp
 from serve.engine.progress import narrate_start, start_errors, start_failure_hint, start_last_line
-from serve.engine.process_lines import (AUTO_FLAGS, PreemptClock, conversation_facts, engine_line, frame_pipes,
+from serve.engine.process_lines import (AUTO_FLAGS, PreemptClock, conversation_facts, drafts_figures, engine_line, frame_pipes,
                                         info_facts, info_kv_rooms, log_unparsed, pump_lines, relay_auto_flags,
                                         stamped_writer)
 from serve.engine.process_lines import request_err  # noqa: F401
@@ -513,6 +513,10 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                     except OSError:
                         pass
                     break                                   # publish EOF, never the trailing DONE
+                if line.startswith("DRAFTS "):              # a request's draft figures, printed just before its DONE
+                    if self.proc is proc:
+                        self._note_drafts_line(line)
+                    continue
                 if line.startswith("PROMPT "):              # the answer to a held prompt, for whoever sent it
                     prompt_q.put(line)
                     continue
@@ -529,6 +533,8 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                         continue
                     except (IndexError, ValueError):
                         pass
+                if line.startswith("DONE") and self.proc is proc:
+                    self._pair_drafts(line)
                 lines.put(line)
         except (OSError, ValueError):                       # pipe closed under us (killed or closed)
             pass
@@ -711,6 +717,24 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                 self.slot_cv.notify_all()
         self.info = {**info, **self.info}
 
+    def _note_drafts_line(self, line):
+        """Pump thread: a DRAFTS line waits for the DONE that follows it (paired by _take_drafts)."""
+        self._pending_drafts = line
+
+    def _pair_drafts(self, done_line):
+        """Pump thread: a DONE line takes the DRAFTS line printed before it (None when there was none)."""
+        pairs = self.__dict__.setdefault("_drafts_pairs", [])
+        pairs.append((done_line, self.__dict__.pop("_pending_drafts", None)))
+        del pairs[:-64]                                  # a DONE that is never parsed must not grow this forever
+
+    def _take_drafts(self, done_line):
+        """Consumer thread: the DRAFTS line that went with this DONE line, or None."""
+        for i, (done, drafts) in enumerate(self.__dict__.get("_drafts_pairs", [])):
+            if done == done_line:
+                del self._drafts_pairs[i]
+                return drafts
+        return None
+
     def _parse_done(self, line):
         f = line.split()
         self.read_ms = getattr(self, "read_ms", 0.0) + float(f[3])
@@ -721,6 +745,10 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             self.last["effective_cap"] = pp["cap"]
         if pp.get("prompt"):
             self.last["effective_prompt"] = pp["prompt"]
+        drafts = drafts_figures(self._take_drafts(line))
+        if drafts:                                        # the draft depth per round and acceptance per position
+            self.last["draft_depth"] = drafts["depth"]
+            self.last["draft_pos"] = drafts["pos"]
         if len(f) >= 9:                                   # conversation cache fields
             self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
         if len(f) >= 11:                                  # decode hit rate

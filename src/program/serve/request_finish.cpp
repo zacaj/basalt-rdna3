@@ -81,6 +81,7 @@ Flow Request::complete() {
     // stopped it part-way
     fresh = n - resume;
     read_n = cancelled ? std::clamp<int64_t>(runtime_.pp_reached - resume, 0, fresh) : fresh;
+    // DRAFTS <rounds> <min> <max> <sum> <acc>/<tested>,...   (draft_tally.hpp: printed just before the DONE it belongs to)
     // DONE <generated> <prompt> <prompt ms> <decode ms> <finish> <drafts accepted> <drafts offered> <reused> [hits] [lookups]
     //      [RAM blobs] [file blobs] [file MB]   (file tiers; appended, so an older server reads the rest)
     //      [prompt tokens read]   (fewer than <prompt> - <reused> when a cancel stopped the read)
@@ -113,6 +114,7 @@ Flow Request::complete() {
     if (yielded_at < 0 && runtime_.admit_slot < 0)
         if (const std::string sum = runtime_.gaps.take_request_summary(slot_b < 0 ? 0 : slot_b); !sum.empty()) basalt::log::raw_text(sum);
     if (!ram_out && yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
+    if (!ram_out) std::printf("%s\n", draft_tally.line().c_str());   // the figures DONE's drafts come from (draft_tally.hpp)
     if (!ram_out) std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld %lld\n",
                 (long long) produced_n,
                 (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,

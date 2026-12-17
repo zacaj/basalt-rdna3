@@ -13,6 +13,26 @@ from serve.util.loglevel import STAMP_FORMAT
 from serve.engine.progress import server_line
 
 
+def drafts_figures(line: str | None) -> dict | None:
+    """A DRAFTS line (`DRAFTS <rounds> <min> <max> <sum> <acc>/<tested>,...`) as {depth, pos}: depth = the drafts per
+    round (min, max, avg over the rounds), pos = [accepted, tested] per draft position. None without rounds or a line."""
+    if not line:
+        return None
+    f = line.split()
+    if len(f) < 6 or not all(x.isdigit() for x in f[1:5]):
+        return None
+    rounds, lo, hi, total = (int(x) for x in f[1:5])
+    if rounds <= 0:
+        return None
+    pos = []
+    for part in f[5].split(","):
+        acc, _, tested = part.partition("/")
+        if not (acc.isdigit() and tested.isdigit()):
+            return None
+        pos.append([int(acc), int(tested)])
+    return {"depth": {"min": lo, "max": hi, "rounds": rounds, "avg": round(total / rounds, 3)}, "pos": pos}
+
+
 def conversation_facts(line: str) -> dict:
     """The facts of a `CONV` line (`CONV parked=N bytes=N evictions=N refused=N[ restored=N restored_ms=X][ disk_*]`): the
     cache's figures after a park or, with restored and restored_ms, after a restore; the disk tier's own figures, when it

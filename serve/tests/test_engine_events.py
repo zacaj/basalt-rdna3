@@ -205,6 +205,9 @@ class EngineDeath(unittest.TestCase):
 class DoneLineEngine(MockEngine):
     """The mock engine whose `last` comes from a DONE line, parsed as ProcessEngine parses it."""
 
+    # _parse_done pairs each DONE with the DRAFTS line before it (process.py); this mock takes the real method
+    _take_drafts = ProcessEngine._take_drafts
+
     def __init__(self, *a, done_lines=(), **kw):
         super().__init__(*a, **kw)
         self.done_lines = list(done_lines)

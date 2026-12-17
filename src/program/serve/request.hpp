@@ -1,6 +1,7 @@
 // src/program/serve/request_base.hpp - one request's state and the phases every model shares.
 #pragma once
 
+#include "draft_tally.hpp"
 #include "state.hpp"
 
 namespace basalt::program::serve {
@@ -134,6 +135,7 @@ protected:
     int64_t produced_n{};
     int64_t draft_offered{};
     int64_t draft_accepted{};
+    DraftTally draft_tally{};   ///< the DRAFTS line before DONE: depth per round, acceptance per position
     int64_t windows{};   ///< the decode windows this run took, for DONE (the server's tokens per window)
     double decode_ms{};
     Clock::time_point d0{};
