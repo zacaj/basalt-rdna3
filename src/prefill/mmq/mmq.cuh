@@ -1116,15 +1116,41 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     }
 }
 
+// BASALT_MMQ_J: a measurement knob - force the tile width J (multiples of 16 take the direct WMMA
+// path); 0 or unset picks by tile count as before.  Host-side only.  J is tiling, but not always
+// bit-neutral: when a launch runs in stream-K mode (tile efficiency < 90%), tiles split across
+// blocks at J-dependent boundaries and the fixup kernel joins the partial sums in descending-block
+// order - a different association per J, so near-tie greedy tokens can flip.  Measured 2026-12-17:
+// Q4's w8192/w16671 flipped at token 7 between J=128 and J=96 (815 vs 798 fixup launches of ~1200);
+// FN was stable across J (19-20 fixup launches of ~3016, no flips in nine runs).  Tiling-mode
+// launches (grid = ntiles_dst) never fix up and are bit-identical by construction.  Default
+// (unset/0): the tile-count pick, upgraded to 96 when both the winner and 96 are fixup-free (see
+// switch_J's preference).  Setting 96 opts into 96 on every launch - the speedup with the
+// rounding-level flips included.
+static int mmq_j_forced() {
+    static const int j = [] {
+        const char * s = std::getenv("BASALT_MMQ_J");
+        return s != nullptr ? std::atoi(s) : 0;
+    }();
+    return j;
+}
+
 template <ggml_type type, bool fallback>
 void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     const int    id    = ggml_cuda_get_device();
     const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
 
-    int J_best        = 0;
+    const int forced     = mmq_j_forced();
+    const bool forced_ok = forced >= 8 && forced <= 128 && forced % 8 == 0 &&
+        ggml_cuda_mmq_get_config(type, forced, fallback).type != GGML_TYPE_COUNT;
+
+    int J_best        = forced_ok ? forced : 0;
     int ntiles_J_best = INT_MAX;
 
-    for (int J = 8; J <= 128 && ntiles_J_best > 1; J += 8) {
+    // The forced path skips the pick via !forced_ok - the condition must NOT test J_best: it is
+    // nonzero after the first assignment, which would end the loop after one iteration (that exact
+    // bug shipped with the knob on 2026-12-17: every unset run silently picked J=8, ~1.8x slower).
+    for (int J = 8; !forced_ok && J <= 128 && ntiles_J_best > 1; J += 8) {
         const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback);
         if (config.type == GGML_TYPE_COUNT) {
             continue;
@@ -1139,6 +1165,35 @@ void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, 
         if (ntiles_x < ntiles_J_best) {
             J_best = J;
             ntiles_J_best = ntiles_x;
+        }
+    }
+
+    // Tiling-safe 96 preference: 96 measured faster than 128 on every prefill shape on gfx11
+    // (FN -1.6..-6.0%, Q4 -1.5..-8.5%, 2026-12-17), but J also moves the stream-K split
+    // structure - a split tile's fixup join runs in descending-block order, so its association
+    // depends on ntiles, hence on J, and near-tie greedy tokens can flip (Q4's w8192/w16671
+    // flipped at token 7 between 128 and 96; reproduced 3/3).  A launch is fixup-free when its
+    // config has no stream-K, or tiling mode covers every tile (efficiency >= 90% -> grid =
+    // ntiles_dst, one block per tile, and an output's K chain is J-invariant by construction).
+    // Prefer 96 over a larger tile-count winner only when both are fixup-free; BASALT_MMQ_J=96
+    // opts into 96 on every launch regardless (the measured rounding flips included).
+    if (!forced_ok && J_best > 96) {
+        const auto is_fixup_free = [&](int J) {
+            if (!ggml_cuda_mmq_get_stream_k(type, J, fallback)) {
+                return true;   // No stream-K config: the tiling launch has no fixup path.
+            }
+            const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback);
+            const int nty  = (args.nrows_x   + config.I - 1) / config.I;
+            const int ntx  = (args.ncols_max + config.J - 1) / config.J;   // The grid uses ncols_max.
+            const int ntiles_dst = ntx * nty * (args.nchannels_y * args.nsamples_y);
+            const int nsm = ggml_cuda_info().devices[id].nsm;
+            const int tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
+            return 100 * ntiles_dst / (nsm * tiles_nwaves) >= 90;   // Mirrors launch_mul_mat_q_impl.
+        };
+        const ggml_cuda_mmq_config cfg96 = ggml_cuda_mmq_get_config(type, 96, fallback);
+        if (cfg96.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(cfg96) <= smpbo &&
+            is_fixup_free(J_best) && is_fixup_free(96)) {
+            J_best = 96;
         }
     }
 

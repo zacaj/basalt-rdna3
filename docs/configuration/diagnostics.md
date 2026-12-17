@@ -159,5 +159,6 @@ Redirected output stays plain, as does output with `TERM=dumb`.
 | `BASALT_QSA_NATIVE` | AMD builds: `0` runs the warp-kernel fallback instead of the matrix-core prompt-attention kernel (the one the union kernel's declines fall through to). On by default. |
 | `BASALT_EXP_DRAFT_COST` | `1`: batch rounds price their draft rows in the draft cost model. An experiment switch. |
 | `BASALT_FASTPATH_WARN` | Fast-path decline warnings (`... declined (...): slower path runs`): `0` off, `1` once per path and reason per process (default), `2` every decline. |
+| `BASALT_MMQ_J` | Tile width J of the expert GEMM (`mul_mat_q`; multiples of 16 take the direct WMMA path). Unset/`0`: picked by tile count, then upgraded to 96 when both the winner and the 96 launch are fixup-free - stream-K mode's fixup join order depends on J, so forcing 96 everywhere can flip near-tie greedy tokens (measured on Q4); the tiling-safe upgrade is bit-identical by construction. Any value forces that J on every launch - `96` opts into the everywhere behavior (~2-6% prefill speedup, rounding-level output changes on stream-K shapes). |
 
 Build-time variables (`BASALT_MODELS` and the other CMake options) are in [building](../building.md).
