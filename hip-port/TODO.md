@@ -23,7 +23,9 @@ Profile basis: 2048-token prefill of Qwen4-35B-A3B-IQ3_XXS, `--spec 2 --prefill 
   per-element scale epilogue (cvt + mul + fma per accumulator per 32-K block) costs about as much as the two WMMAs it follows.
 - [x] memset fills: not a prefill cost - the 43 ms were two 21 ms start-up zeroings of the expert cache (cache_size.cpp / cache_fill.cpp);
   the 140 fills during prefill total ~1 ms.
-- [ ] 4 bf16 products still go to hipBLASLt (K or pointer alignment misses `gemm16_fits`).
+- [ ] ~~4 bf16 products still go to hipBLASLt (K or pointer alignment misses `gemm16_fits`).~~  Does not reproduce on the CLI
+  FN w16671 path (2026-12-17): 1502 GT trace calls == 1502 gemm16 launches, zero blas-ish kernels in the profile.  If it is
+  still true anywhere it is the decode-window path or older binaries - re-verify there before spending on it.
 - [ ] kv=fp8 fails to load swift (int8 works): [server] error: Swift-Flash-Next-IQ3_XXS did not load: qsa_dec_attn: shared-memory opt-in failed: invalid argument; SIGABRT in idle
 - [ ] crash after running code-25k and then p50 back to back on swift: 
       [server] error: engine reported mtp: swapping the K/V failed
@@ -284,7 +286,17 @@ ssm state 128 / group 16 / time_step_rank 48.
   merged kernel busy is 14.3 s of the 15.2 s prefill, so DMA streaming is mostly overlapped - but this profile did not trace
   memory copies (`--memory-copy` not enabled); rerun with it to quantify the H2D volume on the critical path.
 - [ ] MMQ on Swift's mixed i-quants (types 42/21/22/20/17/16/18): ~2.6 s total across 3035 calls, avg 0.7-1.3 ms (Q4's formats ~1.0 s).
-- [ ] bf16 dense `gemm16_amd_kernel<true>`: 1344 x 1.08 ms = 1.45 s vs Q4 780 x 0.49 ms = 0.38 s (2560-wide dense + more calls).
+- [x] gemm16 dense products (FN): 1502 calls, 1642.9 ms profiled after the block-order swap (e519d575a, 2026-12-17: the larger
+  operand now rides the grid's fast axis so it is read once - the two big shapes were DRAM-bound on W re-reads at ~90% of peak;
+  swapped shapes -26.9 ms, bits identical).  WORKSTREAM CLOSED - every other lever measured and rejected, all recorded in the
+  kernel comment + plan-gemm16-amd.md (untracked): BN=64 tiles lose to the per-wave ILP drop (the ~75 TF/s ceiling is
+  intra-wave-ILP-bound at 2 waves/SIMD - every 2-CTA/CU tile split has the same problem); 2-deep register prefetch spills
+  (live set ~288 > 256 cap, 2.6x slower); ~6% of calls hit a stochastic 2.3-2.5x slow mode (~65 ms, positions random across
+  runs, timeline serialized, no clock event - no code fix found); tile-blocked (super-tile) scheduling for T16671xN12288
+  TRIED AND REVERTED 2026-12-17 (bits-proven after fixing a non-surjective remap that dropped 78 tiles; clean-run win only
+  -2.9 ms vs -13 predicted - 2.3 in-flight regions thrash the 8 MB cache - and BLOCKED=false codegen drifted +6.6 ms net;
+  see plan file for the padded-grid bijection and the run-contamination currency lesson).  thin_kernel_amd<false> separately:
+  96 calls / 23.9 ms (N<=256).
 - Note: ROCm reports `hipDeviceAttributeMultiprocessorCount` = **42** on this 84-CU card (rocminfo says 84; HIP counts half -
   hypothesis: wave32 slots).  Everything grid-sized off `cudaDevAttrMultiProcessorCount` sees 42; the tuning so far was measured
   with it, so treat as a hypothesis, not a known loss.
