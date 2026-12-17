@@ -8,6 +8,13 @@
 namespace basalt::kernels::wgemm::detail {
 namespace {
 constexpr int RS = 64, CH = 128, ST = 4, MW = 1;
+#if defined(__HIP_PLATFORM_AMD__)
+// BF16's four stages are exactly 64 KiB of dynamic shared memory; with the kernel's static shared variables that is past gfx1100's 64 KiB LDS and the
+// launch fails ("invalid argument").  Three stages change only the copy / compute overlap, not the sums.
+constexpr int ST_BF16 = 3;
+#else
+constexpr int ST_BF16 = ST;
+#endif
 }
 
 template <int KW, int NT> Kernel make_sliced() {
@@ -32,8 +39,8 @@ const Kernel& f8(int kw, int nt) {
 
 const Kernel& bf16(int nt) {
     constexpr int B = (int) Format::Bf16;
-    static const Kernel k1 = make_kernel<B, RS, 1, CH, ST, 1, MW>(), k2 = make_kernel<B, RS, 1, CH, ST, 2, MW>(),
-                        k4 = make_kernel<B, RS, 1, CH, ST, 2, MW, 2>(), k8 = make_kernel<B, RS, 1, CH, ST, 2, MW, 4>();
+    static const Kernel k1 = make_kernel<B, RS, 1, CH, ST_BF16, 1, MW>(), k2 = make_kernel<B, RS, 1, CH, ST_BF16, 2, MW>(),
+                        k4 = make_kernel<B, RS, 1, CH, ST_BF16, 2, MW, 2>(), k8 = make_kernel<B, RS, 1, CH, ST_BF16, 2, MW, 4>();
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
 
