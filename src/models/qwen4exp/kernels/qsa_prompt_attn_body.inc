@@ -37,6 +37,8 @@ __device__ __forceinline__ uint32_t pack_h2(float lo_k, float hi_k) {   // eleme
 // the parts, in order: each is included once per shape, like this file
 #include "qsa_prompt_attn_body_gather.inc"
 #include "qsa_prompt_attn_body_warp.inc"
+// the AMD matrix-core kernel (int8 K/V), defined on AMD HIP builds; it defines Q4_PA_NATIVE when it does
+#include "qsa_prompt_attn_body_native.inc"
 
 namespace Q4_NS {
 namespace {
@@ -129,6 +131,11 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     }
     if (pools.k_q != nullptr) {
         if (!pools.v_q || !pools.k_scale || !pools.v_scale) return false;
+#ifdef Q4_PA_NATIVE
+        // AMD: the matrix-core kernel first (any G <= 16, incl. Flash-Next's 12 heads/KV); the warp kernel below
+        // is the fallback (its NVIDIA-fragment staging is the slow path on AMD)
+        if (launch_native<false>(q, pools, ids, steps, cap, s, attn, n_q, st, nullptr, nullptr)) return true;
+#endif
         return launch_warp<KV3_INT8, false>(q, pools, ids, steps, cap, s, attn, n_q, st, nullptr, nullptr);
     }
     if (!pools.k_pool || !pools.v_pool) return false;
@@ -150,6 +157,9 @@ bool qsa_prompt_attn_gated(const float* q, const QsaAttnPools& pools, const int3
     if (pools.v_q4) return false;   // hybrid K8V4: no gated kernel for it
     if (pools.k_q != nullptr) {
         if (!pools.v_q || !pools.k_scale || !pools.v_scale) return false;
+#ifdef Q4_PA_NATIVE
+        if (launch_native<true>(q, pools, ids, steps, cap, s, nullptr, n_q, st, q_full, out16)) return true;
+#endif
         return launch_warp<KV3_INT8, true>(q, pools, ids, steps, cap, s, nullptr, n_q, st, q_full, out16);
     }
     if (!pools.k_pool || !pools.v_pool) return false;

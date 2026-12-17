@@ -19,6 +19,9 @@
 #include <cstdlib>
 #include <type_traits>
 #include "basalt/log.hpp"
+#include "basalt/kernels/fastpath.hpp"   // for the body's native kernel; the .inc files never include headers (the
+                                          // body is included inside a namespace, and libstdc++ headers cannot be
+                                          // included inside one)
 
 #include "basalt/models/qwen4exp/shape.hpp"
 

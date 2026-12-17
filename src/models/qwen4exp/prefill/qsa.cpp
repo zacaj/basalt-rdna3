@@ -17,6 +17,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/kernels/fastpath.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -472,13 +473,15 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                                m.attn_h, T, m.cs)));
     if (!gated) {
         if (fused) basalt::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);   // the fallback kernels take rotated q
-        if (!basalt::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn, T, m.cs))
+        if (!basalt::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn, T, m.cs)) {
+            basalt::fastpath_declined("qsa_prompt_attn", "the batch kernels declined, the FP32 decode kernel runs");
             for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
                 const int64_t nb = std::min(m.attn_batch, T - t0);
                 basalt::kernels::qsa_decode_attn_batch(m.q + t0 * ZV, pools, m.sel_ids + t0 * m.cap,
                                                        m.steps_dev + t0 * basalt::kernels::kStepCount, m.cap,
                                                        s, m.attn_scratch, m.attn + t0 * ZV, nb, m.cs);
             }
+        }
         if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * NH, m.cs);
         gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, NH);
     }
