@@ -302,9 +302,17 @@ void thin_launch(bool f16, const uint16_t* X, ThinSegs& sg, int64_t T, int64_t K
 // Y[T, N] (+)= X[T, K] . W[N, K]^T for any N, bf16 or f16 in, FP32 out, on RDNA3's 16 x 16 x 16 WMMA: a block is 128 tokens x 128 rows
 // (8 waves of 32 x 64) over K in steps of 64, the next step's global loads in flight while this one's products run.  Each output is
 // one FP32 chain over K in order (the accumulator goes through every product), so a token's bits depend on nothing but K - not on T,
-// the tile it falls in, or the launch around it.
+// the tile it falls in, or the launch around it.  That includes the block ORDER: XFAST picks which tile index runs on the grid's
+// fast axis, and the launcher sets it so the larger operand's tiles are shared by consecutive blocks (read once from DRAM) while the
+// smaller one re-streams per wave - the two big FN shapes were DRAM-bound on W re-reads at ~90% of peak until this (2026-12-17).
 constexpr int GM_BM = 128, GM_BN = 128, GM_BK = 64, GM_LD = GM_BK + 8;
-template <bool F16>
+// XFAST is a template parameter, not a runtime one: a runtime select on blockIdx cost more than the swap won
+// (the non-swapped shapes - compiled from the same binary - regressed up to +52% on the longest-K shape,
+// 2026-12-17 s1 A/B; a select on the block indices evidently perturbed codegen for every instantiation).
+// BN=64 tiles were tried and reverted the same day: removing the N=320 shape's 20% edge waste lost to the
+// per-wave ILP drop (4 fragments instead of 8 cost ~17% of the issue rate - the 2 waves/SIMD ceiling is
+// intra-wave-ILP-bound; any 2-CTA/CU tile split has the same problem, see plan-gemm16-amd.md step 3).
+template <bool F16, bool XFAST>
 __global__ void __launch_bounds__(256) gemm16_amd_kernel(const uint16_t* __restrict__ X, const uint16_t* __restrict__ W, float* __restrict__ Y,
                                                           int T, int N, int K, int64_t ldy, float beta) {
 #if !defined(__GFX11__)
@@ -313,8 +321,8 @@ __global__ void __launch_bounds__(256) gemm16_amd_kernel(const uint16_t* __restr
     __shared__ __attribute__((aligned(16))) uint16_t As[GM_BM * GM_LD];
     __shared__ __attribute__((aligned(16))) uint16_t Bs[GM_BN * GM_LD];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, wm = wave & 3, wn = wave >> 2;
-    const int64_t t0 = (int64_t) blockIdx.y * GM_BM;
-    const int n0 = (int) blockIdx.x * GM_BN, KT = K / GM_BK;
+    const int64_t t0 = (int64_t)(XFAST ? blockIdx.x : blockIdx.y) * GM_BM;
+    const int n0 = (int)(XFAST ? blockIdx.y : blockIdx.x) * GM_BN, KT = K / GM_BK;
     int4 ra[4], rb[4];
     auto gload = [&](int kt) {
 #pragma unroll
@@ -744,9 +752,20 @@ void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int
         std::fprintf(stderr, "GT type %d T %lld N %lld K %lld ldy %lld beta %g\n", type, (long long) T, (long long) N, (long long) K, (long long) ldy, (double) beta);
 #if defined(__HIP_PLATFORM_AMD__)
     if ((type == CUDA_R_16BF || type == CUDA_R_16F) && gemm16_fits(X, W, T, N, K, beta)) {
-        const dim3 grid((unsigned) ((N + GM_BN - 1) / GM_BN), (unsigned) ((T + GM_BM - 1) / GM_BM));
-        if (type == CUDA_R_16F) gemm16_amd_kernel<true><<<grid, 256, 0, (cudaStream_t) stream_>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
-        else gemm16_amd_kernel<false><<<grid, 256, 0, (cudaStream_t) stream_>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
+        // Fast axis = the larger operand (both are 2 bytes, K cancels: N > T), so consecutive blocks share its tiles and
+        // it is read once while the smaller one re-streams per wave.  Pure scheduling - the per-output K chain is
+        // untouched, so the bits do not move (see the kernel comment).
+        const bool is_x_fast = N > T;
+        const unsigned nbx = (unsigned) ((N + GM_BN - 1) / GM_BN), nby = (unsigned) ((T + GM_BM - 1) / GM_BM);
+        const dim3 grid(is_x_fast ? nby : nbx, is_x_fast ? nbx : nby);
+        const bool f16 = type == CUDA_R_16F;
+        if (is_x_fast) {
+            if (f16) gemm16_amd_kernel<true, true><<<grid, 256, 0, (cudaStream_t) stream_>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
+            else gemm16_amd_kernel<false, true><<<grid, 256, 0, (cudaStream_t) stream_>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
+        } else {
+            if (f16) gemm16_amd_kernel<true, false><<<grid, 256, 0, (cudaStream_t) stream_>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
+            else gemm16_amd_kernel<false, false><<<grid, 256, 0, (cudaStream_t) stream_>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
+        }
         ck(cudaGetLastError() == cudaSuccess ? CUBLAS_STATUS_SUCCESS : HIPBLAS_STATUS_EXECUTION_FAILED, "gemm16");
         return;
     }
