@@ -624,6 +624,12 @@ void swiglu(const Args& a) {
 }  // namespace
 
 bool takes(Table t, int64_t K, int T) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // The tiles are sized for NVIDIA (up to 99 KiB of shared memory, cp.async, ldmatrix): on gfx11 a launch fails with "invalid argument".  The
+    // callers take the window gemm's Q8 kernel instead (same products, other tiling).
+    (void) t; (void) K; (void) T;
+    return false;
+#endif
     if (K % 256 != 0 || K > (1 << 20) || T < 1) return false;
     const bool sliced = K % 1024 == 0;   // whole K groups of the widest sliced tile
     switch (t) {
