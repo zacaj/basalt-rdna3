@@ -204,6 +204,8 @@ Redirected output stays plain, as does output with `TERM=dumb`.
 | `BASALT_I8_RASTER` | The int8 prompt GEMM's raster group in token tiles: `0` tokens fastest, N that many tiles a group. Unset: tokens fastest below 64 MB of L2, 4 tiles above. |
 | `BASALT_QSA_UNION_CAP` | Qwen4-35B-A3B and Flash-Next prompt reads: cap of the sparse-attention union kernel in blocks, 1 up to its limit. For sweeps; the output is deterministic for a cap. |
 | `BASALT_QSA_DUMP` | Path: append each prompt chunk's sparse-attention selection to this file, to compare with another implementation. |
+| `BASALT_QSA_NATIVE` | AMD builds: `0` runs the warp-kernel fallback instead of the matrix-core prompt-attention kernel (the one the union kernel's declines fall through to). On by default. |
 | `BASALT_EXP_DRAFT_COST` | `1`: batch rounds price their draft rows in the draft cost model. An experiment switch. |
+| `BASALT_FASTPATH_WARN` | Fast-path decline warnings (`... declined (...): slower path runs`): `0` off, `1` once per path and reason per process (default), `2` every decline. |
 
 Build-time variables (`BASALT_MODELS` and the other CMake options) are in [building](../building.md).
