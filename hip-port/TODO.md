@@ -62,6 +62,12 @@ Profile basis: 2048-token prefill of Qwen4-35B-A3B-IQ3_XXS, `--spec 2 --prefill 
 
 ## Decode
 
+- [ ] intermittent CLI decode crash (2026-12-17, J sweep): fn-w4096 at J=96 died with "basalt: error: verify:
+      timed out at layer 26; device plan: ring 26 published (entries: VRAM 15, peer 0, CPU 65), host flag 26;
+      its GPU waits were released and the GPU finished" (exit 1) after prefill completed (2418.8 ms).  A rerun
+      of the same cell was clean (no recurrence), and mul_mat_q is prefill-only, so this is unrelated to the J
+      knob - a device-plan ring timeout under the CLI's spec-8 windows.  Distinct from the serve warmup's
+      invalid-argument latch and the shutdown SIGSEGV above.
 - NOTE (2026-12-16): the "91.9 tok/s" decode figures below came from prompt p_c, where the prompt-lookup (suffix) drafter happened to hit; that prompt
   swings 76.6 greedy / 90.8 sampled with it on.  Real plain decode on the 7900 XT (code/prose prompts, drafting off) is ~78 tok/s greedy AND sampled
   (temp 0.5 / 1.0, top-k 20 or off: 75-79) - there is no sampler slowdown.  Strata's no-spec is 94 (code) / 88 (prose), so plain decode is ~17-20%
