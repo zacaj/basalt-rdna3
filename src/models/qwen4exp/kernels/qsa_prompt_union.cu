@@ -8,6 +8,7 @@
 // (QK = K * Q^T, PV = V^T * P). The union is built in ascending block order with a bitmap (deterministic) in place of
 // NInfer's hash table. A tile whose union passes the cap (ULIMIT blocks, or less), or whose last query reads more than
 // UDEPTH cells, takes NInfer's split-D kernel instead, per query.
+#include "basalt/kernels/fastpath.hpp"
 #include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -23,6 +24,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 
 // One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
@@ -261,22 +263,37 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
                            int64_t n_q, void* scratch, uint64_t scratch_bytes, void* stream, int8_t* q_codes,
                            float* q_scales) {
     if (n_q <= 0) return true;
-    if (s.head_dim != 256 || s.n_head != (int64_t) UHEADS * s.n_head_kv || s.idx_block != 4 || cap <= 0 || !ids ||
-        !steps || !pools.page_table || cap > 4 * 513 || scratch == nullptr ||
-        scratch_bytes < qsa_prompt_union_scratch_bytes(n_q) || (q_codes && (!q_full || !q_scales || s.n_head_kv > 8)))
+    // every decline says why through the fastpath facility (once per reason per process by default): a caller that
+    // ends up on the warp or decode kernel should be able to see that the union path was offered and refused
+    auto decline = [](const char* why) {
+        basalt::fastpath_declined("qsa_prompt_attn_union", why);
         return false;
-    if (pools.k_q80 || pools.v_q51) return false;
+    };
+    if (s.head_dim != 256) return decline("head_dim is not 256");
+    if (s.n_head != (int64_t) UHEADS * s.n_head_kv) {
+        char why[160];
+        snprintf(why, sizeof why, "%lld query heads over %d KV heads, the kernel is built for %d per KV head",
+                 (long long) s.n_head, (int) s.n_head_kv, UHEADS);
+        return decline(why);
+    }
+    if (s.idx_block != 4) return decline("idx_block is not 4");
+    if (cap <= 0 || !ids || !steps || !pools.page_table) return decline("no selection");
+    if (cap > 4 * 513) return decline("cap is past the union's depth");
+    if (scratch == nullptr || scratch_bytes < qsa_prompt_union_scratch_bytes(n_q)) return decline("the scratch is too small");
+    if (q_codes && (!q_full || !q_scales || s.n_head_kv > 8))
+        return decline("the i8 image wants q_full and q_scales, and at most 8 KV heads");
+    if (pools.k_q80 || pools.v_q51) return decline("K8V5 pools");
     const bool fp4 = pools.k_q4 != nullptr;
     const bool q8 = !fp4 && pools.k_q != nullptr;
     if (fp4) {
         if (!pools.v_q4 || !pools.kv_fp4 || ((uintptr_t) pools.k_q4 & 15) != 0 || ((uintptr_t) pools.v_q4 & 15) != 0)
-            return false;
+            return decline("the NVFP4 pools are incomplete or unaligned");
     } else if (pools.v_q4) {
-        return false;
+        return decline("int8 K with NVFP4 V: no union kernel");
     } else if (q8) {
-        if (!pools.v_q || !pools.k_scale || !pools.v_scale) return false;
+        if (!pools.v_q || !pools.k_scale || !pools.v_scale) return decline("the int8 pools are incomplete");
     } else if (!pools.k_pool || !pools.v_pool) {
-        return false;
+        return decline("no KV pools");
     }
     cudaStream_t st = (cudaStream_t) stream;
     UnionTile* tiles = reinterpret_cast<UnionTile*>(((uintptr_t) scratch + 255) & ~(uintptr_t) 255);

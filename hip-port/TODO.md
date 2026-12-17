@@ -24,6 +24,41 @@ Profile basis: 2048-token prefill of Qwen4-35B-A3B-IQ3_XXS, `--spec 2 --prefill 
 - [x] memset fills: not a prefill cost - the 43 ms were two 21 ms start-up zeroings of the expert cache (cache_size.cpp / cache_fill.cpp);
   the 140 fills during prefill total ~1 ms.
 - [ ] 4 bf16 products still go to hipBLASLt (K or pointer alignment misses `gemm16_fits`).
+- [ ] kv=fp8 fails to load swift (int8 works): [server] error: Swift-Flash-Next-IQ3_XXS did not load: qsa_dec_attn: shared-memory opt-in failed: invalid argument; SIGABRT in idle
+- [ ] crash after running code-25k and then p50 back to back on swift: 
+      [server] error: engine reported mtp: swapping the K/V failed
+      [server] s1 done  pp=26277/0c  tg=0  end=error
+      12-17 00:51:38 basalt serve: warning: conversation cache: restoring a parked conversation failed (mtp: swapping the K/V failed); reading the prompt from the start
+      12-17 00:51:38 basalt serve: error: mtp: swapping the K/V failed
+      12-17 00:51:40 basalt crash: error: SIGSEGV at 0x1 in idle
+- [ ] the engine's `--serve` mode aborts on the first prompt read with speculation on, dflash2 packs:
+      `tools/greedy_identity.py` (its BASE is `--spec 7`) - both Qwen4-35B-A3B-IQ3_XXS-mtp-dflash2 and
+      Swift-Qwen3.8-Flash-Next-IQ3_XXS-mtp-dflash2: "warning: a CUDA error was pending before slot 0's read:
+      invalid argument" then "error: dequant launch: invalid argument" (dequant_bf16.cu - likely a pending async
+      error surfacing at the next sync check).  `--spec 0` runs (bisected 2026-12-17).  Not prompt size (400-token
+      and 8189-token fixtures both crash), not max-context (8192 and 32768 both crash), not QSA prompt attention
+      (reproduces with BASALT_QSA_NATIVE=0, and Q4's union path accepts before attention runs).  The CLI generate
+      mode DOES run the same packs with the default spec (8-round windows) - so the trigger is the serve-mode +
+      spec interaction, or spec 7 itself.  Suspect: the DFlash-2 drafter's AMD path (3-stage BF16 window gemm,
+      commit e207ed04a); dequant_bf16 is that family.  Found while testing the native prompt-attention kernel (W);
+      W's code is not on the crashing path.
+      UPDATE: likely ONE bug, two surfacing points.  With --spec 0 the same engine latches "invalid argument"
+      during the serve-only warmup reads ("prompt path warmed by two internal prompts of 8190 and 4353 tokens",
+      sized off --max-context) - reproduced on the A/B's native-off ref side (pre-W kernel sequence), on FN only
+      (Q4's identical warmup did not latch); VRAM is tight there (a 3.39 GiB buffer ask with 0.90 GiB free).  The
+      spec-7 run latched the same error and surfaced it at dequant's check; spec 0 limped until the window-end
+      drain reported it ("verify: an error latched at the window's end").  The user's serve configs (ctx 200000,
+      kv-resident) don't hit it.
+- [ ] serve shutdown SIGSEGV: `basalt serve --config` on both packs (W build, 2026-12-17) - request completes
+      cleanly (end=stop / end=length, DRAFTS line printed), then on the server's stop the engine dies with
+      "basalt crash: error: SIGSEGV at 0x1 in idle" before "[server] stopped".  Same signature as the 00:51
+      code-25k/p50 crash above (that one had a K/V-swap failure first) AND the user's 12-16 23:36 run
+      (cache dir 940fc712322ce9b4) - so it predates this session's changes.  A teardown race?  W's kernels are
+      not on the shutdown path.
+- [ ] draft_tally prints "DRAFTS 0 0 0 0 -" on MTP-drafter runs that accepted drafts: the FN serve request logged
+      "drafts accepted 16 of 21" (and the Q4 one 20 of 41) yet the DRAFTS line shows 0 rounds - the tally's
+      add() sits in the spec-window loop and the MTP acceptance path does not go through it (or vice versa).
+      Observation-only bug; the DONE line's own accepted/offered figures are right.
 
 ## Decode
 
@@ -197,6 +232,60 @@ Profile basis: 2048-token prefill of Qwen4-35B-A3B-IQ3_XXS, `--spec 2 --prefill 
 - [ ] try to avoid the fp16 conversion of the INT8 KV: every attention kernel expands the codes to fp16 in LDS (`v_expand8`, union `expand()`) before the
   WMMA.  RDNA3 has an int8 WMMA (`wmma_i32_16x16x16_iu8`): QK^T could run on the codes directly (scale per 64-dim group applied to the partial sums,
   Q quantized to int8) and skip the expand pass and its LDS traffic; PV needs P quantized (or stay f16 for V).  Costs accuracy - compare logits.
+
+## Flash-Next (Qwen3.8) prefill
+
+Profile basis 2026-12-17: `bin/basalt --model Swift-Qwen3.8-Flash-Next-IQ3_XXS-mtp-dflash2.basalt --tokens-file data/bench/prefill.ids
+(16671 tokens) --kv int8 --max-context 32768 --max-new 8` under `rocprofv3 --kernel-trace --stats` (results DBs in
+`~/tmp/basalt-prefill-1217/{fn,q4}/`), same command on the Qwen4-35B-A3B IQ3_XXS pack for the baseline.
+**FN 15190 ms = 1097.5 tok/s vs Q4 4775 ms = 3491 tok/s** (Q4: 2 chunks, FN: 1 chunk of 16896 - FN's 2.33 MB expert blobs raise the
+auto cap to 32768).  FN geometry from the GGUF: 48 layers, 24 q heads / 2 kv heads, key 256, 512 experts (10 used), ff 640,
+ssm state 128 / group 16 / time_step_rank 48.
+
+- [x] **Attention was 43% of FN prefill and ran the wrong kernel - fixed 2026-12-17 by the native prompt-attention kernel (W)**.
+  Diagnosis (kept): the union WMMA kernel's guard (`qsa_prompt_union.cu` `union_impl`: `s.n_head != UHEADS * s.n_head_kv`,
+  UHEADS=8) needs 8 q heads per KV head - Q4 is 16/2 = 8, FN is 24/2 = **12** - so prefill fell back to the v3 warp kernel
+  (`qsa_prompt_attn_body_warp.inc`): **12 calls x 550 ms = 6.6 s** (per token per QSA layer FN 33 us vs Q4's union 5.3 us).  On AMD
+  the warp kernel's m16n8 MMA is the shuffle-emulated helper class (~24-40 shuffles an MMA), its cp.async staging is the shim's
+  synchronous load, and 42.5 KiB of LDS left one 4-wave CTA per CU with 824 B of scratch spills.
+  Fix: `qsa_prompt_attn_body_native.inc` - an AMD-native per-(query, KV head) kernel modeled on Strata's
+  `prompt_attn_wmma_kernel` (the reference RDNA3 implementation): q and the K codes load STRAIGHT into wave32 WMMA fragments from
+  global memory (no fragment rearrangement), only each wave's 64-dim V slice goes through LDS (72-byte trimmed rows), the next
+  chunk's gathers prefetch in registers, 17,984 B of LDS fits three CTAs a CU, and one M16 tile takes any G <= 16.  It takes the
+  int8-union-decline path for any geometry; the warp kernel stays the fallback (`BASALT_QSA_NATIVE=0`).  Declines now say why
+  (`include/basalt/kernels/fastpath.hpp`, `BASALT_FASTPATH_WARN` 0/1/2 - once per reason per process by default).
+  Results (same command, same profiler as the basis above; re-profile `~/tmp/basalt-prefill-1217/perf/fn-native/`): attention
+  6604 ms -> **476 ms** (12 x 39.7 ms, 13.9x; vgpr 184, zero spills, 2.38 us/token/QSA-layer vs Q4's union 5.3); prefill
+  15497 -> **8206 ms = 2031.6 tok/s** (bare CLI 1191 -> 2080) - past Strata's 1690-1950 for this model, so the items below are
+  the next levers, not gates to 2k.  Q4 untouched: the union guards only gained decline logging (logically identical conditions),
+  greedy A/B identical (620 tokens over 3 requests), CLI 3431 vs 3342 tok/s before.  FN native-vs-warp greedy is noise class: the
+  engine is deterministic across processes (control run: all 3 prompts identical), the `fact` prompt is identical, and both
+  divergences decode to plausible near-ties (token 0: "The user wants a" / "We need to write"; token 90: a mid-reasoning style
+  split on a word problem).  temp=1 serve is coherent on both configs (FN 70 tok/s with MTP drafts 75%; Q4 127 tok/s, spec 4,
+  drafts 49%).  Known traps hit while verifying (all pre-existing, see the crash entries above): the serve warmup reads latch
+  "invalid argument" at --max-context 8192 on FN, and the shutdown SIGSEGV.  Decline path checked with
+  `BASALT_QSA_UNION_CAP=1` on both packs (both clean): FN declines (heads) and runs native; Q4 stays on the union's own
+  split-D (2974 vs 3431 tok/s - the cap narrows the union's internal tile limit, not a decline), and native at G=8 is
+  unreachable for Q4 in production anyway (the union accepts int8 G=8; every other KV format branches before the
+  int8 dispatch).
+- [ ] FN's own prefill kernel variants run ~3x the a3b-tuned ones per call (namespaces `prefill_flash::` vs `prefill_a3b::`):
+  gr_up_mix 96 x 3.1 ms = 0.30 s (a3b: 160 x 1.1 = 0.17), moe_combine<10> 48 x 3.7 ms = 0.18 s (a3b moe_combine<8>: 80 x 1.1 = 0.09),
+  hc_read 94 x 2.0 ms = 0.18 s (a3b: 156 x 0.7 = 0.11).  The a3b path got tuned; the flash path has not.
+- [ ] `gdn_chunk_kernel_wmma<__hip_bfloat16, 48>`: 36 x 23.2 ms = 0.83 s vs Q4's `<bf16, 32>` 60 x 6.3 ms (per chunk per GDN layer
+  23 ms vs 6.3 ms = 3.7x for 1.5x the value heads).  The HV=48 instantiation is the slow one (decode has the same 48-heads note).
+- [ ] expert streaming: FN streams 19756 of 24447 expert activations (81%; 25.68 GiB of experts the 13.5 GiB cache does not hold,
+  "RAM budget 54.32 GiB holds" them) vs Q4 4949/16305 with 0.00 GiB outside the cache.  Engine-side host time was 89.9 ms and the
+  merged kernel busy is 14.3 s of the 15.2 s prefill, so DMA streaming is mostly overlapped - but this profile did not trace
+  memory copies (`--memory-copy` not enabled); rerun with it to quantify the H2D volume on the critical path.
+- [ ] MMQ on Swift's mixed i-quants (types 42/21/22/20/17/16/18): ~2.6 s total across 3035 calls, avg 0.7-1.3 ms (Q4's formats ~1.0 s).
+- [ ] bf16 dense `gemm16_amd_kernel<true>`: 1344 x 1.08 ms = 1.45 s vs Q4 780 x 0.49 ms = 0.38 s (2560-wide dense + more calls).
+- Note: ROCm reports `hipDeviceAttributeMultiprocessorCount` = **42** on this 84-CU card (rocminfo says 84; HIP counts half -
+  hypothesis: wave32 slots).  Everything grid-sized off `cudaDevAttrMultiProcessorCount` sees 42; the tuning so far was measured
+  with it, so treat as a hypothesis, not a known loss.
+- Note: the two startup warnings are benign on HIP - the "CUDA 12.0 headers / 71726.43 runtime" check compares CUDART_VERSION with
+  `hipRuntimeGetVersion` (ROCm's version in CUDA format; `load/sources.cpp:38`, cosmetic), and "mid_chain: device not covered"
+  x2 is the sm_90+ persistent GDN kernel (needs 101376 B optin smem, RDNA3 has 64 KiB) warning once per compiled variant
+  (default + `mid_chain_a3b.cu`); both already deferred items.
 
 ## Correctness / hygiene
 
