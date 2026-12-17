@@ -178,7 +178,10 @@ def request_timings(prompt_tokens: int, generated: int, last: dict, *, windows: 
             **({"decode_windows": windows, "decode_window_tokens": window_tokens} if windows else {}),
             # draft counts only when reported
             **({"draft_n": int(last["drafts_offered"]), "draft_n_accepted": int(last["drafts_accepted"])}
-               if last.get("drafts_offered") is not None else {})}
+               if last.get("drafts_offered") is not None else {}),
+            # llama's names: the drafts per verify round (min/max/avg over rounds) and [accepted, tested] per position
+            **({"draft_depth": last["draft_depth"]} if last.get("draft_depth") else {}),
+            **({"draft_pos": last["draft_pos"]} if last.get("draft_pos") else {})}
 
 
 def _refuse_images(why: str):
