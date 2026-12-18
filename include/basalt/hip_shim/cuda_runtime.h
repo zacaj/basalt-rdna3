@@ -93,6 +93,14 @@ using cudaFunction_t = hipFunction_t;
 #define cudaMemcpy hipMemcpy
 #define cudaMemcpyAsync hipMemcpyAsync
 #define cudaMemcpyPeerAsync hipMemcpyPeerAsync
+#define cudaMemcpyAttributes hipMemcpyAttributes
+#define cudaMemcpySrcAccessOrderStream hipMemcpySrcAccessOrderStream
+// CUDA 13's batched copy has no failure-index out-parameter; HIP's takes one
+inline cudaError_t cudaMemcpyBatchAsync(void* const* dsts, const void* const* srcs, size_t* sizes, size_t count, hipMemcpyAttributes* attrs,
+                                        size_t* attrs_idxs, size_t n_attrs, hipStream_t stream) {
+    size_t fail_idx = 0;
+    return hipMemcpyBatchAsync(const_cast<void**>(dsts), const_cast<void**>(srcs), sizes, count, attrs, attrs_idxs, n_attrs, &fail_idx, stream);
+}
 #define cudaMemset hipMemset
 #define cudaMemsetAsync hipMemsetAsync
 #define cudaGetDevice hipGetDevice
