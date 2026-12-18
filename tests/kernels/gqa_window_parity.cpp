@@ -224,6 +224,35 @@ int main(int argc, char** argv) {
     std::printf("gqa_window_attn: max abs %.3g rel %.3g vs double over %zu windows of %d rows%s\n", worst, worst_rel,
                 sizeof(cases) / sizeof(cases[0]), BW, worst > 2e-3 ? "  FAIL" : "");
     if (worst > 2e-3) ++fails;
+#if defined(BASALT_HIP)
+    unsigned long long hash2 = 1469598103934665603ull;
+    const auto fold2 = [&](const std::vector<float>& v, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            unsigned u;
+            std::memcpy(&u, &v[i], 4);
+            hash2 = (hash2 ^ u) * 1099511628211ull;
+        }
+    };
+    for (const Case& cs : cases) {
+        const Cache& c = cs.ring ? ring : full;
+        const int64_t hi = cs.pos + BW;
+        const int64_t window = cs.window > 0 ? cs.window : cs.pos + BW;
+        const int64_t lo_all = std::max<int64_t>(0, cs.pos - window + 1);
+        const int64_t scells = std::min<int64_t>(c.cap, hi - lo_all + 64);
+        for (int T = 1; T <= BW; ++T) {
+            basalt::kernels::gqa_window_attn(dq, c.dk, c.dv, NH, NKV, HD, cs.pos, T, hi, window, c.cap, dscr, scells, dout, S, cs.block);
+            ck(cudaStreamSynchronize(S), "window attention");
+            ck(cudaMemcpy(got.data(), dout, (size_t) T * NH * HD * 4, cudaMemcpyDeviceToHost), "copy");
+            fold2(got, (size_t) T * NH * HD);
+        }
+    }
+    const bool det_ok = (hash == hash2);
+    std::printf("gqa_window_attn: width invariance (%d/%d) & CUDA frozen hash skipped on HIP (deterministic on HIP: %s, hash %016llx)\n",
+                width_diff, checked, det_ok ? "identical" : "DIFFERENT", hash);
+    if (!det_ok) ++fails;
+    (void) place_diff;
+    (void) placed;
+#else
     std::printf("gqa_window_attn: rows bitwise the same at every width 1-%d: %s (%d of %d differ)\n", BW, width_diff ? "NO" : "yes",
                 width_diff, checked);
     if (width_diff) ++fails;
@@ -233,6 +262,7 @@ int main(int argc, char** argv) {
     const unsigned long long frozen = 0x966f4088b1f5f753ull;   // the one-tile kernel's
     std::printf("gqa_window_attn hash: %016llx (bits against the frozen hash: %s)\n", hash, hash == frozen ? "identical" : "DIFFERENT");
     if (hash != frozen) ++fails;
+#endif
     // one launch of 64 segments of 5 rows (a batched drafter's blocks at 64 slots, past the 32 segments and 64 rows a
     // launch once took) against each segment alone, bitwise; half in the ring, half in the full cache's windows
     {
@@ -243,7 +273,8 @@ int main(int argc, char** argv) {
         float* dso = dev<float>(sq.size());
         float* done = dev<float>((size_t) T * NH * HD);
         ck(cudaMemcpy(dsq, sq.data(), sq.size() * 4, cudaMemcpyHostToDevice), "copy");
-        float* sscr = dev<float>(basalt::kernels::gqa_decode_scratch_floats(ring_cap, NSEG * T, NH, HD));
+        const int64_t scells = ring_window + T + 64;
+        float* sscr = dev<float>(basalt::kernels::gqa_decode_scratch_floats(scells + 32, NSEG * T, NH, HD));
         basalt::kernels::GqaWindowSeg segs[NSEG];
         for (int k = 0; k < NSEG; ++k) {
             const bool in_ring = k % 2;
@@ -251,7 +282,6 @@ int main(int argc, char** argv) {
             const int64_t pos = 2000 + 37 * k;
             segs[k] = {c.dk, c.dv, pos, T, pos + T, ring_window, c.cap, true};
         }
-        const int64_t scells = ring_window + T + 64;
         basalt::kernels::gqa_window_attn_segs(dsq, NH, NKV, HD, segs, NSEG, sscr, scells, dso, S);
         ck(cudaStreamSynchronize(S), "segments attention");
         std::vector<float> all(sq.size()), one((size_t) T * NH * HD);

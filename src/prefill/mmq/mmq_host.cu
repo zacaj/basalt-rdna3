@@ -8,6 +8,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <vector>
 #include "basalt/log.hpp"
@@ -24,6 +25,9 @@ int ggml_cuda_get_device() {
 }
 
 void ggml_cuda_func_load(const void * symbol) {
+#if defined(__HIP_PLATFORM_AMD__)
+    (void) symbol;
+#else
     using Load = CUresult (CUDAAPI *)(CUfunction);
     static const Load load = [] {
         void * p = nullptr;
@@ -39,6 +43,7 @@ void ggml_cuda_func_load(const void * symbol) {
     CUDA_CHECK(cudaGetFuncBySymbol(&f, symbol));
     if (load == nullptr || load((CUfunction) f) != CUDA_SUCCESS)
         GGML_ABORT("cannot load a kernel (cuFuncLoad)");
+#endif
 }
 
 const ggml_cuda_device_info & ggml_cuda_info() {
@@ -58,6 +63,12 @@ const ggml_cuda_device_info & ggml_cuda_info() {
             auto & d = in.devices[id];
             d.smpbo = (size_t) attr(cudaDevAttrMaxSharedMemoryPerBlockOptin);
             d.nsm = basalt::core::plan_sms(id);   // the stream-k split: the planning card's, so a stage computes its bits
+#if defined(__HIP_PLATFORM_AMD__)
+            hipDeviceProp_t prop{};
+            if (hipGetDeviceProperties(&prop, id) == hipSuccess && std::strncmp(prop.gcnArchName, "gfx12", 5) == 0) {
+                d.nsm *= 2;
+            }
+#endif
             d.warp_size = attr(cudaDevAttrWarpSize);
         }
         return in;

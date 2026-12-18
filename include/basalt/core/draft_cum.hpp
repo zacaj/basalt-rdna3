@@ -13,7 +13,7 @@
 #include <cfloat>
 #include <cmath>
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #define DRAFT_CUM_HD __host__ __device__
 #else
 #define DRAFT_CUM_HD
