@@ -125,13 +125,39 @@ template <int KT>
 __global__ void moe_combine_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
                                    const float* __restrict__ w, const uint16_t* __restrict__ shared,
                                    const float* __restrict__ sg, uint16_t* __restrict__ bo, int64_t T) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= T * N) return;
-    const int64_t t = i / N, d = i % N;
-    float s = 0.0f;
+    // One thread per four consecutive output elements (a float4 of each Dm row, a uint2 of shared and bo).  N % 4 == 0
+    // keeps all four in one token and every access 8/16-byte aligned; each element's fmaf chain keeps the scalar
+    // kernel's exact order and sigm(sg[t]) is the same value, so the bits are identical - a quarter of the memory
+    // instructions, a quarter of the threads, and one sigm per four elements instead of per element.
+    const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i4 >= T * (N / 4)) return;
+    const int64_t t = i4 / (N / 4);
+    const int d0 = (int) (i4 % (N / 4)) * 4;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
 #pragma unroll
-    for (int k = 0; k < KT; ++k) s = fmaf(w[t * KT + k], Dm[(int64_t) slot[t * KT + k] * N + d], s);
-    bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
+    for (int k = 0; k < KT; ++k) {
+        const float wk = w[t * KT + k];
+        const float4 dv = *reinterpret_cast<const float4*>(Dm + (int64_t) slot[t * KT + k] * N + d0);
+        s0 = fmaf(wk, dv.x, s0);
+        s1 = fmaf(wk, dv.y, s1);
+        s2 = fmaf(wk, dv.z, s2);
+        s3 = fmaf(wk, dv.w, s3);
+    }
+    const float g = sigm(sg[t]);
+    const uint2 sh = *reinterpret_cast<const uint2*>(shared + i4 * 4);
+    const uint16_t* shp = reinterpret_cast<const uint16_t*>(&sh);
+    uint16_t h[4];
+    h[0] = bf(s0 + bfv(shp[0]) * g);
+    h[1] = bf(s1 + bfv(shp[1]) * g);
+    h[2] = bf(s2 + bfv(shp[2]) * g);
+    h[3] = bf(s3 + bfv(shp[3]) * g);
+    uint2 out;
+    uint16_t* op = reinterpret_cast<uint16_t*>(&out);
+    op[0] = h[0];
+    op[1] = h[1];
+    op[2] = h[2];
+    op[3] = h[3];
+    *reinterpret_cast<uint2*>(bo + i4 * 4) = out;
 }
 // moe_combine_kernel for a pick count it is not built for
 __global__ void moe_combine_dyn_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,

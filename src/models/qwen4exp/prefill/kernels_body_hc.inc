@@ -67,9 +67,14 @@ __global__ void gr_mix_r_kernel(const RT* __restrict__ R, const float* __restric
 // The up product and gr_mix_r in one pass (gr_up_mix): a block takes UM_BM tokens and UM_BD columns d of all HC
 // streams (rows c * N + d of w_up), so the FP32 gate rows stay in registers.  Every gate value is one m16n8k16 chain
 // over k in order from zero, the chain cuBLAS runs for this product, and the mix is gr_mix_r_kernel's arithmetic.
-constexpr int UM_BM = 128, UM_BD = 32, UM_BN = HC * UM_BD, UM_BK = 32, UM_ST = 3, UM_KT = LR / UM_BK;
+constexpr int UM_BM = 128, UM_BD = 32, UM_BN = HC * UM_BD, UM_BK = 16, UM_ST = 3, UM_KT = LR / UM_BK;
 constexpr int UM_SMEM = UM_ST * (UM_BM + UM_BN) * UM_BK * 2;
-static_assert(LR % UM_BK == 0 && N % UM_BD == 0 && UM_KT >= UM_ST - 1, "gr_up_mix tiles");
+// UM_NCH: 16-byte chunks per tile row (UM_BK bf16): 4 at BK=32, 2 at BK=16.  UM_XSH: the row-bit the chunk index is
+// XORed with for the bank-distributing swizzle - bit 1 for four chunks, bit 2 for two (with the 32-byte row stride
+// that keeps the eight rows of a fragment read in distinct bank groups: 0,8,16,24,4,12,20,28).
+constexpr int UM_NCH = UM_BK / 8, UM_XSH = UM_NCH == 4 ? 1 : 2;
+static_assert((UM_NCH == 4 || UM_NCH == 2) && LR % UM_BK == 0 && N % UM_BD == 0 && UM_KT >= UM_ST - 1,
+              "gr_up_mix tiles");
 
 __device__ __forceinline__ void um_cp16(void* smem, const void* gmem, bool valid) {
     const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
@@ -83,9 +88,11 @@ __device__ __forceinline__ void um_ldsm4(uint32_t (&r)[4], const void* smem) {
 __device__ __forceinline__ void um_mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     ::basalt::kernels::mma_m16n8k16_bf16_acc(d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], b0, b1);
 }
-// a tile row (UM_BK bf16) is four 16-byte chunks, the chunk index XORed with the row's bits 1-2 so that the eight rows
-// of an ldmatrix read sit in distinct banks
-__device__ __forceinline__ int um_at(int row, int chunk) { return row * UM_BK + ((chunk ^ ((row >> 1) & 3)) << 3); }
+// a tile row (UM_BK bf16) is UM_NCH 16-byte chunks, the chunk index XORed with the row's bit UM_XSH so that the eight
+// rows of a fragment read sit in distinct banks
+__device__ __forceinline__ int um_at(int row, int chunk) {
+    return row * UM_BK + ((chunk ^ ((row >> UM_XSH) & (UM_NCH - 1))) << 3);
+}
 
 // The weight row staged as column g (0..31) of a block's tile: a warp's 16 columns are its two 8-column MMA tiles, and
 // tile db column c holds d = 4 (c / 2) + 2 db + c % 2, so the lane that owns columns 2 q, 2 q + 1 of both tiles holds
@@ -109,14 +116,14 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
     uint16_t* Bs = smem + UM_ST * UM_BM * UM_BK;      // [UM_ST][UM_BN][UM_BK]: row c * UM_BD + j = w_up row c * N + d0 + j
     auto load = [&](int st, int kt) {
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int id = tid + i * 256, row = id >> 2, ch = id & 3;
+        for (int i = 0; i < UM_BM * UM_NCH / 256; ++i) {
+            const int id = tid + i * 256, row = id / UM_NCH, ch = id % UM_NCH;
             const bool ok = t0 + row < T;
             um_cp16(As + st * UM_BM * UM_BK + um_at(row, ch), lo16 + (ok ? (t0 + row) * LR : 0) + kt * UM_BK + ch * 8, ok);
         }
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int id = tid + i * 256, row = id >> 2, ch = id & 3;
+        for (int i = 0; i < UM_BN * UM_NCH / 256; ++i) {
+            const int id = tid + i * 256, row = id / UM_NCH, ch = id % UM_NCH;
             const int64_t wr = (int64_t) (row / UM_BD) * N + d0 + um_col(row % UM_BD);
             um_cp16(Bs + st * UM_BN * UM_BK + um_at(row, ch), w_up + wr * LR + kt * UM_BK + ch * 8, true);
         }
@@ -233,14 +240,14 @@ __device__ void gr_up_mix_block_amd(const uint16_t* __restrict__ lo16, const uin
     uint16_t* Bs = smem + UM_ST * UM_BM * UM_BK;
     auto load = [&](int st, int kt) {
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int id = tid + i * 256, row = id >> 2, ch = id & 3;
+        for (int i = 0; i < UM_BM * UM_NCH / 256; ++i) {
+            const int id = tid + i * 256, row = id / UM_NCH, ch = id % UM_NCH;
             const bool ok = t0 + row < T;
             um_cp16(As + st * UM_BM * UM_BK + um_at(row, ch), lo16 + (ok ? (t0 + row) * LR : 0) + kt * UM_BK + ch * 8, ok);
         }
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int id = tid + i * 256, row = id >> 2, ch = id & 3;
+        for (int i = 0; i < UM_BN * UM_NCH / 256; ++i) {
+            const int id = tid + i * 256, row = id / UM_NCH, ch = id % UM_NCH;
             const int64_t wr = (int64_t) (row / UM_BD) * N + d0 + row % UM_BD;
             um_cp16(Bs + st * UM_BN * UM_BK + um_at(row, ch), w_up + wr * LR + kt * UM_BK + ch * 8, true);
         }
@@ -376,14 +383,14 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
     uint16_t* Bs = um_smem + UM_ST * UM_BM * UM_BK;
     auto load = [&](int st, int kt) {
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int id = tid + i * 256, row = id >> 2, ch = id & 3;
+        for (int i = 0; i < UM_BM * UM_NCH / 256; ++i) {
+            const int id = tid + i * 256, row = id / UM_NCH, ch = id % UM_NCH;
             const bool ok = t0 + row < T;
             um_cp16(As + st * UM_BM * UM_BK + um_at(row, ch), a16 + (ok ? (t0 + row) * RW : 0) + kt * UM_BK + ch * 8, ok);
         }
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int id = tid + i * 256, row = id >> 2, ch = id & 3;
+        for (int i = 0; i < UM_BN * UM_NCH / 256; ++i) {
+            const int id = tid + i * 256, row = id / UM_NCH, ch = id % UM_NCH;
             const int64_t wr = (int64_t) (row / UM_BD) * N + d0 + um_col(row % UM_BD);
             um_cp16(Bs + st * UM_BN * UM_BK + um_at(row, ch), w16 + wr * RW + kt * UM_BK + ch * 8, true);
         }
