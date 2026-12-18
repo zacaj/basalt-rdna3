@@ -109,14 +109,17 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
         const size_t kend = seq_start[(size_t) l + 1];
         auto release_to = [&](int32_t e_stop) {
             while (k < kend && seq[k].e < e_stop) {
-                if (gg_nslots > 0 && !flush()) return false;
+                if (gg_nslots > 0 && !in_place && !flush()) return false;   // gather mode: the open group's slots get their event first
                 // The issuer still reads used_of for skipped entries until it publishes their copy.
                 if (!wait_issued(k)) return false;
                 const int sl = (int) (k % (size_t) m.ring);
                 if (!experts.chunk.record_used(sl, m.cs)) return false;
                 m.used_of[sl] = sl;
                 consumed = ++k;
-                give_back(consumed);
+                // an open in-place group's slots stay held until its products have read them, and this skip must
+                // not give its entry back past them: the issuer would re-land a held slot on a stale event.  The
+                // group's completion gives everything back at once, the used events recorded by then.
+                if (!(in_place && gg_nslots > 0)) give_back(consumed);
             }
             return true;
         };

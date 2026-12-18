@@ -21,7 +21,10 @@ bool Prefill::Run::Chunk::Experts::Group::prepare_products() {
             const Mx8Ptrs xp = mx8_ptrs(m.Xq, m.H, m.Hq, m.GU, m.T);
             mxfp8::quantize_tokens(m.mixed32(T, m.cs), T, N, N, xp.xa, m.cs);
         } else if (!fp4_l) {
-            mmq::quantize(m.mixed32(T, m.cs), m.src_dev, m.Xq, mmq_gt, N, N, T * K, m.cs);
+            // the fp16 image widened in registers (the same exact widening mixed32() does, minus the round trip);
+            // a tap layer's fp32 rows are full precision, so those quantize from `mixed` as before
+            if (m.mixed32_ok) mmq::quantize(m.mixed32(T, m.cs), m.src_dev, m.Xq, mmq_gt, N, N, T * K, m.cs);
+            else              mmq::quantize_h(m.mixed_h, m.src_dev, m.Xq, mmq_gt, N, N, T * K, m.cs);
         }
         // each group's rows: absolute bounds (gate/up reads the layer's rows), relative ones (down
         // reads the group's own quantized H)
@@ -118,6 +121,9 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     const int64_t r0 = m.bounds_host[j0], nr = m.bounds_host[j + 1] - r0;
     int64_t maxr = 0;
     for (size_t i = j0; i <= j; ++i) maxr = std::max<int64_t>(maxr, m.cnt[(size_t) order[i]]);
+    if (in_place && gg_nslots > 0) {   // no gather to wait behind: the products read the ring slots directly
+        cudaStreamWaitEvent(m.cs, m.copied[gg_slots[gg_nslots - 1]], 0);   // the copy stream is in order
+    }
     if (!in_place) {   // the zeroed tail after the group's last expert (see MMQ_TAIL)
         cudaMemsetAsync(m.grp_gu + (size_t) ngx * mmq_gub, 0, MMQ_TAIL, m.cs);
         cudaMemsetAsync(m.grp_d + (size_t) ngx * mmq_db, 0, MMQ_TAIL, m.cs);

@@ -285,6 +285,14 @@ void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols,
     ck(cudaGetLastError(), "quantize");
 }
 
+void quantize_h(const uint16_t* x, const int32_t* ids, void* xq, int t, int64_t cols, int64_t ld, int64_t rows,
+                void* stream) {
+    if (rows <= 0) return;
+    GGML_ASSERT(t != kMxfp8);   // the fp16 image is the MMQ path's; an MXFP8 layer quantizes from mixed32
+    quantize_mmq_q8_1_h_cuda(x, ids, xq, (ggml_type) t, cols, ld, pad512(cols), rows, (cudaStream_t) stream);
+    ck(cudaGetLastError(), "quantize_h");
+}
+
 Context::Context() {
     int dev = 0;
     cudaGetDevice(&dev);
