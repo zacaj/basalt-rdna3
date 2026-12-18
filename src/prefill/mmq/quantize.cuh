@@ -19,6 +19,13 @@ void quantize_mmq_q8_1_cuda(
         int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
         int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
 
+// Same, from an fp16 image (uint16_t rows, `ld` halves per row, rows 8-byte aligned): widened in registers, so the
+// output is bit-identical to quantize_mmq_q8_1_cuda given the widened image.
+void quantize_mmq_q8_1_h_cuda(
+        const uint16_t * x, const int32_t * ids, void * vy, ggml_type type_x,
+        int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
+        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
+
 // Fused clamped SwiGLU + block_q8_1_mmq quantization (requires ne00 % 4 == 0): if up == nullptr, gate is split
 // [r][2*ne00] (gate then up); otherwise gate and up are separate [r][ne00] matrices. Optional per-expert NVFP4 scale
 // tails apply s_gate/s_up/s_down.

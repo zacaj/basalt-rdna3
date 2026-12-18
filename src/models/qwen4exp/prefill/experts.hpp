@@ -240,18 +240,21 @@ struct Prefill::Run::Chunk::Experts::Group {
     // streamed copy (the copy stream is in order), and its ring slots are released by ONE event.  A
     // wait and a record per expert would put a GPU bubble each on the compute stream.  The same bytes into the same group slots.  A ring
     // entry the routing skipped inside an open group first gathers what the group holds so far
-    // (`flush`), so no more than a group's entries are ever held back from the issuer.
+    // (`flush`), so no more than a group's entries are ever held back from the issuer.  An in-place group under
+    // stream_all skips that flush -- there are no bytes to move -- and skips inside it defer their give_back
+    // until the group's products have read the held slots and given them back.
     const bool group_gather = stream_all && use_mmq && lay.native &&
                               MMQ_GROUP <= mmq::kGatherGroupMax;
-    // The staged and resident walk's MMQ groups read their experts in place, through a table of matrix pointers
-    // (mmq::point_group), where no product reads a byte past a matrix's last row; a slot of the staging ring is given
-    // back after the group's down product.
-    const bool in_place = use_mmq && !fp4_l && !stream_all && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax &&
+    // MMQ groups read their experts in place, through a table of matrix pointers (mmq::point_group), where no
+    // product reads a byte past a matrix's last row; a ring slot (staged or streamed) is given back after the
+    // group's down product.  Under stream_all the group's last landing is waited on in the products' section
+    // instead of by the gather that in-place mode skips.
+    const bool in_place = use_mmq && !fp4_l && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax &&
                           mmq::read_past_bytes(mmq_gt, N) == 0 && mmq::read_past_bytes(mmq_ut, N) == 0 &&
                           mmq::read_past_bytes(mmq_dt, FF) == 0;
     mmq::GatherGroup gg;
     int gg_slots[MMQ_GROUP];
-    int gg_nslots = 0;   // ring slots gathered by the next flush
+    int gg_nslots = 0;   // ring slots the open group holds: gathered by the next flush, or held until the products
     // the FP4 (and MXFP8) path's open group: its experts' blobs (read in place until the down product is done)
     const uint8_t* fp4_blob[MMQ_GROUP];
     size_t fp4_j0 = 0;
