@@ -43,9 +43,9 @@ bool tmap_2d(CUtensorMap* m, const void* base, CUtensorMapDataType ty, uint64_t 
 namespace mkc {
 
 __device__ __forceinline__ void ldgsts4(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(smem_u32(dst)), "l"(src) : "memory");
+    cp_async<4, false>(smem_u32(dst), src);   // ptx_compat.cuh: cp.async on NVIDIA, a plain copy on AMD
 }
-__device__ __forceinline__ void ldgsts_wait() { asm volatile("cp.async.wait_all;" ::: "memory"); }
+__device__ __forceinline__ void ldgsts_wait() { cp_async_wait_all(); }
 // the int8-row scale of `row`, past the n_out rows of row_bytes codes
 __device__ __forceinline__ const float* i8row_scale(const uint8_t* w, int n_out, size_t row_bytes, int row) {
     return reinterpret_cast<const float*>(w + (size_t) n_out * row_bytes) + row;

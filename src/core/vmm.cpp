@@ -95,9 +95,10 @@ uint64_t host_granularity() { return 0; }
 uint8_t* alloc_host(uint64_t /*bytes*/, uint64_t& mapped) { mapped = 0; return nullptr; }
 void free_host(uint8_t* /*ptr*/, uint64_t /*mapped*/) {}
 
-uint8_t* reserve(uint64_t bytes) {
-    const uint64_t align = granularity();
-    if (align == 0) return nullptr;
+uint8_t* reserve(uint64_t bytes, uint64_t align) {
+    const uint64_t gran = granularity();
+    if (gran == 0) return nullptr;
+    if (align < gran) align = gran;   // an alignment below the mapping granularity still has to be a multiple of it
     void* va = nullptr;
     if (hipMemAddressReserve(&va, static_cast<size_t>(bytes), static_cast<size_t>(align), nullptr, 0) != hipSuccess) {
         (void) hipGetLastError();

@@ -79,7 +79,7 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
     const int npairs = n_in / 2;
     const uint32_t first_weight = t < npairs ? weights2[t] : 0u;
     for (int pair = t + BLOCK_SIZE; pair < npairs; pair += BLOCK_SIZE)
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(weights2 + pair));
+        prefetch_l2(weights2 + pair);
     pdl_wait();
     __shared__ float partials[32];
     if constexpr (BLOCK_SIZE > 32) {
