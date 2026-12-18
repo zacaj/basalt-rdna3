@@ -1,0 +1,621 @@
+[33mdiff --git a/CMakeLists.txt b/CMakeLists.txt[m
+[33mindex 80dac959f..d2152acb8 100644[m
+[33m--- a/CMakeLists.txt[m
+[33m+++ b/CMakeLists.txt[m
+[35m@@ -1,12 +1,26 @@[m
+[31m-# basalt: a local inference engine for one NVIDIA GPU.[m
+[32m+[m[32m# basalt: a local inference engine for one NVIDIA GPU (and experimental AMD ROCm/HIP gfx1201 support).[m
+ cmake_minimum_required(VERSION 3.24)[m
+[31m-# The compute capability defaults by target architecture (120 on x86-64, 121 on Arm64), which is known only after[m
+[31m-# project(): cmake/target_arch.cmake sets it there when the caller named none.[m
+[31m-if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)[m
+[31m-  set(_basalt_cuda_arch_default ON)[m
+[32m+[m[32mset(BASALT_BACKEND "CUDA" CACHE STRING "GPU backend: CUDA or HIP")[m
+[32m+[m[32mset_property(CACHE BASALT_BACKEND PROPERTY STRINGS CUDA HIP)[m
+[32m+[m[32mset(BASALT_HIP_ARCH "gfx1201" CACHE STRING "AMD HIP architecture when BASALT_BACKEND=HIP")[m
+[32m+[m[32mif(NOT BASALT_BACKEND STREQUAL "CUDA" AND NOT BASALT_BACKEND STREQUAL "HIP")[m
+[32m+[m[32m  message(FATAL_ERROR "BASALT_BACKEND is '${BASALT_BACKEND}'; expected CUDA or HIP")[m
+[32m+[m[32mendif()[m
+[32m+[m
+[32m+[m[32mif(BASALT_BACKEND STREQUAL "HIP")[m
+[32m+[m[32m  project(basalt VERSION 0.5.7 LANGUAGES C CXX)[m
+[32m+[m[32m  set(BASALT_ARM64 OFF)[m
+[32m+[m[32m  set(BASALT_CUDA_CC 120)[m
+[32m+[m[32m  add_compile_definitions(BASALT_CUDA_CC=120)[m
+[32m+[m[32melse()[m
+[32m+[m[32m  # The compute capability defaults by target architecture (120 on x86-64, 121 on Arm64), which is known only after[m
+[32m+[m[32m  # project(): cmake/target_arch.cmake sets it there when the caller named none.[m
+[32m+[m[32m  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)[m
+[32m+[m[32m    set(_basalt_cuda_arch_default ON)[m
+[32m+[m[32m  endif()[m
+[32m+[m[32m  project(basalt VERSION 0.5.7 LANGUAGES C CXX CUDA)[m
+[32m+[m[32m  include(cmake/target_arch.cmake)[m
+ endif()[m
+[31m-project(basalt VERSION 0.5.7 LANGUAGES C CXX CUDA)[m
+[31m-include(cmake/target_arch.cmake)[m
+ add_compile_definitions(BASALT_VERSION="${PROJECT_VERSION}")[m
+ [m
+ set(CMAKE_CXX_STANDARD 20)[m
+[35m@@ -40,6 +54,28 @@[m [mfunction(basalt_gpu_test)[m
+   _basalt_labelled_test(gpu ${ARGN})[m
+ endfunction()[m
+ [m
+[32m+[m[32mif(BASALT_BACKEND STREQUAL "HIP")[m
+[32m+[m[32m  set(CMAKE_HIP_STANDARD 20)[m
+[32m+[m[32m  set(CMAKE_HIP_STANDARD_REQUIRED ON)[m
+[32m+[m[32m  set(CMAKE_HIP_EXTENSIONS OFF)[m
+[32m+[m[32m  set(CMAKE_HIP_ARCHITECTURES "${BASALT_HIP_ARCH}")[m
+[32m+[m[32m  enable_language(HIP)[m
+[32m+[m[32m  find_package(hip REQUIRED PATHS /opt/rocm /opt/rocm/hip)[m
+[32m+[m[32m  message(STATUS "basalt: HIP arch ${CMAKE_HIP_ARCHITECTURES}")[m
+[32m+[m[32m  add_library(basalt_hip_runtime INTERFACE)[m
+[32m+[m[32m  target_include_directories(basalt_hip_runtime BEFORE INTERFACE[m
+[32m+[m[32m    ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/hip_shim /opt/rocm/include)[m
+[32m+[m[32m  target_compile_definitions(basalt_hip_runtime INTERFACE BASALT_HIP=1 __HIP_PLATFORM_AMD__=1)[m
+[32m+[m[32m  target_link_libraries(basalt_hip_runtime INTERFACE hip::host)[m
+[32m+[m[32m  target_link_options(basalt_hip_runtime INTERFACE "-Wl,-rpath,/opt/rocm/lib")[m
+[32m+[m[32m  include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/hip_shim)[m
+[32m+[m[32m  include_directories(/opt/rocm/include)[m
+[32m+[m[32m  add_compile_definitions(BASALT_HIP=1 __HIP_PLATFORM_AMD__=1)[m
+[32m+[m[32m  string(APPEND CMAKE_HIP_FLAGS " -DOCML_BASIC_ROUNDED_OPERATIONS -include \"${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/hip_shim/cuda_runtime.h\"")[m
+[32m+[m[32m  set(_gpu_runtime_target basalt_hip_runtime)[m
+[32m+[m[32m  set(_gpu_blas_target "")[m
+[32m+[m[32m  set(_gpu_include_directories ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/hip_shim /opt/rocm/include)[m
+[32m+[m[32melse()[m
+ # the CUDA language gives the .cu compile rules but not the imported targets, so `CUDA::cudart` is brought in[m
+ # explicitly for the host-side programs that call the runtime themselves[m
+ find_package(CUDAToolkit REQUIRED)[m
+[35m@@ -54,6 +90,7 @@[m [mmessage(STATUS "basalt: CUDA arch ${CMAKE_CUDA_ARCHITECTURES}")[m
+ set(_gpu_runtime_target CUDA::cudart)[m
+ set(_gpu_blas_target CUDA::cublas)[m
+ set(_gpu_include_directories ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})[m
+[32m+[m[32mendif()[m
+ [m
+ # MSVC reports __cplusplus as 199711L unless /Zc:__cplusplus is given. cuda.h applies alignas(TENSOR_MAP_ALIGN) to[m
+ # CUtensorMap only when __cplusplus says C++11 or later, so without the option the type keeps the 8-byte alignment[m
+[35m@@ -83,6 +120,9 @@[m [minclude(${CMAKE_CURRENT_LIST_DIR}/cmake/platform.cmake)[m
+ [m
+ # BASALT_MODELS: which models this build contains (required).[m
+ include(${CMAKE_CURRENT_LIST_DIR}/cmake/models.cmake)[m
+[32m+[m[32mif(BASALT_BACKEND STREQUAL "HIP" AND NOT BASALT_MODELS STREQUAL "inkling2")[m
+[32m+[m[32m  message(FATAL_ERROR "BASALT_BACKEND=HIP currently supports only BASALT_MODELS=inkling2 (got '${BASALT_MODELS}')")[m
+[32m+[m[32mendif()[m
+ [m
+ # The application manifest, for every program that names a file path in its command line. Windows decodes argv and[m
+ # the CRT's narrow opens in the machine's ANSI code page unless the image says otherwise, so the same pack path[m
+[35m@@ -258,33 +298,56 @@[m [mif(BASALT_MODEL_INKLING2)[m
+ add_library(inkling2_kernels STATIC src/models/inkling2/kernels/ops.cu src/models/inkling2/kernels/attn.cu[m
+   src/models/inkling2/kernels/glue.cu src/models/inkling2/kernels/dspark.cu src/models/inkling2/kernels/dflash2.cu[m
+   src/models/inkling2/kernels/attn_prompt.cu src/models/inkling2/kernels/prompt_ops.cu)[m
+[32m+[m[32mif(BASALT_BACKEND STREQUAL "HIP")[m
+[32m+[m[32m  target_sources(inkling2_kernels PRIVATE src/models/inkling2/kernels/tp2_comm.cu[m
+[32m+[m[32m    src/models/inkling2/kernels/inkling2_nvfp4_hip.cu[m
+[32m+[m[32m    src/models/inkling2/kernels/inkling2_fp8_decode_hip.cu[m
+[32m+[m[32m    src/models/inkling2/kernels/inkling2_q8_soa_decode_hip.cu)[m
+[32m+[m[32m  set_source_files_properties([m
+[32m+[m[32m    src/models/inkling2/kernels/ops.cu src/models/inkling2/kernels/attn.cu[m
+[32m+[m[32m    src/models/inkling2/kernels/glue.cu src/models/inkling2/kernels/dspark.cu[m
+[32m+[m[32m    src/models/inkling2/kernels/dflash2.cu[m
+[32m+[m[32m    src/models/inkling2/kernels/attn_prompt.cu src/models/inkling2/kernels/prompt_ops.cu[m
+[32m+[m[32m    src/models/inkling2/kernels/tp2_comm.cu[m
+[32m+[m[32m    src/models/inkling2/kernels/inkling2_nvfp4_hip.cu[m
+[32m+[m[32m    src/models/inkling2/kernels/inkling2_fp8_decode_hip.cu[m
+[32m+[m[32m    src/models/inkling2/kernels/inkling2_q8_soa_decode_hip.cu[m
+[32m+[m[32m    PROPERTIES LANGUAGE HIP)[m
+[32m+[m[32mendif()[m
+ target_include_directories(inkling2_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)[m
+[31m-# the routed experts on tensor cores (the E2M1 codes convert with sm_120a instructions)[m
+[31m-add_library(inkling2_experts STATIC src/models/inkling2/kernels/experts.cu)[m
+[31m-set_target_properties(inkling2_experts PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})[m
+[31m-target_include_directories(inkling2_experts PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)[m
+[31m-target_link_libraries(inkling2_experts PUBLIC ${_gpu_runtime_target})[m
+[31m-target_link_libraries(inkling2_kernels PUBLIC inkling2_experts ${_gpu_runtime_target})[m
+[32m+[m[32mif(BASALT_BACKEND STREQUAL "CUDA")[m
+[32m+[m[32m  # the routed experts on tensor cores (the E2M1 codes convert with sm_120a instructions)[m
+[32m+[m[32m  add_library(inkling2_experts STATIC src/models/inkling2/kernels/experts.cu)[m
+[32m+[m[32m  set_target_properties(inkling2_experts PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})[m
+[32m+[m[32m  target_include_directories(inkling2_experts PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)[m
+[32m+[m[32m  target_link_libraries(inkling2_experts PUBLIC ${_gpu_runtime_target})[m
+[32m+[m[32m  target_link_libraries(inkling2_kernels PUBLIC inkling2_experts ${_gpu_runtime_target})[m
+[32m+[m[32melse()[m
+[32m+[m[32m  target_link_libraries(inkling2_kernels PUBLIC ${_gpu_runtime_target})[m
+[32m+[m[32mendif()[m
+ add_library(model_inkling2 STATIC src/models/inkling2/adapter.cpp src/models/inkling2/pretok_inkling2.cpp[m
+   src/models/inkling2/pack.cpp src/models/inkling2/model.cpp src/models/inkling2/session.cpp src/models/inkling2/walk.cpp[m
+   src/models/inkling2/prompt.cpp src/models/inkling2/vision.cpp src/models/inkling2/vision_encoder.cpp[m
+[31m-  src/models/inkling2/dspark.cpp src/models/inkling2/dflash2.cpp src/models/inkling2/spill.cpp src/models/inkling2/cpu_experts.cpp)[m
+[32m+[m[32m  src/models/inkling2/dspark.cpp src/models/inkling2/dflash2.cpp src/models/inkling2/spill.cpp[m
+[32m+[m[32m  $<$<STREQUAL:${BASALT_BACKEND},CUDA>:src/models/inkling2/cpu_experts.cpp>)[m
+ target_include_directories(model_inkling2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)[m
+[31m-target_link_libraries(model_inkling2 PUBLIC model tokenizer engine_session inkling2_kernels tiers kernels kernels_cpu window_gemm mmq prefill_fp4 prefill_mxfp8 prefill_q8 core vision_cuda ${_gpu_runtime_target})[m
+[32m+[m[32mtarget_link_libraries(model_inkling2 PUBLIC model tokenizer engine_session inkling2_kernels tiers kernels kernels_cpu window_gemm mmq prefill_fp4 prefill_mxfp8 $<$<STREQUAL:${BASALT_BACKEND},CUDA>:prefill_q8> core vision_cuda ${_gpu_runtime_target})[m
+ if(BUILD_TESTING)[m
+   add_executable(inkling2_kernels_parity src/models/inkling2/kernels/kernels_parity.cpp)[m
+   target_include_directories(inkling2_kernels_parity PRIVATE ${_gpu_include_directories})[m
+   target_link_libraries(inkling2_kernels_parity PRIVATE inkling2_kernels kernels ggml_quants ${_gpu_runtime_target})[m
+   basalt_gpu_test(NAME inkling2_kernels_parity COMMAND inkling2_kernels_parity)[m
+[31m-  # the tensor-core routed experts and their finish (CPU reference, the replaced kernels, bits alone and batched); --bench[m
+[31m-  add_executable(inkling2_experts_parity src/models/inkling2/kernels/experts_parity.cpp)[m
+[31m-  target_include_directories(inkling2_experts_parity PRIVATE ${_gpu_include_directories})[m
+[31m-  target_link_libraries(inkling2_experts_parity PRIVATE inkling2_kernels kernels ggml_quants ${_gpu_runtime_target})[m
+[31m-  basalt_gpu_test(NAME inkling2_experts_parity COMMAND inkling2_experts_parity)[m
+[31m-  add_executable(inkling2_kv_int8_parity src/models/inkling2/kernels/kv_int8_parity.cu)[m
+[31m-  target_include_directories(inkling2_kv_int8_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})[m
+[31m-  target_link_libraries(inkling2_kv_int8_parity PRIVATE inkling2_kernels ${_gpu_runtime_target})[m
+[31m-  basalt_gpu_test(NAME inkling2_kv_int8_parity COMMAND inkling2_kv_int8_parity)[m
+[32m+[m[32m  if(BASALT_BACKEND STREQUAL "CUDA")[m
+[32m+[m[32m    # the tensor-core routed experts and their finish (CPU reference, the replaced kernels, bits alone and batched); --bench[m
+[32m+[m[32m    add_executable(inkling2_experts_parity src/models/inkling2/kernels/experts_parity.cpp)[m
+[32m+[m[32m    target_include_directories(inkling2_experts_parity PRIVATE ${_gpu_include_directories})[m
+[32m+[m[32m    target_link_libraries(inkling2_experts_parity PRIVATE inkling2_kernels kernels ggml_quants ${_gpu_runtime_target})[m
+[32m+[m[32m    basalt_gpu_test(NAME inkling2_experts_parity COMMAND inkling2_experts_parity)[m
+[32m+[m[32m    add_executable(inkling2_kv_int8_parity src/models/inkling2/kernels/kv_int8_parity.cu)[m
+[32m+[m[32m    target_include_directories(inkling2_kv_int8_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})[m
+[32m+[m[32m    target_link_libraries(inkling2_kv_int8_parity PRIVATE inkling2_kernels ${_gpu_runtime_target})[m
+[32m+[m[32m    basalt_gpu_test(NAME inkling2_kv_int8_parity COMMAND inkling2_kv_int8_parity)[m
+[32m+[m[32m  endif()[m
+   add_executable(inkling2_dspark_parity src/models/inkling2/kernels/dspark_parity.cpp)[m
+   target_include_directories(inkling2_dspark_parity PRIVATE ${_gpu_include_directories})[m
+   target_link_libraries(inkling2_dspark_parity PRIVATE inkling2_kernels kernels ${_gpu_runtime_target})[m
+[35m@@ -295,8 +358,23 @@[m [mif(BUILD_TESTING)[m
+   basalt_gpu_test(NAME inkling2_dflash2_parity COMMAND inkling2_dflash2_parity)[m
+   add_executable(inkling2_prompt_parity src/models/inkling2/kernels/prompt_parity.cpp)[m
+   target_include_directories(inkling2_prompt_parity PRIVATE ${_gpu_include_directories})[m
+[31m-  target_link_libraries(inkling2_prompt_parity PRIVATE inkling2_kernels kernels mmq prefill_q8 window_gemm prefill_fp4 ggml_quants ${_gpu_runtime_target})[m
+[32m+[m[32m  target_link_libraries(inkling2_prompt_parity PRIVATE inkling2_kernels kernels mmq $<$<STREQUAL:${BASALT_BACKEND},CUDA>:prefill_q8> window_gemm prefill_fp4 ggml_quants ${_gpu_runtime_target})[m
+   basalt_gpu_test(NAME inkling2_prompt_parity COMMAND inkling2_prompt_parity)[m
+[32m+[m[32m  add_executable(inkling2_tp2_comm_test src/models/inkling2/kernels/tp2_comm_test.cpp)[m
+[32m+[m[32m  target_include_directories(inkling2_tp2_comm_test PRIVATE ${_gpu_include_directories})[m
+[32m+[m[32m  target_link_libraries(inkling2_tp2_comm_test PRIVATE inkling2_kernels kernels ${_gpu_runtime_target})[m
+[32m+[m[32m  basalt_gpu_test(NAME inkling2_tp2_comm_test COMMAND inkling2_tp2_comm_test)[m
+[32m+[m[32m  set_tests_properties(inkling2_tp2_comm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)[m
+[32m+[m[32m  add_executable(inkling2_tp2_kv_transfer_test src/models/inkling2/tp2_kv_transfer_test.cpp)[m
+[32m+[m[32m  target_include_directories(inkling2_tp2_kv_transfer_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})[m
+[32m+[m[32m  target_link_libraries(inkling2_tp2_kv_transfer_test PRIVATE model_inkling2 core ${_gpu_runtime_target})[m
+[32m+[m[32m  basalt_gpu_test(NAME inkling2_tp2_kv_transfer_test COMMAND inkling2_tp2_kv_transfer_test)[m
+[32m+[m[32m  set_tests_properties(inkling2_tp2_kv_transfer_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)[m
+[32m+[m[32m  add_executable(inkling2_batch_decode_test src/models/inkling2/kernels/batch_decode_test.cpp)[m
+[32m+[m[32m  target_include_directories(inkling2_batch_decode_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})[m
+[32m+[m[32m  target_link_libraries(inkling2_batch_decode_test PRIVATE model_inkling2 core ${_gpu_runtime_target})[m
+[32m+[m[32m  basalt_gpu_test(NAME inkling2_batch_decode_test COMMAND inkling2_batch_decode_test)[m
+[32m+[m[32m  set_tests_properties(inkling2_batch_decode_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)[m
+   add_executable(inkling2_pretok_test src/models/inkling2/pretok_test.cpp src/models/inkling2/pretok_inkling2.cpp)[m
+   target_include_directories(inkling2_pretok_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)[m
+   target_link_libraries(inkling2_pretok_test PRIVATE tokenizer)[m
+[35m@@ -313,6 +391,10 @@[m [mif(BUILD_TESTING)[m
+   target_include_directories(inkling2_walk_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)[m
+   target_link_libraries(inkling2_walk_test PRIVATE core)[m
+   basalt_cpu_test(NAME inkling2_walk_test COMMAND inkling2_walk_test)[m
+[32m+[m[32m  add_executable(inkling2_vram_plan_test src/models/inkling2/vram_plan_test.cpp)[m
+[32m+[m[32m  target_include_directories(inkling2_vram_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)[m
+[32m+[m[32m  target_link_libraries(inkling2_vram_plan_test PRIVATE model_inkling2)[m
+[32m+[m[32m  basalt_cpu_test(NAME inkling2_vram_plan_test COMMAND inkling2_vram_plan_test)[m
+   add_executable(inkling2_spill_test src/models/inkling2/spill_test.cpp src/models/inkling2/spill.cpp)[m
+   target_include_directories(inkling2_spill_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)[m
+   basalt_cpu_test(NAME inkling2_spill_test COMMAND inkling2_spill_test)[m
+[35m@@ -464,8 +546,11 @@[m [mif(BUILD_TESTING)[m
+   target_link_libraries(batch_window_test PRIVATE warnings)[m
+   basalt_cpu_test(NAME batch_window_test COMMAND batch_window_test)[m
+   # a composition's graph that finds no device memory: the batch goes on without it (GPU)[m
+[32m+[m[32m  if(BASALT_BACKEND STREQUAL "HIP")[m
+[32m+[m[32m    set_source_files_properties(tests/model/batch_graph_memory_test.cu PROPERTIES LANGUAGE HIP)[m
+[32m+[m[32m  endif()[m
+   add_executable(batch_graph_memory_test tests/model/batch_graph_memory_test.cu)[m
+[31m-  target_include_directories(batch_graph_memory_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)[m
+[32m+[m[32m  target_include_directories(batch_graph_memory_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})[m
+   target_link_libraries(batch_graph_memory_test PRIVATE core ${_gpu_runtime_target})[m
+   basalt_gpu_test(NAME batch_graph_memory_test COMMAND batch_graph_memory_test)[m
+   set_tests_properties(batch_graph_memory_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)[m
+[35m@@ -537,6 +622,9 @@[m [mendif()[m
+ # ---- core (GPU runtime) ---------------------------------------------[m
+ add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/ram_load.cpp src/core/vmm.cpp src/core/elastic_array.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp[m
+                              src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp)[m
+[32m+[m[32mif(BASALT_BACKEND STREQUAL "HIP")[m
+[32m+[m[32m  set_source_files_properties(src/core/device.cu src/core/pinned.cu src/core/region_copy.cu PROPERTIES LANGUAGE HIP)[m
+[32m+[m[32mendif()[m
+ target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)[m
+ # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and[m
+ # cudaEventQuery: the .cu sources get cudart through the CUDA language rules, a .cpp does not, and the[m
+[35m@@ -596,29 +684,56 @@[m [mendif()[m
+ # Naive first, each with a parity test against a reference that was itself validated against ggml.  The[m
+ # kernels link `artifact` for the scalar dequantizers, because using the VALIDATED scalar path as the[m
+ # reference is the whole point - a kernel checked against another copy of itself proves nothing.[m
+[31m-add_library(kernels STATIC src/kernels/cuda/quantize_act.cu[m
+[31m-                        src/kernels/cuda/sampler.cu[m
+[31m-                        src/kernels/cuda/logprobs.cu[m
+[31m-                        src/kernels/cuda/elementwise.cu[m
+[31m-                        src/kernels/cuda/bf16_gemv.cu[m
+[31m-                        src/kernels/cuda/native_mmvq.cu[m
+[31m-                        src/kernels/cuda/q80_screen.cu[m
+[31m-                        src/kernels/cuda/native_bf16.cu[m
+[31m-                        src/kernels/cuda/dequant_bf16.cu[m
+[31m-                        src/kernels/cuda/wait_abort.cu[m
+[31m-                        src/kernels/cuda/iq_kernels.cu[m
+[31m-                        src/kernels/cuda/gdn_window.cu[m
+[31m-                        src/kernels/cuda/gdn_commit.cu[m
+[31m-                        src/kernels/cuda/gdn_prompt.cu[m
+[31m-                        src/kernels/cuda/dense_ops.cu[m
+[31m-                        src/kernels/cuda/gqa_attn.cu[m
+[31m-                        src/kernels/cuda/nvfp4_planes.cu[m
+[31m-                        src/kernels/cuda/mhc.cu[m
+[31m-                        src/kernels/cuda/mhc_plain.cu[m
+[31m-                        src/kernels/cuda/router.cu[m
+[31m-                        src/kernels/cuda/route_tail_skip.cu[m
+[31m-                        src/kernels/cuda/row_norm.cu[m
+[31m-                        src/ngram/ple_reader.cpp)[m
+[32m+[m[32mset(_kernels_hip_sources[m
+[32m+[m[32m  src/kernels/cuda/quantize_act.cu[m
+[32m+[m[32m  src/kernels/cuda/sampler.cu[m
+[32m+[m[32m  src/kernels/cuda/logprobs.cu[m
+[32m+[m[32m  src/kernels/cuda/elementwise.cu[m
+[32m+[m[32m  src/kernels/cuda/bf16_gemv.cu[m
+[32m+[m[32m  src/kernels/cuda/native_mmvq.cu[m
+[32m+[m[32m  src/kernels/cuda/q80_screen.cu[m
+[32m+[m[32m  src/kernels/cuda/native_bf16.cu[m
+[32m+[m[32m  src/kernels/cuda/dequant_bf16.cu[m
+[32m+[m[32m  src/kernels/cuda/wait_abort.cu[m
+[32m+[m[32m  src/kernels/cuda/iq_kernels.cu[m
+[32m+[m[32m  src/kernels/cuda/gdn_commit.cu[m
+[32m+[m[32m  src/kernels/cuda/dense_ops.cu[m
+[32m+[m[32m  src/kernels/cuda/gqa_attn.cu[m
+[32m+[m[32m  src/kernels/cuda/nvfp4_planes.cu[m
+[32m+[m[32m  src/kernels/cuda/mhc.cu[m
+[32m+[m[32m  src/kernels/cuda/mhc_plain.cu[m
+[32m+[m[32m  src/kernels/cuda/router.cu[m
+[32m+[m[32m  src/kernels/cuda/route_tail_skip.cu[m
+[32m+[m[32m  src/kernels/cuda/row_norm.cu)[m
+[32m+[m[32mif(BASALT_BACKEND STREQUAL "HIP")[m
+[32m+[m[32m  set_source_files_properties(${_kernels_hip_sources} PROPERTIES LANGUAGE HIP)[m
+[32m+[m[32m  add_library(kernels STATIC ${_kernels_hip_sources}[m
+[32m+[m[32m                             src/ngram/ple_reader.cpp)[m
+[32m+[m[32melse()[m
+[32m+[m[32m  add_library(kernels STATIC src/kernels/cuda/quantize_act.cu[m
+[32m+[m[32m                          src/kernels/cuda/sampler.cu[m
+[32m+[m[32m                          src/kernels/cuda/logprobs.cu[m
+[32m+[m[32m                          src/kernels/cuda/elementwise.cu[m
+[32m+[m[32m                          src/kernels/cuda/bf16_gemv.cu[m
+[32m+[m[32m                          src/kernels/cuda/native_mmvq.cu[m
+[32m+[m[32m                          src/kernels/cuda/q80_screen.cu[m
+[32m+[m[32m                          src/kernels/cuda/native_bf16.cu[m
+[32m+[m[32m                          src/kernels/cuda/dequant_bf16.cu[m
+[32m+[m[32m                          src/kernels/cuda/wait_abort.cu[m
+[32m+[m[32m                          src/kernels/cuda/iq_kernels.cu[m
+[32m+[m[32m                          src/kernels/cuda/gdn_window.cu[m
+[32m+[m[32m                          src/kernels/cuda/gdn_commit.cu[m
+[32m+[m[32m                          src/kernels/cuda/gdn_prompt.cu[m
+[32m+[m[32m                          src/kernels/cuda/dense_ops.cu[m
+[32m+[m[32m                          src/kernels/cuda/gqa_attn.cu[m
+[32m+[m[32m                          src/kernels/cuda/nvfp4_planes.cu[m
+[32m+[m[32m                          src/kernels/cuda/mhc.cu[m
+[32m+[m[32m                          src/kernels/cuda/mhc_plain.cu[m
+[32m+[m[32m                          src/kernels/cuda/router.cu[m
+[32m+[m[32m                          src/kernels/cuda/route_tail_skip.cu[m
+[32m+[m[32m                          src/kernels/cuda/row_norm.cu[m
+[32m+[m[32m                          src/ngram/ple_reader.cpp)[m
+[32m+[m[32mendif()[m
+ target_link_libraries(kernels PUBLIC core artifact)[m
+ if(BASALT_MODEL_QWEN4EXP)[m
+ # the tensor-core prompt attention vs the FP32 kernel and FP64 (GPU, synthetic, no model); with[m
+[35m@@ -640,6 +755,7 @@[m [mif(BUILD_TESTING)[m
+ endif()[m
+ endif()[m
+ # Match the pinned llama.cpp CUDA arithmetic contract for this adapter only.[m
+[32m+[m[32mif(BASALT_BACKEND STREQUAL "CUDA")[m
+ set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/native_bf16.cu[m
+     src/kernels/cuda/q80_screen.cu[m
+     src/models/qwen4exp/kernels/native_gr_norm.cu[m
+[35m@@ -658,6 +774,7 @@[m [mset_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/nat[m
+     src/models/qwen4exp/kernels/q80_proxy.cu[m
+     src/models/qwen4exp/kernels/q80_vhead.cu[m
+     PROPERTIES COMPILE_OPTIONS "--use_fast_math")[m
+[32m+[m[32mendif()[m
+ [m
+ # ---- engine -----------------------------------------------------[m
+ # The COMPOSED layer lives here and not in `core`, because it calls kernels and `kernels`[m
+[35m@@ -669,9 +786,11 @@[m [madd_library(tiers STATIC src/core/expert_source.cpp src/core/expert_cache.cpp sr[m
+ target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)[m
+ target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})[m
+ # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards[m
+[31m-add_library(expert_tier STATIC src/core/expert_tier.cpp)[m
+[31m-target_include_directories(expert_tier PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})[m
+[31m-target_link_libraries(expert_tier PUBLIC model tiers peer_share mmq core kernels kernels_cpu platform ${_gpu_runtime_target})[m
+[32m+[m[32mif(BASALT_BACKEND STREQUAL "CUDA")[m
+[32m+[m[32m  add_library(expert_tier STATIC src/core/expert_tier.cpp)[m
+[32m+[m[32m  target_include_directories(expert_tier PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})[m
+[32m+[m[32m  target_link_libraries(expert_tier PUBLIC model tiers peer_share mmq core kernels kernels_cpu platform ${_gpu_runtime_target})[m
+[32m+[m[32mendif()[m
+ if(BASALT_MODEL_QWEN4EXP)[m
+ include(src/models/qwen4exp/qwen4exp.cmake)[m
+ endif()[m
+[35m@@ -856,6 +975,9 @@[m [madd_library(engine_session STATIC src/program/engine_session.cpp src/program/loa[m
+ target_include_directories(engine_session PUBLIC include)[m
+ find_package(Threads REQUIRED)[m
+ target_link_libraries(engine_session PUBLIC platform kernels_cpu Threads::Threads)   # the pool's sizing rule (auto_pool_workers)[m
+[32m+[m[32mif(BASALT_BACKEND STREQUAL "HIP")[m
+[32m+[m[32m  target_link_libraries(engine_session PUBLIC ${_gpu_runtime_target})[m
+[32m+[m[32mendif()[m
+ # the GBNF grammar engine and the JSON-schema and tool-call grammar builders (CPU only, no engine dependency)[m
+ add_library(grammar STATIC src/program/grammar/grammar.cpp src/program/grammar/schema.cpp src/program/grammar/json_schema.cpp[m
+             src/program/grammar/schema_convert.cpp src/program/grammar/guard.cpp)[m
+[35m@@ -905,10 +1027,12 @@[m [mif(BUILD_TESTING)[m
+   add_executable(vision_resize_test tests/vision/preprocess_test.cpp)[m
+   target_link_libraries(vision_resize_test PRIVATE vision_core warnings)[m
+   basalt_cpu_test(NAME vision_resize_test COMMAND vision_resize_test)[m
+[31m-  if(BASALT_MODEL_HY4FLASH)[m
+[31m-    basalt_gpu_test(NAME hy4_encoder_parity COMMAND hy4_encoder_parity)[m
+[32m+[m[32m  if(BASALT_BACKEND STREQUAL "CUDA")[m
+[32m+[m[32m    if(BASALT_MODEL_HY4FLASH)[m
+[32m+[m[32m      basalt_gpu_test(NAME hy4_encoder_parity COMMAND hy4_encoder_parity)[m
+[32m+[m[32m    endif()[m
+[32m+[m[32m    basalt_gpu_test(NAME cls_encoder_parity COMMAND cls_encoder_parity)[m
+   endif()[m
+[31m-  basalt_gpu_test(NAME cls_encoder_parity COMMAND cls_encoder_parity)[m
+   # FFmpeg found at run time, or the reason it is not (any machine: CI has no FFmpeg)[m
+   add_executable(ffmpeg_load_test tests/vision/ffmpeg_load_test.cpp)[m
+   target_link_libraries(ffmpeg_load_test PRIVATE vision_core warnings)[m
+[35m@@ -939,13 +1063,18 @@[m [mtarget_include_directories(serve_shared PRIVATE ${CMAKE_BINARY_DIR}/stamp)[m
+ target_include_directories(basalt-bench PRIVATE ${CMAKE_BINARY_DIR}/stamp)[m
+ target_link_libraries(basalt-bench PRIVATE engine_session platform warnings ${CMAKE_DL_LIBS})[m
+ basalt_embed_manifest(basalt-bench)[m
+[32m+[m[32mif(BASALT_BACKEND STREQUAL "HIP")[m
+[32m+[m[32m  set(_basalt_bench_gpu_ver "HIP-${CMAKE_HIP_COMPILER_VERSION}")[m
+[32m+[m[32melse()[m
+[32m+[m[32m  set(_basalt_bench_gpu_ver "${CMAKE_CUDA_COMPILER_VERSION}")[m
+[32m+[m[32mendif()[m
+ target_compile_definitions(basalt-bench PRIVATE[m
+   BASALT_BENCH_ENGINE="$<TARGET_FILE:basalt>"[m
+   BASALT_BENCH_DEVICE="$<TARGET_FILE:basalt-device>"[m
+   BASALT_BENCH_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/data/bench"[m
+   BASALT_BENCH_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"[m
+   BASALT_BENCH_BUILD_TYPE="$<CONFIG>"[m
+[31m-  BASALT_BENCH_CUDA="${CMAKE_CUDA_COMPILER_VERSION}")[m
+[32m+[m[32m  BASALT_BENCH_CUDA="${_basalt_bench_gpu_ver}")[m
+ [m
+ # basalt-probe: starts the engine, measures its rates and cold decode speed, prints a report[m
+ add_executable(basalt-probe src/program/probe_main.cpp)[m
+[35m@@ -1021,20 +1150,24 @@[m [mtarget_include_directories(route_tail_skip_parity PRIVATE ${_gpu_include_directo[m
+ target_link_libraries(route_tail_skip_parity PRIVATE kernels ${_gpu_runtime_target})[m
+ basalt_gpu_test(NAME route_tail_skip_parity COMMAND route_tail_skip_parity)[m
+ set_tests_properties(route_tail_skip_parity PROPERTIES SKIP_RETURN_CODE 77)[m
+[31m-add_executable(dense_window_bench tests/kernels/dense_window_bench.cpp)[m
+[31m-target_link_libraries(dense_window_bench PRIVATE kernels mmq ${_gpu_runtime_target})[m
+[31m-add_executable(dense_ops_parity tests/kernels/dense_ops_parity.cpp)[m
+[31m-target_link_libraries(dense_ops_parity PRIVATE kernels ${_gpu_runtime_target})[m
+[31m-basalt_gpu_test(NAME dense_ops_parity COMMAND dense_ops_parity)[m
+[31m-set_tests_properties(dense_ops_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)[m
+[32m+[m[32mif(BASALT_BACKEND STREQUAL "CUDA")[m
+[32m+[m[32m  add_executable(dense_window_bench tests/kernels/dense_window_bench.cpp)[m
+[32m+[m[32m  target_link_libraries(dense_window_bench PRIVATE kernels mmq ${_gpu_runtime_target})[m
+[32m+[m[32m  add_executable(dense_ops_parity tests/kernels/dense_ops_parity.cpp)[m
+[32m+[m[32m  target_link_libraries(dense_ops_parity PRIVATE kernels ${_gpu_runtime_target})[m
+[32m+[m[32m  basalt_gpu_test(NAME dense_ops_parity COMMAND dense_ops_parity)[m
+[32m+[m[32m  set_tests_properties(dense_ops_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)[m
+[32m+[m[32mendif()[m
+ add_executable(nvfp4_planes_test tests/kernels/nvfp4_planes_test.cpp)[m
+ target_link_libraries(nvfp4_planes_test PRIVATE kernels ${_gpu_runtime_target})[m
+ basalt_gpu_test(NAME nvfp4_planes_test COMMAND nvfp4_planes_test)[m
+ set_tests_properties(nvfp4_planes_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)[m
+[31m-add_executable(gdn_seg_split_parity tests/kernels/gdn_seg_split_parity.cpp)[m
+[31m-target_link_libraries(gdn_seg_split_parity PRIVATE kernels ${_gpu_runtime_target})[m
+[31m-basalt_gpu_test(NAME gdn_seg_split_parity COMMAND gdn_seg_split_parity)[m
+[31m-set_tests_properties(gdn_seg_split_parity PROPERTIES SKIP_RETURN_CODE 77)[m
+[32m+[m[32mif(BASALT_BACKEND STREQUAL "CUDA")[m
+[32m+[m[32m  add_executable(gdn_seg_split_parity tests/kernels/gdn_seg_split_parity.cpp)[m
+[32m+[m[32m  target_link_libraries(gdn_seg_split_parity PRIVATE kernels ${_gpu_runtime_target})[m
+[32m+[m[32m  basalt_gpu_test(NAME gdn_seg_split_parity COMMAND gdn_seg_split_parity)[m
+[32m+[m[32m  set_tests_properties(gdn_seg_split_parity PROPERTIES SKIP_RETURN_CODE 77)[m
+[32m+[m[32mendif()[m
+ add_executable(window_gemm_parity tests/kernels/window_gemm_parity.cpp)[m
+ target_link_libraries(window_gemm_parity PRIVATE window_gemm kernels ${_gpu_runtime_target})[m
+ basalt_gpu_test(NAME window_gemm_parity COMMAND window_gemm_parity)[m
+[35m@@ -1045,9 +1178,14 @@[m [mtarget_link_libraries(window_gemm_two_gpu PRIVATE window_gemm kernels ${_gpu_run[m
+ basalt_gpu_test(NAME window_gemm_two_gpu COMMAND window_gemm_two_gpu)[m
+ set_tests_properties(window_gemm_two_gpu PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)[m
+ # the FP8 and FP4 codes as bf16x2 (narrow_bf16.cuh): the direct cvt (CUDA 13.2+) and the f16 route, every input[m
+[32m+[m[32mif(BASALT_BACKEND STREQUAL "HIP")[m
+[32m+[m[32m  set_source_files_properties(tests/kernels/narrow_bf16_parity.cu PROPERTIES LANGUAGE HIP)[m
+[32m+[m[32mendif()[m
+ add_executable(narrow_bf16_parity tests/kernels/narrow_bf16_parity.cu)[m
+[31m-set_target_properties(narrow_bf16_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})[m
+[31m-target_include_directories(narrow_bf16_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)[m
+[32m+[m[32mif(BASALT_BACKEND STREQUAL "CUDA")[m
+[32m+[m[32m  set_target_properties(narrow_bf16_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})[m
+[32m+[m[32mendif()[m
+[32m+[m[32mtarget_include_directories(narrow_bf16_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})[m
+ target_link_libraries(narrow_bf16_parity PRIVATE ${_gpu_runtime_target})[m
+ basalt_gpu_test(NAME narrow_bf16_parity COMMAND narrow_bf16_parity)[m
+ set_tests_properties(narrow_bf16_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)[m
+[35m@@ -1374,7 +1512,11 @@[m [mtarget_link_libraries(elementwise_parity PRIVATE kernels ${_gpu_runtime_target})[m
+ basalt_gpu_test(NAME elementwise_parity COMMAND elementwise_parity --selftest)[m
+ [m
+ if(BUILD_TESTING)[m
+[32m+[m[32m  if(BASALT_BACKEND STREQUAL "HIP")[m
+[32m+[m[32m    set_source_files_properties(tests/kernels/doorbell_abort_test.cu PROPERTIES LANGUAGE HIP)[m
+[32m+[m[32m  endif()[m
+   add_executable(doorbell_abort_test tests/kernels/doorbell_abort_test.cu)[m
+[32m+[m[32m  target_include_directories(doorbell_abort_test PRIVATE ${_gpu_include_directories})[m
+   target_link_libraries(doorbell_abort_test PRIVATE kernels ${_gpu_runtime_target})[m
+   basalt_gpu_test(NAME doorbell_abort_test COMMAND doorbell_abort_test)[m
+   set_tests_properties(doorbell_abort_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)[m
+[35m@@ -1587,13 +1729,15 @@[m [mtarget_link_libraries(file_reads_test PRIVATE platform Threads::Threads)[m
+ basalt_embed_manifest(file_reads_test)[m
+ basalt_cpu_test(NAME file_reads_test COMMAND file_reads_test)[m
+ # the shared expert tier on a synthetic pack: slots follow a routing stream with an admission threshold (needs a GPU)[m
+[31m-add_executable(expert_tier_test tests/core/expert_tier_test.cpp)[m
+[31m-target_include_directories(expert_tier_test PRIVATE include ${_gpu_include_directories})[m
+[31m-target_compile_definitions(expert_tier_test PRIVATE BASALT_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}")[m
+[31m-target_link_libraries(expert_tier_test PRIVATE expert_tier ${_gpu_runtime_target})[m
+[31m-basalt_embed_manifest(expert_tier_test)[m
+[31m-basalt_gpu_test(NAME expert_tier_test COMMAND expert_tier_test)[m
+[31m-set_tests_properties(expert_tier_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)[m
+[32m+[m[32mif(BASALT_BACKEND STREQUAL "CUDA")[m
+[32m+[m[32m  add_executable(expert_tier_test tests/core/expert_tier_test.cpp)[m
+[32m+[m[32m  target_include_directories(expert_tier_test PRIVATE include ${_gpu_include_directories})[m
+[32m+[m[32m  target_compile_definitions(expert_tier_test PRIVATE BASALT_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}")[m
+[32m+[m[32m  target_link_libraries(expert_tier_test PRIVATE expert_tier ${_gpu_runtime_target})[m
+[32m+[m[32m  basalt_embed_manifest(expert_tier_test)[m
+[32m+[m[32m  basalt_gpu_test(NAME expert_tier_test COMMAND expert_tier_test)[m
+[32m+[m[32m  set_tests_properties(expert_tier_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)[m
+[32m+[m[32mendif()[m
+ add_executable(exact_slots_test tests/core/exact_slots_test.cpp)[m
+ target_include_directories(exact_slots_test PRIVATE include)[m
+ target_link_libraries(exact_slots_test PRIVATE warnings)[m
+[35m@@ -1914,13 +2058,17 @@[m [mendif()[m
+ # MMQ (ggml-cuda) for the prompt path's experts: the kernel, one instance per format the packs use, and the[m
+ # activation quantizer; mmq_host.cu holds its few host symbols[m
+ set(_mmq_types q2_0 iq1_s iq1_m iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs mxfp4 q8_0 q5_0 q5_1 q2_k q3_k q4_k q5_k q6_k nvfp4)[m
+[32m+[m[32mset(_mmq_sources src/prefill/moe_mmq.cu src/prefill/mmq/mmq_host.cu src/prefill/mmq/quantize.cu)[m
+ # the Q2_0 pack's prompt experts on the engine's own int8 kernels (moe_fused.cu)[m
+[31m-add_library(mmq STATIC src/prefill/moe_mmq.cu[m
+[31m-            src/prefill/mmq/mmq_host.cu src/prefill/mmq/quantize.cu)[m
+ # q8_0: the drafter's matrices[m
+ foreach(_t IN LISTS _mmq_types)[m
+[31m-  target_sources(mmq PRIVATE src/prefill/mmq/instances/mmq_${_t}.cu)[m
+[32m+[m[32m  list(APPEND _mmq_sources src/prefill/mmq/instances/mmq_${_t}.cu)[m
+ endforeach()[m
+[32m+[m[32mif(BASALT_BACKEND STREQUAL "HIP")[m
+[32m+[m[32m  set_source_files_properties(${_mmq_sources} PROPERTIES LANGUAGE HIP)[m
+[32m+[m[32mendif()[m
+[32m+[m[32m# the Q2_0 pack's prompt experts on the engine's own int8 kernels (moe_fused.cu)[m
+[32m+[m[32madd_library(mmq STATIC ${_mmq_sources})[m
+ target_include_directories(mmq PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)[m
+ target_compile_options(mmq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)[m
+ # MSVC's COFF object holds 65536 sections; the instantiated MMQ formats exceed that in one TU without /bigobj.[m
+[35m@@ -1928,10 +2076,12 @@[m [mif(MSVC)[m
+   target_compile_options(mmq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)[m
+ endif()[m
+ target_link_libraries(mmq PUBLIC ggml_quants core ${_gpu_runtime_target})[m
+[31m-# multi-GPU: a second card's share of a prompt chunk's routed experts, on the MMQ products[m
+[31m-add_library(peer_share STATIC src/prefill/peer_share.cpp)[m
+[31m-target_include_directories(peer_share PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})[m
+[31m-target_link_libraries(peer_share PUBLIC mmq kernels ${_gpu_runtime_target})[m
+[32m+[m[32mif(BASALT_BACKEND STREQUAL "CUDA")[m
+[32m+[m[32m  # multi-GPU: a second card's share of a prompt chunk's routed experts, on the MMQ products[m
+[32m+[m[32m  add_library(peer_share STATIC src/prefill/peer_share.cpp)[m
+[32m+[m[32m  target_include_directories(peer_share PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})[m
+[32m+[m[32m  target_link_libraries(peer_share PUBLIC mmq kernels ${_gpu_runtime_target})[m
+[32m+[m[32mendif()[m
+ if(BASALT_MODEL_QWEN4EXP)[m
+ target_link_libraries(model_qwen4exp_prefill PUBLIC mmq peer_share)[m
+ # the FP4 block-scaled tensor-core products (need the a-variant of the architecture)[m
+[35m@@ -1943,6 +2093,7 @@[m [mtarget_link_libraries(model_qwen4exp_moe_fused PUBLIC mmq ${_gpu_runtime_target}[m
+ target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_moe_fused)[m
+ endif()[m
+ # a prompt chunk's products against FP8 E4M3 weights on the FP8 tensor cores (W8A8)[m
+[32m+[m[32mif(BASALT_BACKEND STREQUAL "CUDA")[m
+ add_library(prefill_fp8 STATIC src/prefill/fp8_gemm.cu)[m
+ set_target_properties(prefill_fp8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # the block-scaled mma[m
+ target_include_directories(prefill_fp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)[m
+[35m@@ -1964,36 +2115,53 @@[m [mif(BUILD_TESTING)[m
+   basalt_gpu_test(NAME bf16_chunk_test COMMAND bf16_chunk_test)[m
+   set_tests_properties(bf16_chunk_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)[m
+ endif()[m
+[32m+[m[32mendif()[m
+ # a decode window's products against FP8 and NVFP4 matrices (the NVFP4 codes convert with sm_120a instructions)[m
+[31m-add_library(window_gemm STATIC src/kernels/cuda/window_gemm.cu src/kernels/cuda/window_gemm_f8.cu[m
+[31m-                               src/kernels/cuda/window_gemm_nvfp4.cu)[m
+[31m-set_target_properties(window_gemm PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})[m
+[32m+[m[32mset(_window_gemm_sources src/kernels/cuda/window_gemm.cu src/kernels/cuda/window_gemm_f8.cu[m
+[32m+[m[32m                         src/kernels/cuda/window_gemm_nvfp4.cu)[m
+[32m+[m[32mif(BASALT_BACKEND STREQUAL "HIP")[m
+[32m+[m[32m  set_source_files_properties(${_window_gemm_sources} PROPERTIES LANGUAGE HIP)[m
+[32m+[m[32mendif()[m
+[32m+[m[32madd_library(window_gemm STATIC ${_window_gemm_sources})[m
+[32m+[m[32mif(BASALT_BACKEND STREQUAL "CUDA")[m
+[32m+[m[32m  set_target_properties(window_gemm PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})[m
+[32m+[m[32mendif()[m
+ target_include_directories(window_gemm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)[m
+ target_link_libraries(window_gemm PUBLIC core ${_gpu_runtime_target})[m
+[31m-add_library(prefill_fp4 STATIC src/prefill/moe_fp4.cu src/prefill/fp4_dense.cu)[m
+[31m-set_target_properties(prefill_fp4 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})[m
+[31m-target_include_directories(prefill_fp4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)[m
+[31m-target_link_libraries(prefill_fp4 PUBLIC mmq ${_gpu_runtime_target})[m
+[31m-add_library(prefill_mxfp8 STATIC src/prefill/moe_mxfp8.cu)[m
+[31m-set_target_properties(prefill_mxfp8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})[m
+[31m-target_include_directories(prefill_mxfp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)[m
+[31m-target_link_libraries(prefill_mxfp8 PUBLIC core ${_gpu_runtime_target})[m
+[32m+[m[32mif(BASALT_BACKEND STREQUAL "HIP")[m
+[32m+[m[32m  set_source_files_properties(src/prefill/moe_fp4_hip.cu src/prefill/q8_0_hip.cu src/prefill/moe_mxfp8_hip.cu PROPERTIES LANGUAGE HIP)[m
+[32m+[m[32m  add_library(prefill_fp4 STATIC src/kernels/hip_stubs/prefill_fp4_stub.cpp src/prefill/moe_fp4_hip.cu src/prefill/q8_0_hip.cu)[m
+[32m+[m[32m  target_include_directories(prefill_fp4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)[m
+[32m+[m[32m  target_link_libraries(prefill_fp4 PUBLIC mmq ${_gpu_runtime_target})[m
+[32m+[m[32m  add_library(prefill_mxfp8 STATIC src/prefill/moe_mxfp8_hip.cu)[m
+[32m+[m[32m  target_include_directories(prefill_mxfp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)[m
+[32m+[m[32m  target_link_libraries(prefill_mxfp8 PUBLIC core ${_gpu_runtime_target})[m
+[32m+[m[32melse()[m
+[32m+[m[32m  add_library(prefill_fp4 STATIC src/prefill/moe_fp4.cu src/prefill/fp4_dense.cu)[m
+[32m+[m[32m  set_target_properties(prefill_fp4 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})[m
+[32m+[m[32m  target_include_directories(prefill_fp4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)[m
+[32m+[m[32m  target_link_libraries(prefill_fp4 PUBLIC mmq ${_gpu_runtime_target})[m
+[32m+[m[32m  add_library(prefill_mxfp8 STATIC src/prefill/moe_mxfp8.cu)[m
+[32m+[m[32m  set_target_properties(prefill_mxfp8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})[m
+[32m+[m[32m  target_include_directories(prefill_mxfp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)[m
+[32m+[m[32m  target_link_libraries(prefill_mxfp8 PUBLIC core ${_gpu_runtime_target})[m
+[32m+[m[32m  add_library(prefill_q8 STATIC src/prefill/q8_gemm.cu)[m
+[32m+[m[32m  set_target_properties(prefill_q8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})[m
+[32m+[m[32m  target_include_directories(prefill_q8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)[m
+[32m+[m[32m  target_link_libraries(prefill_q8 PUBLIC core ${_gpu_runtime_target})[m
+[32m+[m[32m  if(BUILD_TESTING)[m
+[32m+[m[32m    add_executable(q8_gemm_test tests/kernels/q8_gemm_test.cpp)[m
+[32m+[m[32m    target_link_libraries(q8_gemm_test PRIVATE prefill_q8 window_gemm kernels mmq ${_gpu_runtime_target})[m
+[32m+[m[32m    basalt_gpu_test(NAME q8_gemm_test COMMAND q8_gemm_test)[m
+[32m+[m[32m    set_tests_properties(q8_gemm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)[m
+[32m+[m[32m  endif()[m
+[32m+[m[32mendif()[m
+ if(BUILD_TESTING)[m
+   add_executable(moe_mxfp8_test tests/kernels/moe_mxfp8_test.cpp)[m
+   target_link_libraries(moe_mxfp8_test PRIVATE prefill_mxfp8 ${_gpu_runtime_target})[m
+   basalt_gpu_test(NAME moe_mxfp8_test COMMAND moe_mxfp8_test)[m
+   set_tests_properties(moe_mxfp8_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)[m
+ endif()[m
+[31m-add_library(prefill_q8 STATIC src/prefill/q8_gemm.cu)[m
+[31m-set_target_properties(prefill_q8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})[m
+[31m-target_include_directories(prefill_q8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)[m
+[31m-target_link_libraries(prefill_q8 PUBLIC core ${_gpu_runtime_target})[m
+[31m-if(BUILD_TESTING)[m
+[31m-  add_executable(q8_gemm_test tests/kernels/q8_gemm_test.cpp)[m
+[31m-  target_link_libraries(q8_gemm_test PRIVATE prefill_q8 window_gemm kernels mmq ${_gpu_runtime_target})[m
+[31m-  basalt_gpu_test(NAME q8_gemm_test COMMAND q8_gemm_test)[m
+[31m-  set_tests_properties(q8_gemm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)[m
+[31m-endif()[m
+ if(BASALT_MODEL_QWEN4EXP)[m
+   target_link_libraries(model_qwen4exp_prefill PUBLIC prefill_fp4)[m
+ endif()[m
+[35m@@ -2010,16 +2178,18 @@[m [mif(BUILD_TESTING)[m
+   basalt_gpu_test(NAME prefill_fused_iq_test COMMAND prefill_fused_iq_test)[m
+   set_tests_properties(prefill_fused_iq_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)[m
+   endif()[m
+[31m-  # a small chunk's experts on the CPU pool against MMQ and a double-precision reference[m
+[31m-  add_executable(prefill_cpu_share_test tests/cuda/prefill_cpu_share_test.cpp)[m
+[31m-  target_link_libraries(prefill_cpu_share_test PRIVATE mmq kernels_cpu ${_gpu_runtime_target})[m
+[31m-  basalt_gpu_test(NAME prefill_cpu_share_test COMMAND prefill_cpu_share_test)[m
+[31m-  set_tests_properties(prefill_cpu_share_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)[m
+[31m-  # a second card's share of a chunk's experts against the main card's MMQ and a double-precision reference (two GPUs)[m
+[31m-  add_executable(peer_share_parity tests/prefill/peer_share_parity.cu)[m
+[31m-  target_link_libraries(peer_share_parity PRIVATE peer_share core ggml_quants ${_gpu_runtime_target})[m
+[31m-  basalt_gpu_test(NAME peer_share_parity COMMAND peer_share_parity)[m
+[31m-  set_tests_properties(peer_share_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)[m
+[32m+[m[32m  if(BASALT_BACKEND STREQUAL "CUDA")[m
+[32m+[m[32m    # a small chunk's experts on the CPU pool against MMQ and a double-precision reference[m
+[32m+[m[32m    add_executable(prefill_cpu_share_test tests/cuda/prefill_cpu_share_test.cpp)[m
+[32m+[m[32m    target_link_libraries(prefill_cpu_share_test PRIVATE mmq kernels_cpu ${_gpu_runtime_target})[m
+[32m+[m[32m    basalt_gpu_test(NAME prefill_cpu_share_test COMMAND prefill_cpu_share_test)[m
+[32m+[m[32m    set_tests_properties(prefill_cpu_share_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)[m
+[32m+[m[32m    # a second card's share of a chunk's experts against the main card's MMQ and a double-precision reference (two GPUs)[m
+[32m+[m[32m    add_executable(peer_share_parity tests/prefill/peer_share_parity.cu)[m
+[32m+[m[32m    target_link_libraries(peer_share_parity PRIVATE peer_share core ggml_quants ${_gpu_runtime_target})[m
+[32m+[m[32m    basalt_gpu_test(NAME peer_share_parity COMMAND peer_share_parity)[m
+[32m+[m[32m    set_tests_properties(peer_share_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)[m
+[32m+[m[32m  endif()[m
+   if(BASALT_MODEL_QWEN4EXP)[m
+   add_executable(prefill_pinned_copy_test tests/models/qwen4exp/prefill/prefill_pinned_copy_test.cpp)[m
+   target_include_directories(prefill_pinned_copy_test PRIVATE src)[m
+[35m@@ -2047,7 +2217,7 @@[m [mif(BUILD_TESTING)[m
+   set_tests_properties(prefill_mmq_kq_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)[m
+   endif()[m
+ endif()[m
+[31m-if(BUILD_TESTING)[m
+[32m+[m[32mif(BUILD_TESTING AND BASALT_BACKEND STREQUAL "CUDA")[m
+   # NVFP4 experts through MMQ (tile loader, per-16-scale dot, scale tail in SwiGLU) against CPU references, with a[m
+   # microbench line[m
+   add_executable(prefill_mmq_nvfp4_test tests/cuda/prefill_mmq_nvfp4_test.cpp)[m

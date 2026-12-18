@@ -1,0 +1,323 @@
+[33mdiff --git a/src/kernels/cuda/window_gemm.cu b/src/kernels/cuda/window_gemm.cu[m
+[33mindex e4d30e4d7..082d675ea 100644[m
+[33m--- a/src/kernels/cuda/window_gemm.cu[m
+[33m+++ b/src/kernels/cuda/window_gemm.cu[m
+[35m@@ -46,23 +46,41 @@[m [m__device__ __forceinline__ float warp_sum(float v) {[m
+ __device__ __forceinline__ float block_sum(float v, float* red) {[m
+     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;[m
+     v = warp_sum(v);[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    detail::lds_barrier();[m
+[32m+[m[32m    if (lane == 0) red[warp] = v;[m
+[32m+[m[32m    detail::lds_barrier();[m
+[32m+[m[32m#else[m
+     __syncthreads();[m
+     if (lane == 0) red[warp] = v;[m
+     __syncthreads();[m
+[32m+[m[32m#endif[m
+     float t = 0.0f;[m
+     for (int i = 0; i < nw; ++i) t += red[i];[m
+     return t;[m
+ }[m
+ __device__ __forceinline__ uint16_t bf16_bits(float v) { return __bfloat16_as_ushort(__float2bfloat16_rn(v)); }[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m__device__ __forceinline__ uint16_t fp16_bits(float v) {[m
+[32m+[m[32m    return __half_as_ushort(__float2half_rn(fminf(fmaxf(v, -65504.0f), 65504.0f)));[m
+[32m+[m[32m}[m
+[32m+[m[32m#endif[m
+ [m
+ // The pack kernels start their dependents at once (the products stage weights meanwhile) and wait for their inputs.[m
+[32m+[m[32mtemplate <bool F16 = false>[m
+ __global__ void __launch_bounds__(256) pack_kernel(const float* x, int64_t ld_x, int64_t K, int64_t n, uint16_t* out) {[m
+     pdl_launch_dependents();[m
+     pdl_wait();[m
+     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;[m
+     if (i >= n) return;[m
+     const int64_t t = i / K, c = i - t * K;[m
+[31m-    out[i] = bf16_bits(x[t * ld_x + c]);[m
+[32m+[m[32m    const float v = x[t * ld_x + c];[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    if constexpr (F16) out[i] = fp16_bits(v);[m
+[32m+[m[32m    else out[i] = bf16_bits(v);[m
+[32m+[m[32m#else[m
+[32m+[m[32m    out[i] = bf16_bits(v);[m
+[32m+[m[32m#endif[m
+ }[m
+ [m
+ __device__ __forceinline__ float widen(float v) { return v; }[m
+[35m@@ -71,7 +89,7 @@[m [m__device__ __forceinline__ float widen(uint16_t v) { return __bfloat162float(__u[m
+ // A row of up to kPackHeld values a thread: its weights are read before the wait (they are constant) and its values once,[m
+ // kept in registers for the second pass; longer rows loop.  The sums and products are rms_norm_rows' in its order.[m
+ constexpr int kPackHeld = 16;[m
+[31m-template <class X>[m
+[32m+[m[32mtemplate <class X, bool F16 = false>[m
+ __global__ void __launch_bounds__(kPackThreads) norm_pack_kernel(const X* x, const float* __restrict__ w, float eps,[m
+                                                                  int64_t K, uint16_t* out, float* xn) {[m
+     __shared__ float red[32];[m
+[35m@@ -100,7 +118,12 @@[m [m__global__ void __launch_bounds__(kPackThreads) norm_pack_kernel(const X* x, con[m
+             if (j < n) {[m
+                 const float v = xv[j] * inv * wv[j];[m
+                 if (yr) yr[tid + j * bd] = v;[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m                if constexpr (F16) o[tid + j * bd] = fp16_bits(v);[m
+[32m+[m[32m                else o[tid + j * bd] = bf16_bits(v);[m
+[32m+[m[32m#else[m
+                 o[tid + j * bd] = bf16_bits(v);[m
+[32m+[m[32m#endif[m
+             }[m
+         return;[m
+     }[m
+[35m@@ -110,7 +133,12 @@[m [m__global__ void __launch_bounds__(kPackThreads) norm_pack_kernel(const X* x, con[m
+     for (int64_t c = tid; c < K; c += bd) {[m
+         const float v = widen(xr[c]) * inv * w[c];[m
+         if (yr) yr[c] = v;[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m        if constexpr (F16) o[c] = fp16_bits(v);[m
+[32m+[m[32m        else o[c] = bf16_bits(v);[m
+[32m+[m[32m#else[m
+         o[c] = bf16_bits(v);[m
+[32m+[m[32m#endif[m
+     }[m
+ }[m
+ [m
+[35m@@ -168,12 +196,26 @@[m [mint f8_warps(const Call& c) {[m
+     return c.K % 256 == 0 ? 4 : 2;[m
+ }[m
+ [m
+[31m-const Kernel& kernel_for(const Call& c, int nt) {[m
+[32m+[m[32mconst Kernel& kernel_for(const Call& c, int nt, int act_mode = 0, bool splitk = false, bool fuse_norm = false) {[m
+     const bool swiglu = c.epi == Epilogue::SwiGLU;[m
+     if (c.fmt != Format::Nvfp4 && swiglu) refuse("an FP8 or BF16 SwiGLU pair", c);[m
+     if (c.fmt == Format::F8) return detail::f8(f8_warps(c), nt);[m
+     if (c.fmt == Format::Bf16) return detail::bf16(nt);[m
+     if (c.fmt == Format::Q8) return detail::q8(nt);[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    if (fuse_norm && !swiglu && nt == 1) {[m
+[32m+[m[32m        return (act_mode == 2) ? detail::nvfp4_f32_splitk_norm(nt) : detail::nvfp4_f16_splitk_norm(nt);[m
+[32m+[m[32m    }[m
+[32m+[m[32m    if (splitk && !swiglu && act_mode >= 1) {[m
+[32m+[m[32m        return (act_mode == 2) ? detail::nvfp4_f32_splitk(nt) : detail::nvfp4_f16_splitk(nt);[m
+[32m+[m[32m    }[m
+[32m+[m[32m    if (act_mode == 2 && !swiglu) return detail::nvfp4_f32(nt);[m
+[32m+[m[32m    if (act_mode == 1) return swiglu ? detail::nvfp4_swiglu_f16(nt) : detail::nvfp4_f16(nt);[m
+[32m+[m[32m#else[m
+[32m+[m[32m    (void) act_mode;[m
+[32m+[m[32m    (void) splitk;[m
+[32m+[m[32m    (void) fuse_norm;[m
+[32m+[m[32m#endif[m
+     return swiglu ? detail::nvfp4_swiglu(nt) : detail::nvfp4(nt);[m
+ }[m
+ [m
+[35m@@ -181,24 +223,40 @@[m [mconst Kernel& kernel_for(const Call& c, int nt) {[m
+ // T): the fewest rounds of items over the resident blocks times the chunks an item streams, plus its share of the slices'[m
+ // sums.  A call of several groups takes no more slices than one group would (its workspace), so its rows' bits are those[m
+ // of any call of as many groups.[m
+[31m-Plan plan_for(const Call& c, int groups = 1) {[m
+[32m+[m[32mPlan plan_for(const Call& c, int groups = 1, int act_mode = 0) {[m
+     Plan p;[m
+[31m-    p.k = &kernel_for(c, 1);[m
+[32m+[m[32m    p.k = &kernel_for(c, 1, act_mode);[m
+     const int nm = p.k->nm, rs = p.k->rs;[m
+     p.tiles = 0;[m
+     if (nm == 2) p.tiles = (int) ((c.m[0].rows + rs - 1) / rs);[m
+     else[m
+         for (int i = 0; i < c.n; ++i) p.tiles += (int) ((c.m[i].rows + rs - 1) / rs);[m
+     p.nchunks = (int) (c.K / p.k->ch);[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    if (c.fmt == Format::Nvfp4) {[m
+[32m+[m[32m        // Wave B6 R2: keep SADDR Split-K=1 across all NVFP4 GEMMs (QKV/GU/O/DN) — zero partial/atomic overhead![m
+[32m+[m[32m        p.ks = 1;[m
+[32m+[m[32m        p.cps = p.nchunks;[m
+[32m+[m[32m        p.grid = p.tiles;[m
+[32m+[m[32m        return p;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    if (c.fmt == Format::F8) {   // whole K in each block: one item a tile, no slices (ks=1)[m
+[32m+[m[32m        p.ks = 1;[m
+[32m+[m[32m        p.cps = p.nchunks;[m
+[32m+[m[32m        p.grid = p.tiles;[m
+[32m+[m[32m        return p;[m
+[32m+[m[32m    }[m
+[32m+[m[32m#else[m
+     if (c.fmt == Format::F8) {   // whole K in each block: one item a tile, no slices[m
+         p.cps = p.nchunks;[m
+         p.grid = p.tiles;[m
+         return p;[m
+     }[m
+[32m+[m[32m#endif[m
+     const int64_t R = resident(*p.k);[m
+     const int cb = c.fmt == Format::Q8 ? p.k->ch : c.fmt == Format::Bf16 ? 2 * p.k->ch : p.k->ch / 2;   // weight bytes per row per chunk[m
+     const double sums = 1.0 + 64.0 / cb;   // an item's fixed cost in chunks: its pipeline turn and its slice's sums[m
+[31m-    const int ks_max = groups > 1 ? plan_for(c).ks : std::min(p.nchunks, 64);[m
+[32m+[m[32m    const int ks_max = groups > 1 ? plan_for(c, 1, act_mode).ks : std::min(p.nchunks, 64);[m
+     double best = 1e30;[m
+     for (int ks = 1; ks <= ks_max; ++ks) {[m
+         const int cps = (p.nchunks + ks - 1) / ks, kse = (p.nchunks + cps - 1) / cps;[m
+[35m@@ -252,38 +310,83 @@[m [mstd::size_t act_bytes(int64_t K) { return (size_t) kRows * K * sizeof(uint16_t);[m
+ void pack(const float* x, int64_t ld_x, int64_t K, int T, void* act, void* stream) {[m
+     if (T <= 0) return;[m
+     const int64_t n = (int64_t) T * K;[m
+[31m-    launch_pdl(pack_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (cudaStream_t) stream, x, ld_x, K, n, (uint16_t*) act);[m
+[32m+[m[32m    launch_pdl(pack_kernel<false>, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (cudaStream_t) stream, x, ld_x, K, n, (uint16_t*) act);[m
+     check("window gemm: pack");[m
+ }[m
+ [m
+ void norm_pack(const float* x, const float* w, float eps, int64_t K, int T, void* act, float* xn, void* stream) {[m
+     if (T <= 0) return;[m
+[31m-    launch_pdl(norm_pack_kernel<float>, dim3(T), dim3(kPackThreads), 0, (cudaStream_t) stream, x, w, eps, K, (uint16_t*) act, xn);[m
+[32m+[m[32m    launch_pdl(norm_pack_kernel<float, false>, dim3(T), dim3(kPackThreads), 0, (cudaStream_t) stream, x, w, eps, K, (uint16_t*) act, xn);[m
+     check("window gemm: norm_pack");[m
+ }[m
+ [m
+ void norm_pack(const uint16_t* x, const float* w, float eps, int64_t K, int T, void* act, float* xn, void* stream) {[m
+     if (T <= 0) return;[m
+[31m-    launch_pdl(norm_pack_kernel<uint16_t>, dim3(T), dim3(kPackThreads), 0, (cudaStream_t) stream, x, w, eps, K, (uint16_t*) act, xn);[m
+[32m+[m[32m    launch_pdl(norm_pack_kernel<uint16_t, false>, dim3(T), dim3(kPackThreads), 0, (cudaStream_t) stream, x, w, eps, K, (uint16_t*) act, xn);[m
+     check("window gemm: norm_pack");[m
+ }[m
+ [m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32mvoid pack_f16(const float* x, int64_t ld_x, int64_t K, int T, void* act, void* stream) {[m
+[32m+[m[32m    if (T <= 0) return;[m
+[32m+[m[32m    const int64_t n = (int64_t) T * K;[m
+[32m+[m[32m    launch_pdl(pack_kernel<true>, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (cudaStream_t) stream, x, ld_x, K, n, (uint16_t*) act);[m
+[32m+[m[32m    check("window gemm: pack_f16");[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32mvoid norm_pack_f16(const float* x, const float* w, float eps, int64_t K, int T, void* act, float* xn, void* stream) {[m
+[32m+[m[32m    if (T <= 0) return;[m
+[32m+[m[32m    launch_pdl(norm_pack_kernel<float, true>, dim3(T), dim3(kPackThreads), 0, (cudaStream_t) stream, x, w, eps, K, (uint16_t*) act, xn);[m
+[32m+[m[32m    check("window gemm: norm_pack_f16");[m
+[32m+[m[32m}[m
+[32m+[m[32m#endif[m
+[32m+[m
+ void plan_device(int device) { plan_dev.store(device, std::memory_order_relaxed); }[m
+ [m
+ void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tickets) {[m
+[31m-    const Plan p = plan_for(c);[m
+[32m+[m[32m    const Plan p = plan_for(c, 1, 0);[m
+     partial_floats = p.ks > 1 ? (size_t) p.ks * kRows * part_rows(c) : 0;[m
+     tickets = p.ks > 1 ? (size_t) p.tiles : 0;[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    if (c.fmt == Format::Nvfp4) {[m
+[32m+[m[32m        const Plan pf = plan_for(c, 1, 1);[m
+[32m+[m[32m        if (pf.ks > 1) {[m
+[32m+[m[32m            partial_floats = std::max(partial_floats, (size_t) pf.ks * kRows * part_rows(c));[m
+[32m+[m[32m            tickets = std::max(tickets, (size_t) pf.tiles);[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m[32m#endif[m
+ }[m
+ [m
+[31m-void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream) {[m
+[32m+[m[32mnamespace {[m
+[32m+[m[32mvoid gemm_impl(const Call& c, const void* act, int T, const Workspace& ws, void* stream, int act_mode,[m
+[32m+[m[32m               const float* norm_w = nullptr, float norm_eps = 1e-6f, void* norm_act_out = nullptr,[m
+[32m+[m[32m               float* norm_ss = nullptr, int32_t* norm_done = nullptr) {[m
+     if (T <= 0) return;[m
+     const int groups = (T + kRows - 1) / kRows;[m
+     if (groups > 1 && c.fmt == Format::F8) refuse("an FP8 product of more rows than a window holds", c);[m
+[31m-    const Plan p = plan_for(c, groups);[m
+     if (c.n < 1 || c.n > kMaxMatrices || (c.epi == Epilogue::SwiGLU && (c.n != 2 || c.m[1].rows != c.m[0].rows)))[m
+         refuse("matrices", c);[m
+     if (c.act_out && c.epi != Epilogue::SwiGLU) refuse("bf16 rows out of a product other than SwiGLU", c);[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    if (T > 32) {[m
+[32m+[m[32m        const size_t act_elem = (act_mode == 2) ? sizeof(float) : sizeof(uint16_t);[m
+[32m+[m[32m        for (int r0 = 0; r0 < T; r0 += 32) {[m
+[32m+[m[32m            const int sub_t = std::min(32, T - r0);[m
+[32m+[m[32m            Call sub = c;[m
+[32m+[m[32m            for (int i = 0; i < c.n; ++i) {[m
+[32m+[m[32m                if (sub.m[i].y) sub.m[i].y += (int64_t) r0 * sub.m[i].ld_y;[m
+[32m+[m[32m                if (sub.m[i].y16) sub.m[i].y16 += (int64_t) r0 * sub.m[i].ld_y;[m
+[32m+[m[32m            }[m
+[32m+[m[32m            if (sub.act_out)[m
+[32m+[m[32m                sub.act_out = static_cast<uint16_t*>(sub.act_out) + (size_t) r0 * (size_t) c.m[0].rows;[m
+[32m+[m[32m            const void* sub_act = static_cast<const uint8_t*>(act) + (size_t) r0 * (size_t) c.K * act_elem;[m
+[32m+[m[32m            gemm_impl(sub, sub_act, sub_t, ws, stream, act_mode, norm_w, norm_eps, norm_act_out, norm_ss, norm_done);[m
+[32m+[m[32m        }[m
+[32m+[m[32m        return;[m
+[32m+[m[32m    }[m
+[32m+[m[32m#endif[m
+[32m+[m[32m    const Plan p = plan_for(c, groups, act_mode);[m
+     if (c.K % p.k->ch != 0) refuse("K is not a multiple of the chunk", c);[m
+     for (int i = 0; i < c.n; ++i) {[m
+         if (((uintptr_t) c.m[i].w & 15) != 0) refuse("unaligned matrix", c);[m
+[35m@@ -293,7 +396,15 @@[m [mvoid gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre[m
+     const int64_t pr = part_rows(c);[m
+     if (p.ks > 1 && ((size_t) groups * p.ks * kRows * pr > ws.partial_floats || (size_t) groups * p.tiles > ws.tickets_n))[m
+         refuse("workspace too small", c);[m
+[31m-    const Kernel& k = kernel_for(c, T > 32 ? 8 : T > 16 ? 4 : T > 8 ? 2 : 1);   // 8-column tiles; a row's sums are the same in any[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    const int nt = T > 16 ? 4 : T > 8 ? 2 : 1;[m
+[32m+[m[32m#else[m
+[32m+[m[32m    const int nt = T > 32 ? 8 : T > 16 ? 4 : T > 8 ? 2 : 1;[m
+[32m+[m[32m#endif[m
+[32m+[m[32m    const bool fuse_norm = (norm_w != nullptr && norm_act_out != nullptr && norm_ss != nullptr && norm_done != nullptr &&[m
+[32m+[m[32m                            c.fmt == Format::Nvfp4 && c.epi == Epilogue::Add && c.n == 1 && nt == 1 && act_mode >= 1);[m
+[32m+[m[32m    const bool use_splitk = (c.fmt == Format::Nvfp4 && p.ks > 1 && c.epi != Epilogue::SwiGLU && act_mode >= 1);[m
+[32m+[m[32m    const Kernel& k = kernel_for(c, nt, act_mode, use_splitk, fuse_norm);   // 8-column tiles; a row's sums are the same in any[m
+     resident(k);   // its smem allowance[m
+     Args a{};[m
+     int t0 = 0;[m
+[35m@@ -327,9 +438,61 @@[m [mvoid gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre[m
+     a.act_out = (uint16_t*) c.act_out;[m
+     a.partial = ws.partial;[m
+     a.tickets = ws.tickets;[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    if (fuse_norm) {[m
+[32m+[m[32m        a.norm_w = norm_w;[m
+[32m+[m[32m        a.norm_act_out = (uint16_t*) norm_act_out;[m
+[32m+[m[32m        a.norm_ss = norm_ss;[m
+[32m+[m[32m        a.norm_done = norm_done;[m
+[32m+[m[32m        a.norm_eps = norm_eps;[m
+[32m+[m[32m    }[m
+[32m+[m[32m#else[m
+[32m+[m[32m    (void) norm_w;[m
+[32m+[m[32m    (void) norm_eps;[m
+[32m+[m[32m    (void) norm_act_out;[m
+[32m+[m[32m    (void) norm_ss;[m
+[32m+[m[32m    (void) norm_done;[m
+[32m+[m[32m#endif[m
+     launch_pdl(k.fn, dim3((unsigned) p.grid), dim3((unsigned) k.threads), (size_t) k.smem,[m
+                (cudaStream_t) stream, a);[m
+     check("window gemm");[m
+ }[m
+[32m+[m[32m}  // namespace[m
+[32m+[m
+[32m+[m[32mvoid gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream) {[m
+[32m+[m[32m    gemm_impl(c, act, T, ws, stream, 0);[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32mvoid gemm_f16_act(const Call& c, const void* act, int T, const Workspace& ws, void* stream) {[m
+[32m+[m[32m    gemm_impl(c, act, T, ws, stream, 1);[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32mvoid gemm_f32_act(const Call& c, const float* act, int T, const Workspace& ws, void* stream) {[m
+[32m+[m[32m    gemm_impl(c, act, T, ws, stream, 2);[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32mvoid gemm_f16_act_norm(const Call& c, const void* act, int T, const Workspace& ws,[m
+[32m+[m[32m                       const float* norm_w, float norm_eps, void* norm_act_out,[m
+[32m+[m[32m                       float* norm_ss, int32_t* norm_done, void* stream) {[m
+[32m+[m[32m    if (T <= 8 && c.fmt == Format::Nvfp4 && c.epi == Epilogue::Add && c.n == 1 && norm_w && norm_act_out && norm_ss && norm_done) {[m
+[32m+[m[32m        gemm_impl(c, act, T, ws, stream, 1, norm_w, norm_eps, norm_act_out, norm_ss, norm_done);[m
+[32m+[m[32m        return;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    gemm_impl(c, act, T, ws, stream, 1);[m
+[32m+[m[32m    norm_pack_f16(c.m[0].y, norm_w, norm_eps, c.m[0].rows, T, norm_act_out, nullptr, stream);[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32mvoid gemm_f32_act_norm(const Call& c, const float* act, int T, const Workspace& ws,[m
+[32m+[m[32m                       const float* norm_w, float norm_eps, void* norm_act_out,[m
+[32m+[m[32m                       float* norm_ss, int32_t* norm_done, void* stream) {[m
+[32m+[m[32m    if (T <= 8 && c.fmt == Format::Nvfp4 && c.epi == Epilogue::Add && c.n == 1 && norm_w && norm_act_out && norm_ss && norm_done) {[m
+[32m+[m[32m        gemm_impl(c, act, T, ws, stream, 2, norm_w, norm_eps, norm_act_out, norm_ss, norm_done);[m
+[32m+[m[32m        return;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    gemm_impl(c, act, T, ws, stream, 2);[m
+[32m+[m[32m    norm_pack_f16(c.m[0].y, norm_w, norm_eps, c.m[0].rows, T, norm_act_out, nullptr, stream);[m
+[32m+[m[32m}[m
+[32m+[m[32m#endif[m
+ [m
+ }  // namespace basalt::kernels::wgemm[m

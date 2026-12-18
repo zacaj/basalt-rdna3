@@ -1,0 +1,1142 @@
+[33mdiff --git a/src/kernels/cuda/native_mmvq.cu b/src/kernels/cuda/native_mmvq.cu[m
+[33mindex 73cb4cd60..8fa3ec663 100644[m
+[33m--- a/src/kernels/cuda/native_mmvq.cu[m
+[33m+++ b/src/kernels/cuda/native_mmvq.cu[m
+[35m@@ -131,7 +131,11 @@[m [mstatic_assert(sizeof(IQ4NLBlock) == 18 && alignof(IQ4NLBlock) == 2 && offsetof(I[m
+ __device__ __forceinline__ float warp_sum(float x) {[m
+ #pragma unroll[m
+     for (int offset = WARP / 2; offset > 0; offset >>= 1) {[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m        x += __shfl_xor(x, offset, WARP);[m
+[32m+[m[32m#else[m
+         x += __shfl_xor_sync(0xffffffff, x, offset, WARP);[m
+[32m+[m[32m#endif[m
+     }[m
+     return x;[m
+ }[m
+[35m@@ -139,7 +143,11 @@[m [m__device__ __forceinline__ float warp_sum(float x) {[m
+ __device__ __forceinline__ float warp_max(float x) {[m
+ #pragma unroll[m
+     for (int offset = WARP / 2; offset > 0; offset >>= 1) {[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m        x = fmaxf(x, __shfl_xor(x, offset, WARP));[m
+[32m+[m[32m#else[m
+         x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, offset, WARP));[m
+[32m+[m[32m#endif[m
+     }[m
+     return x;[m
+ }[m
+[35m@@ -349,13 +357,33 @@[m [m__global__ void native_q2_0_mmvq_kernel(const Q20Block* __restrict__ w,[m
+ }[m
+ [m
+ // Q3_K's 110-byte stride gives alternate blocks only two-byte alignment.[m
+[31m-// Preserve the pinned helper's pair of 16-bit loads and little-endian combine.[m
+[32m+[m[32m// Preserve the pinned helper's pair of 16-bit loads and little-endian combine on CUDA;[m
+[32m+[m[32m// use native unaligned 32/64-bit loads on HIP (gfx1201).[m
+ __device__ __forceinline__ int load_int_b2(const void* ptr, int i32) {[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    int value;[m
+[32m+[m[32m    __builtin_memcpy(&value, static_cast<const uint8_t*>(ptr) + 4 * i32, sizeof(int));[m
+[32m+[m[32m    return value;[m
+[32m+[m[32m#else[m
+     const auto* x = static_cast<const uint16_t*>(ptr);[m
+     int value = x[2 * i32] << 0;[m
+     value |= x[2 * i32 + 1] << 16;[m
+     return value;[m
+[32m+[m[32m#endif[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m__device__ __forceinline__ int2 load_int2_b2(const void* ptr, int i32) {[m
+[32m+[m[32m    int2 value;[m
+[32m+[m[32m    __builtin_memcpy(&value, static_cast<const uint8_t*>(ptr) + 4 * i32, sizeof(int2));[m
+[32m+[m[32m    return value;[m
+[32m+[m[32m}[m
+[32m+[m[32m__device__ __forceinline__ void lds_barrier() {[m
+[32m+[m[32m    asm volatile("s_wait_dscnt 0x0\ns_barrier_signal -1\ns_barrier_wait 0xffff" ::: "memory");[m
+ }[m
+[32m+[m[32m#else[m
+[32m+[m[32m__device__ __forceinline__ void lds_barrier() { __syncthreads(); }[m
+[32m+[m[32m#endif[m
+ [m
+ __device__ __forceinline__ float q3_q8_dot_impl(int vl, int vh, const int* __restrict__ u,[m
+                                               const uint8_t* __restrict__ scales,[m
+[35m@@ -443,6 +471,22 @@[m [m__device__ __align__(4) int8_t iq4nl_values[16] = {[m
+ };[m
+ [m
+ __device__ __forceinline__ int2 iq4_table_lookup(int q4) {[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    const uint32_t* t32 = reinterpret_cast<const uint32_t*>(iq4nl_values);[m
+[32m+[m[32m    const uint32_t uq = static_cast<uint32_t>(q4);[m
+[32m+[m[32m    const uint32_t lo_idx = uq & 0x07070707u;[m
+[32m+[m[32m    const uint32_t lo_0 = __builtin_amdgcn_perm(t32[1], t32[0], lo_idx);[m
+[32m+[m[32m    const uint32_t lo_1 = __builtin_amdgcn_perm(t32[3], t32[2], lo_idx);[m
+[32m+[m[32m    const uint32_t lo_m = ((uq >> 3) & 0x01010101u) * 0xffu;[m
+[32m+[m[32m    const uint32_t vx = (lo_0 & ~lo_m) | (lo_1 & lo_m);[m
+[32m+[m[32m    const uint32_t uq_hi = uq >> 4;[m
+[32m+[m[32m    const uint32_t hi_idx = uq_hi & 0x07070707u;[m
+[32m+[m[32m    const uint32_t hi_0 = __builtin_amdgcn_perm(t32[1], t32[0], hi_idx);[m
+[32m+[m[32m    const uint32_t hi_1 = __builtin_amdgcn_perm(t32[3], t32[2], hi_idx);[m
+[32m+[m[32m    const uint32_t hi_m = ((uq_hi >> 3) & 0x01010101u) * 0xffu;[m
+[32m+[m[32m    const uint32_t vy = (hi_0 & ~hi_m) | (hi_1 & hi_m);[m
+[32m+[m[32m    return make_int2(static_cast<int>(vx), static_cast<int>(vy));[m
+[32m+[m[32m#else[m
+     const uint32_t* table32 = reinterpret_cast<const uint32_t*>(iq4nl_values);[m
+     uint32_t tmp[2];[m
+     const uint32_t low_high_selection_indices = 0x32103210 | ((q4 & 0x88888888) >> 1);[m
+[35m@@ -454,6 +498,7 @@[m [m__device__ __forceinline__ int2 iq4_table_lookup(int q4) {[m
+         tmp[i] = __byte_perm(low, high, low_high_selection_indices >> shift);[m
+     }[m
+     return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));[m
+[32m+[m[32m#endif[m
+ }[m
+ [m
+ // Exact pinned vec_dot_iq4_xs_q8_1: a lane consumes one 32-element subblock,[m
+[35m@@ -857,12 +902,19 @@[m [m__global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,[m
+ // for all of them; each column's sums are the one-column kernel's in the same order, so it is BITWISE a one-column[m
+ // call on that column, like native_mmvq_multi_kernel's exact layout (which this replaces for Q8_0).[m
+ // The body takes the block's index `bx` (blockIdx.x in its own launch; a segment's own index in a segmented launch).[m
+[31m-template<bool SmallK, bool Stream, int NCOLS>[m
+[32m+[m[32mtemplate<bool SmallK, bool Stream, int NCOLS, bool Scatter = false>[m
+ __device__ __forceinline__ void small_q80_body(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,[m
+[31m-                                               float* __restrict__ y, int n_in, int n_out, int bx) {[m
+[32m+[m[32m                                               float* __restrict__ y, int n_in, int n_out, int bx,[m
+[32m+[m[32m                                               float softcap = 0.0f, int dst_stride = 0, int dst_off = 0) {[m
+[32m+[m[32m#if !defined(__HIP_PLATFORM_AMD__)[m
+     static_assert(NCOLS == 1 || !SmallK, "columns take the one-row layout");[m
+[32m+[m[32m#endif[m
+     constexpr int Qi = 8;[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    constexpr int ROWS = SmallK ? (NCOLS <= 6 ? WARPS : 2) : 1;[m
+[32m+[m[32m#else[m
+     constexpr int ROWS = SmallK ? WARPS : 1;[m
+[32m+[m[32m#endif[m
+     constexpr int BLOCKS_PER_ITER = 2 * WARPS * WARP / Qi;[m
+     constexpr int NPRE = 3;[m
+     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);[m
+[35m@@ -871,6 +923,102 @@[m [m__device__ __forceinline__ void small_q80_body(const Q80Block* __restrict__ w, c[m
+     const int x_stride = n_in / 32;[m
+     const int kbx0 = tid / (Qi / 2);[m
+     const int kqs = 2 * (tid % (Qi / 2));[m
+[32m+[m[32m    float tmp[NCOLS][ROWS] = {};[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    pdl_launch_dependents();[m
+[32m+[m[32m    pdl_wait();[m
+[32m+[m[32m    const Q80Block* wr[ROWS];[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m    for (int i = 0; i < ROWS; ++i) wr[i] = w + std::size_t(min(row0 + i, n_out - 1)) * blocks_per_row;[m
+[32m+[m[32m    if constexpr (NCOLS == 1) {[m
+[32m+[m[32m        for (int kbx = kbx0; kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {[m
+[32m+[m[32m            const int2 ux = load_int2_b2(x[kbx].qs, kqs);[m
+[32m+[m[32m            const float dx = __low2float(x[kbx].ds);[m
+[32m+[m[32m            int2 qw[ROWS];[m
+[32m+[m[32m            __half dw_h[ROWS];[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m            for (int i = 0; i < ROWS; ++i) {[m
+[32m+[m[32m                const Q80Block* b = wr[i] + kbx;[m
+[32m+[m[32m                qw[i] = load_int2_b2(b->qs, kqs);[m
+[32m+[m[32m                dw_h[i] = b->d;[m
+[32m+[m[32m            }[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m            for (int i = 0; i < ROWS; ++i) {[m
+[32m+[m[32m                const float d = static_cast<float>(dw_h[i]);[m
+[32m+[m[32m                int sumi = DP4A(qw[i].x, ux.x, 0);[m
+[32m+[m[32m                sumi = DP4A(qw[i].y, ux.y, sumi);[m
+[32m+[m[32m                tmp[0][i] += d * dx * float(sumi);[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m        if constexpr (SmallK) {[m
+[32m+[m[32m            __shared__ float partial[WARPS][ROWS][WARP];[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m            for (int i = 0; i < ROWS; ++i) partial[threadIdx.y][i][threadIdx.x] = tmp[0][i];[m
+[32m+[m[32m            lds_barrier();[m
+[32m+[m[32m            const int r_i = int(threadIdx.y);[m
+[32m+[m[32m            float acc = partial[0][r_i][threadIdx.x];[m
+[32m+[m[32m            acc += partial[1][r_i][threadIdx.x];[m
+[32m+[m[32m            acc += partial[2][r_i][threadIdx.x];[m
+[32m+[m[32m            acc += partial[3][r_i][threadIdx.x];[m
+[32m+[m[32m            acc = warp_sum(acc);[m
+[32m+[m[32m            if constexpr (!Scatter) {[m
+[32m+[m[32m                if (threadIdx.x == 0 && row0 + r_i < n_out) y[row0 + r_i] = acc;[m
+[32m+[m[32m            } else {[m
+[32m+[m[32m                if (threadIdx.x == 0) {[m
+[32m+[m[32m                    const float out_v = (softcap > 0.0f) ? (softcap * tanhf(acc * (1.0f / softcap))) : acc;[m
+[32m+[m[32m                    partial[0][r_i][0] = out_v;[m
+[32m+[m[32m                }[m
+[32m+[m[32m                lds_barrier();[m
+[32m+[m[32m                if (threadIdx.y == 0 && threadIdx.x == 0) {[m
+[32m+[m[32m                    float* outp = y + dst_off + row0;[m
+[32m+[m[32m                    const std::uintptr_t out_addr = reinterpret_cast<std::uintptr_t>(outp);[m
+[32m+[m[32m                    if (ROWS == 4 && row0 + 4 <= n_out && ((out_addr & 15u) == 0u)) {[m
+[32m+[m[32m                        *reinterpret_cast<float4*>(outp) =[m
+[32m+[m[32m                            make_float4(partial[0][0][0], partial[0][1][0], partial[0][2][0], partial[0][3][0]);[m
+[32m+[m[32m                    } else if (ROWS == 4 && row0 + 2 <= n_out && ((out_addr & 7u) == 0u)) {[m
+[32m+[m[32m                        *reinterpret_cast<float2*>(outp) = make_float2(partial[0][0][0], partial[0][1][0]);[m
+[32m+[m[32m                        if (row0 + 4 <= n_out) {[m
+[32m+[m[32m                            *reinterpret_cast<float2*>(outp + 2) = make_float2(partial[0][2][0], partial[0][3][0]);[m
+[32m+[m[32m                        } else if (row0 + 3 <= n_out) {[m
+[32m+[m[32m                            outp[2] = partial[0][2][0];[m
+[32m+[m[32m                        }[m
+[32m+[m[32m                    } else {[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m                        for (int i = 0; i < ROWS; ++i)[m
+[32m+[m[32m                            if (row0 + i < n_out) outp[i] = partial[0][i][0];[m
+[32m+[m[32m                    }[m
+[32m+[m[32m                }[m
+[32m+[m[32m            }[m
+[32m+[m[32m            return;[m
+[32m+[m[32m        }[m
+[32m+[m[32m    } else {[m
+[32m+[m[32m        for (int kbx = kbx0; kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {[m
+[32m+[m[32m            int2 qw[ROWS];[m
+[32m+[m[32m            __half dw_h[ROWS];[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m            for (int i = 0; i < ROWS; ++i) {[m
+[32m+[m[32m                const Q80Block* b = wr[i] + kbx;[m
+[32m+[m[32m                qw[i] = load_int2_b2(b->qs, kqs);[m
+[32m+[m[32m                dw_h[i] = b->d;[m
+[32m+[m[32m            }[m
+[32m+[m[32m            float dw_f[ROWS];[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m            for (int i = 0; i < ROWS; ++i) dw_f[i] = static_cast<float>(dw_h[i]);[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m            for (int j = 0; j < NCOLS; ++j) {[m
+[32m+[m[32m                const Q81Block* xj = x + std::size_t(j) * x_stride + kbx;[m
+[32m+[m[32m                const int2 ux = load_int2_b2(xj->qs, kqs);[m
+[32m+[m[32m                const float dx = __low2float(xj->ds);[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m                for (int i = 0; i < ROWS; ++i) {[m
+[32m+[m[32m                    int sumi = DP4A(qw[i].x, ux.x, 0);[m
+[32m+[m[32m                    sumi = DP4A(qw[i].y, ux.y, sumi);[m
+[32m+[m[32m                    tmp[j][i] += dw_f[i] * dx * float(sumi);[m
+[32m+[m[32m                }[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m[32m#else[m
+     float d0[ROWS][NPRE];[m
+     int v0[ROWS][NPRE], v1[ROWS][NPRE];[m
+ #pragma unroll[m
+[35m@@ -888,7 +1036,6 @@[m [m__device__ __forceinline__ void small_q80_body(const Q80Block* __restrict__ w, c[m
+     }[m
+     pdl_launch_dependents();[m
+     pdl_wait();[m
+[31m-    float tmp[NCOLS][ROWS] = {};[m
+ #pragma unroll[m
+     for (int p = 0; p < NPRE; ++p) {[m
+         const int kbx = kbx0 + p * BLOCKS_PER_ITER;[m
+[35m@@ -933,6 +1080,7 @@[m [m__device__ __forceinline__ void small_q80_body(const Q80Block* __restrict__ w, c[m
+             }[m
+         }[m
+     }[m
+[32m+[m[32m#endif[m
+     __shared__ float partial[WARPS - 1][NCOLS][ROWS][WARP];[m
+     if (threadIdx.y > 0) {[m
+ #pragma unroll[m
+[35m@@ -940,8 +1088,9 @@[m [m__device__ __forceinline__ void small_q80_body(const Q80Block* __restrict__ w, c[m
+ #pragma unroll[m
+             for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][j][i][threadIdx.x] = tmp[j][i];[m
+     }[m
+[31m-    __syncthreads();[m
+[32m+[m[32m    lds_barrier();[m
+     if (threadIdx.y > 0) return;[m
+[32m+[m[32m    [[maybe_unused]] const float inv_cap = (Scatter && softcap > 0.0f) ? (1.0f / softcap) : 0.0f;[m
+ #pragma unroll[m
+     for (int j = 0; j < NCOLS; ++j) {[m
+ #pragma unroll[m
+[35m@@ -949,19 +1098,43 @@[m [m__device__ __forceinline__ void small_q80_body(const Q80Block* __restrict__ w, c[m
+ #pragma unroll[m
+             for (int l = 0; l < WARPS - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];[m
+             tmp[j][i] = warp_sum(tmp[j][i]);[m
+[31m-            if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];[m
+[32m+[m[32m            if (threadIdx.x == i && row0 + i < n_out) {[m
+[32m+[m[32m                if constexpr (!Scatter) {[m
+[32m+[m[32m                    y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];[m
+[32m+[m[32m                } else {[m
+[32m+[m[32m                    const float out_v = (softcap > 0.0f) ? (softcap * tanhf(tmp[j][i] * inv_cap)) : tmp[j][i];[m
+[32m+[m[32m                    y[std::size_t(j) * dst_stride + dst_off + row0 + i] = out_v;[m
+[32m+[m[32m                }[m
+[32m+[m[32m            }[m
+         }[m
+     }[m
+ }[m
+ [m
+ template<bool SmallK, bool Stream = false, int NCOLS = 1>[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m__launch_bounds__(WARPS * WARP, 4)[m
+[32m+[m[32m#else[m
+ __launch_bounds__(WARPS * WARP, NCOLS > 1 ? 8 : 1)[m
+[32m+[m[32m#endif[m
+ __global__ void native_small_q80_kernel(const Q80Block* __restrict__ w,[m
+                                         const Q81Block* __restrict__ x,[m
+                                         float* __restrict__ y, int n_in, int n_out) {[m
+     small_q80_body<SmallK, Stream, NCOLS>(w, x, y, n_in, n_out, int(blockIdx.x));[m
+ }[m
+ [m
+[32m+[m[32mtemplate<bool SmallK, int NCOLS = 1>[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m__launch_bounds__(WARPS * WARP, 4)[m
+[32m+[m[32m#else[m
+[32m+[m[32m__launch_bounds__(WARPS * WARP, NCOLS > 1 ? 8 : 1)[m
+[32m+[m[32m#endif[m
+[32m+[m[32m__global__ void native_small_q80_scatter_kernel(const Q80Block* __restrict__ w,[m
+[32m+[m[32m                                                const Q81Block* __restrict__ x,[m
+[32m+[m[32m                                                float* __restrict__ dst, int n_in, int n_out,[m
+[32m+[m[32m                                                float softcap, int dst_stride, int dst_off) {[m
+[32m+[m[32m    small_q80_body<SmallK, false, NCOLS, true>(w, x, dst, n_in, n_out, int(blockIdx.x), softcap, dst_stride, dst_off);[m
+[32m+[m[32m}[m
+[32m+[m
+ // A segmented launch: up to three row ranges of one matrix, each with its own input and output, the blocks of segment[m
+ // i after those of the segments before it. Each block runs as block (its index - the segment's first) of the segment's[m
+ // own launch, so every output is that launch's bits.[m
+[35m@@ -984,10 +1157,19 @@[m [m__device__ __forceinline__ SegPick seg_pick(const SegArgs& a, int b) {[m
+ }[m
+ [m
+ template<int NCOLS>[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m__launch_bounds__(WARPS * WARP, 4)[m
+[32m+[m[32m#else[m
+ __launch_bounds__(WARPS * WARP, NCOLS > 1 ? 8 : 1)[m
+[32m+[m[32m#endif[m
+ __global__ void native_small_q80_seg_kernel(const Q80Block* __restrict__ w, SegArgs a, int n_in) {[m
+     const SegPick p = seg_pick(a, int(blockIdx.x));[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    constexpr bool kMultiRow = (NCOLS == 1);[m
+[32m+[m[32m    small_q80_body<kMultiRow, false, NCOLS>(w + std::size_t(p.row0) * (n_in / 32), p.x, p.y, n_in, p.n_out, p.bx);[m
+[32m+[m[32m#else[m
+     small_q80_body<false, false, NCOLS>(w + std::size_t(p.row0) * (n_in / 32), p.x, p.y, n_in, p.n_out, p.bx);[m
+[32m+[m[32m#endif[m
+ }[m
+ [m
+ // ============================ ncols = 2..8 (speculative verify, small batches) ============================[m
+[35m@@ -1206,6 +1388,26 @@[m [mstruct SmallTraits {[m
+     __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int k) { return small_q8_dot(r.w, x, k); }[m
+ };[m
+ [m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32mtemplate<>[m
+[32m+[m[32mstruct SmallTraits<Q80Block, 8> {[m
+[32m+[m[32m    using Block = Q80Block;[m
+[32m+[m[32m    static constexpr int DIV = 32, T = 4, KBY = 1, BPI = 2 * WARPS * WARP / 8;[m
+[32m+[m[32m    __device__ static int kqs(int tid) { return 2 * (tid % 4); }[m
+[32m+[m[32m    struct W { int v0, v1; float d; };[m
+[32m+[m[32m    __device__ static W load(const Block* __restrict__ w, int kqs) {[m
+[32m+[m[32m        const int2 q = load_int2_b2(w->qs, kqs);[m
+[32m+[m[32m        return W{q.x, q.y, static_cast<float>(w->d)};[m
+[32m+[m[32m    }[m
+[32m+[m[32m    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int kqs) {[m
+[32m+[m[32m        const int2 u = load_int2_b2(x->qs, kqs);[m
+[32m+[m[32m        int sumi = DP4A(r.v0, u.x, 0);[m
+[32m+[m[32m        sumi = DP4A(r.v1, u.y, sumi);[m
+[32m+[m[32m        return r.d * __low2float(x->ds) * float(sumi);[m
+[32m+[m[32m    }[m
+[32m+[m[32m};[m
+[32m+[m[32m#endif[m
+[32m+[m
+ // NW warps per block and ROWS rows per block. The EXACT layout (NW = 4, ROWS = 1, or 4 for small K) is the[m
+ // ncols = 1 layout and keeps every column bitwise equal to a single-column call. The UPSTREAM layout is[m
+ // llama.cpp's generic multi-column table (ncols 2-4: 4 warps; 5-8: 2 warps; always 2 rows per block): faster,[m
+[35m@@ -1413,6 +1615,11 @@[m [mvoid launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,[m
+         if (launch_q6_k_staged<NCOLS>(weights, x_q8_1, y, n_in, n_out, s)) return;[m
+     }[m
+     const dim3 threads(WARP, WARPS);[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>> && NCOLS >= 2) {[m
+[32m+[m[32m        if (n_in / F::DIV >= F::BPI && launch_q80_mma(weights, x_q8_1, y, n_in, n_out, NCOLS, s)) return;[m
+[32m+[m[32m    }[m
+[32m+[m[32m#endif[m
+     // Q8_0 at 2-3 columns in the one-row layout: the weights loaded before the wait, as at one column (4+ columns[m
+     // measured slower: the preloaded words cost occupancy where the activation loads bind)[m
+     if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>> && NCOLS <= 3) {[m
+[35m@@ -1497,10 +1704,25 @@[m [m__device__ __forceinline__ void mv_mma(int (&d)[4], const uint32_t (&a)[4], uint[m
+ }[m
+ // iq4_table_lookup's CUDA lookup with the codebook words in registers: the same int8 values[m
+ __device__ __forceinline__ int2 mv_iq4_lookup(uint32_t q4, uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3) {[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    const uint32_t lo_idx = q4 & 0x07070707u;[m
+[32m+[m[32m    const uint32_t lo_0 = __builtin_amdgcn_perm(t1, t0, lo_idx);[m
+[32m+[m[32m    const uint32_t lo_1 = __builtin_amdgcn_perm(t3, t2, lo_idx);[m
+[32m+[m[32m    const uint32_t lo_m = ((q4 >> 3) & 0x01010101u) * 0xffu;[m
+[32m+[m[32m    const uint32_t vx = (lo_0 & ~lo_m) | (lo_1 & lo_m);[m
+[32m+[m[32m    const uint32_t uq_hi = q4 >> 4;[m
+[32m+[m[32m    const uint32_t hi_idx = uq_hi & 0x07070707u;[m
+[32m+[m[32m    const uint32_t hi_0 = __builtin_amdgcn_perm(t1, t0, hi_idx);[m
+[32m+[m[32m    const uint32_t hi_1 = __builtin_amdgcn_perm(t3, t2, hi_idx);[m
+[32m+[m[32m    const uint32_t hi_m = ((uq_hi >> 3) & 0x01010101u) * 0xffu;[m
+[32m+[m[32m    const uint32_t vy = (hi_0 & ~hi_m) | (hi_1 & hi_m);[m
+[32m+[m[32m    return make_int2(static_cast<int>(vx), static_cast<int>(vy));[m
+[32m+[m[32m#else[m
+     const uint32_t sel = 0x32103210 | ((q4 & 0x88888888) >> 1);[m
+     const uint32_t r0 = __byte_perm(__byte_perm(t0, t1, q4), __byte_perm(t2, t3, q4), sel);[m
+     const uint32_t r1 = __byte_perm(__byte_perm(t0, t1, q4 >> 16), __byte_perm(t2, t3, q4 >> 16), sel >> 16);[m
+     return make_int2(__byte_perm(r0, r1, 0x6420), __byte_perm(r0, r1, 0x7531));[m
+[32m+[m[32m#endif[m
+ }[m
+ // The next block in chain order: kbx + 16 in the same chain, else the next chain's first.[m
+ __device__ __forceinline__ int mv_next(int kbx, int nb) { return kbx + 16 < nb ? kbx + 16 : (kbx & 15) + 1; }[m
+[35m@@ -1693,6 +1915,9 @@[m [mstd::atomic<long> g_mmvq_mma_launches{0};[m
+ // The current device's SM count if it runs native_iq4_xs_mma_kernel (int8 MMA, with[m
+ // device code for it in this build), else 0; per device[m
+ int mmvq_mma_sms() {[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    return 0;[m
+[32m+[m[32m#else[m
+     static int known[64] = {};   // 0 unknown, -1 no, else the SM count[m
+     int dev = 0;[m
+     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {[m
+[35m@@ -1711,6 +1936,7 @@[m [mint mmvq_mma_sms() {[m
+                          ? sms : -1;[m
+     }[m
+     return known[dev] > 0 ? known[dev] : 0;[m
+[32m+[m[32m#endif[m
+ }[m
+ // 32 rows per block while that still gives every SM a block, else 16[m
+ void launch_iq4_xs_mma(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, int sms,[m
+[35m@@ -1746,9 +1972,260 @@[m [m__device__ __forceinline__ void qm_mma(int (&d)[4], uint32_t a0, uint32_t a1, ui[m
+ #endif[m
+ struct QmA { int a0, a1, a2, a3; float da, db; };   // rows g and g + 8: ints t and 4 + t of a block, and the scales[m
+ [m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32minline bool q80_mma_hip_enabled() {[m
+[32m+[m[32m    static const bool enabled = []() {[m
+[32m+[m[32m        const char* e = std::getenv("BASALT_Q80_MMA");[m
+[32m+[m[32m        return !(e && e[0] == '0' && e[1] == '\0');[m
+[32m+[m[32m    }();[m
+[32m+[m[32m    return enabled;[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32minline int q80_mma_hip_max_grid() {[m
+[32m+[m[32m    static const int max_g = []() {[m
+[32m+[m[32m        if (const char* e = std::getenv("BASALT_Q80_MMA_MAX_GRID")) {[m
+[32m+[m[32m            char* end = nullptr;[m
+[32m+[m[32m            const long v = std::strtol(e, &end, 10);[m
+[32m+[m[32m            if (end != e && v >= 0) return static_cast<int>(v);[m
+[32m+[m[32m        }[m
+[32m+[m[32m        return 512;[m
+[32m+[m[32m    }();[m
+[32m+[m[32m    return max_g;[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32minline bool q80_mma_hip_ok(int n_in, int ncols) {[m
+[32m+[m[32m    return q80_mma_hip_enabled() && (n_in % 64) == 0 && (n_in / 32) >= 32 && ncols >= 2;[m
+[32m+[m[32m}[m
+[32m+[m[32m#endif[m
+[32m+[m
+[32m+[m[32mtemplate<int MAXC = 8, bool ALIGNED8 = false, bool Scatter = false>[m
+ __device__ __forceinline__ void q80_mma_body(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,[m
+[31m-                                             float* __restrict__ y, int n_in, int n_out, int ncols, int bx) {[m
+[31m-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800[m
+[32m+[m[32m                                             float* __restrict__ y, int n_in, int n_out, int ncols, int bx,[m
+[32m+[m[32m                                             float softcap = 0.0f, int dst_stride = 0, int dst_off = 0) {[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    using i32x2_t = int __attribute__((ext_vector_type(2)));[m
+[32m+[m[32m    using i32x8_t = int __attribute__((ext_vector_type(8)));[m
+[32m+[m[32m    union SmemQ80 {[m
+[32m+[m[32m        uint32_t s_w[2][16][69];        // double-buffered 16 rows x 8 Q80Blocks (8832 B)[m
+[32m+[m[32m        float s_part[MAXC * 16 * 33];   // [col][row][L] exact butterfly reduction (<= 8448 B for MAXC <= 4)[m
+[32m+[m[32m    };[m
+[32m+[m[32m    __shared__ __align__(16) SmemQ80 sm;[m
+[32m+[m
+[32m+[m[32m    const int tid = int(threadIdx.x), wp = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;[m
+[32m+[m[32m    const int row0 = bx * 16, nb = n_in / 32;[m
+[32m+[m[32m    const int ld_r = tid >> 4, ld_c = tid & 15;[m
+[32m+[m[32m    const uint32_t* w_ld = reinterpret_cast<const uint32_t*>(w + std::size_t(min(row0 + ld_r, n_out - 1)) * nb);[m
+[32m+[m
+[32m+[m[32m    auto load_tile_reg = [&](int tile_base, uint32_t (&rw)[5], bool& is_vec, int& words) {[m
+[32m+[m[32m        const uint32_t* src = w_ld + (std::size_t(tile_base) * 34u) / 4u;[m
+[32m+[m[32m        if constexpr (ALIGNED8) {[m
+[32m+[m[32m            is_vec = true;[m
+[32m+[m[32m            words = 68;[m
+[32m+[m[32m            const uint4 q4 = reinterpret_cast<const uint4*>(src)[ld_c];[m
+[32m+[m[32m            rw[0] = q4.x;[m
+[32m+[m[32m            rw[1] = q4.y;[m
+[32m+[m[32m            rw[2] = q4.z;[m
+[32m+[m[32m            rw[3] = q4.w;[m
+[32m+[m[32m            rw[4] = (ld_c < 4) ? src[64 + ld_c] : 0u;[m
+[32m+[m[32m        } else {[m
+[32m+[m[32m            const int kv = min(8, nb - tile_base);[m
+[32m+[m[32m            words = (kv >> 1) * 17;[m
+[32m+[m[32m            is_vec = (kv == 8) && ((((uintptr_t) src) & 15u) == 0u);[m
+[32m+[m[32m            if (is_vec) {[m
+[32m+[m[32m                const uint4 q4 = reinterpret_cast<const uint4*>(src)[ld_c];[m
+[32m+[m[32m                rw[0] = q4.x;[m
+[32m+[m[32m                rw[1] = q4.y;[m
+[32m+[m[32m                rw[2] = q4.z;[m
+[32m+[m[32m                rw[3] = q4.w;[m
+[32m+[m[32m                rw[4] = (ld_c < 4) ? src[64 + ld_c] : 0u;[m
+[32m+[m[32m            } else {[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m                for (int u = 0; u < 5; ++u) {[m
+[32m+[m[32m                    const int idx = u * 16 + ld_c;[m
+[32m+[m[32m                    rw[u] = (idx < words) ? src[idx] : 0u;[m
+[32m+[m[32m                }[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m    };[m
+[32m+[m[32m    auto store_tile_lds = [&](int dst_buf, const uint32_t (&rw)[5], bool is_vec, int words) {[m
+[32m+[m[32m        uint32_t* rowp = sm.s_w[dst_buf][ld_r];[m
+[32m+[m[32m        if constexpr (ALIGNED8) {[m
+[32m+[m[32m            rowp[ld_c * 4 + 0] = rw[0];[m
+[32m+[m[32m            rowp[ld_c * 4 + 1] = rw[1];[m
+[32m+[m[32m            rowp[ld_c * 4 + 2] = rw[2];[m
+[32m+[m[32m            rowp[ld_c * 4 + 3] = rw[3];[m
+[32m+[m[32m            if (ld_c < 4) rowp[64 + ld_c] = rw[4];[m
+[32m+[m[32m        } else if (is_vec) {[m
+[32m+[m[32m            rowp[ld_c * 4 + 0] = rw[0];[m
+[32m+[m[32m            rowp[ld_c * 4 + 1] = rw[1];[m
+[32m+[m[32m            rowp[ld_c * 4 + 2] = rw[2];[m
+[32m+[m[32m            rowp[ld_c * 4 + 3] = rw[3];[m
+[32m+[m[32m            if (ld_c < 4) rowp[64 + ld_c] = rw[4];[m
+[32m+[m[32m        } else {[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m            for (int u = 0; u < 5; ++u) {[m
+[32m+[m[32m                const int idx = u * 16 + ld_c;[m
+[32m+[m[32m                if (idx < words) rowp[idx] = rw[u];[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m    };[m
+[32m+[m
+[32m+[m[32m    uint32_t rw0[5];[m
+[32m+[m[32m    bool is_vec0 = false;[m
+[32m+[m[32m    int words0 = 0;[m
+[32m+[m[32m    load_tile_reg(0, rw0, is_vec0, words0);[m
+[32m+[m[32m    store_tile_lds(0, rw0, is_vec0, words0);[m
+[32m+[m
+[32m+[m[32m    pdl_launch_dependents();[m
+[32m+[m[32m    pdl_wait();[m
+[32m+[m[32m    lds_barrier();[m
+[32m+[m
+[32m+[m[32m    const int col = l16 & 7;[m
+[32m+[m[32m    const bool active_a = (hi == (l16 >> 3)) && (col < ncols);[m
+[32m+[m
+[32m+[m[32m    int buf = 0;[m
+[32m+[m[32m    float v0[MAXC] = {}, v2[MAXC] = {};[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m    for (int yy = 0; yy < 4; ++yy) {[m
+[32m+[m[32m        float acc0[MAXC] = {}, acc2[MAXC] = {};[m
+[32m+[m[32m        for (int base = 8 * yy; base < nb; base += 32) {[m
+[32m+[m[32m            const int n_base = (base + 32 < nb) ? (base + 32) : (yy < 3 ? 8 * (yy + 1) : -1);[m
+[32m+[m[32m            uint32_t nxt_rw[5] = {};[m
+[32m+[m[32m            bool nxt_vec = false;[m
+[32m+[m[32m            int nxt_words = 0;[m
+[32m+[m[32m            if (n_base >= 0 && n_base < nb) {[m
+[32m+[m[32m                load_tile_reg(n_base, nxt_rw, nxt_vec, nxt_words);[m
+[32m+[m[32m            }[m
+[32m+[m
+[32m+[m[32m            const int kbx = base + wp;[m
+[32m+[m[32m            if (ALIGNED8 || kbx < nb) {[m
+[32m+[m[32m                const uint32_t* sw = sm.s_w[buf][l16];[m
+[32m+[m[32m                const int w0 = (wp * 34) >> 2;[m
+[32m+[m[32m                float dw;[m
+[32m+[m[32m                i32x2_t b_lo, b_hi;[m
+[32m+[m[32m                if ((wp & 1) == 0) {[m
+[32m+[m[32m                    const uint32_t u0 = sw[w0 + hi * 2];[m
+[32m+[m[32m                    const uint32_t u1 = sw[w0 + hi * 2 + 1];[m
+[32m+[m[32m                    const uint32_t u2 = sw[w0 + hi * 2 + 2];[m
+[32m+[m[32m                    const uint32_t v_0 = sw[w0 + hi * 2 + 4];[m
+[32m+[m[32m                    const uint32_t v_1 = sw[w0 + hi * 2 + 5];[m
+[32m+[m[32m                    const uint32_t v_2 = sw[w0 + hi * 2 + 6];[m
+[32m+[m[32m                    const uint32_t dh = (hi == 0) ? u0 : sw[w0];[m
+[32m+[m[32m                    dw = __half2float(__ushort_as_half(static_cast<uint16_t>(dh & 0xFFFFu)));[m
+[32m+[m[32m                    b_lo = {static_cast<int>(__builtin_amdgcn_alignbyte(u1, u0, 2)),[m
+[32m+[m[32m                            static_cast<int>(__builtin_amdgcn_alignbyte(u2, u1, 2))};[m
+[32m+[m[32m                    b_hi = {static_cast<int>(__builtin_amdgcn_alignbyte(v_1, v_0, 2)),[m
+[32m+[m[32m                            static_cast<int>(__builtin_amdgcn_alignbyte(v_2, v_1, 2))};[m
+[32m+[m[32m                } else {[m
+[32m+[m[32m                    dw = __half2float(__ushort_as_half(static_cast<uint16_t>(sw[w0] >> 16)));[m
+[32m+[m[32m                    const int bw = w0 + 1 + hi * 2;[m
+[32m+[m[32m                    b_lo = {static_cast<int>(sw[bw]), static_cast<int>(sw[bw + 1])};[m
+[32m+[m[32m                    b_hi = {static_cast<int>(sw[bw + 4]), static_cast<int>(sw[bw + 5])};[m
+[32m+[m[32m                }[m
+[32m+[m
+[32m+[m[32m                i32x2_t a_lo = {0, 0}, a_hi = {0, 0};[m
+[32m+[m[32m                if (active_a) {[m
+[32m+[m[32m                    const int* xp = reinterpret_cast<const int*>(x[std::size_t(col) * nb + kbx].qs);[m
+[32m+[m[32m                    a_lo = {xp[hi * 2], xp[hi * 2 + 1]};[m
+[32m+[m[32m                    a_hi = {xp[4 + hi * 2], xp[4 + hi * 2 + 1]};[m
+[32m+[m[32m                }[m
+[32m+[m
+[32m+[m[32m                const float my_dx = (lane < ncols) ? __low2float(x[std::size_t(lane) * nb + kbx].ds) : 0.0f;[m
+[32m+[m
+[32m+[m[32m                const i32x8_t zero8 = {0, 0, 0, 0, 0, 0, 0, 0};[m
+[32m+[m[32m                {[m
+[32m+[m[32m                    const i32x8_t si_lo =[m
+[32m+[m[32m                        __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a_lo, true, b_lo, zero8, false);[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m                    for (int q = 0; q < MAXC; ++q) {[m
+[32m+[m[32m                        const float dx = __shfl(my_dx, q);[m
+[32m+[m[32m                        if (q < ncols) acc0[q] += dw * dx * float(si_lo[q]);[m
+[32m+[m[32m                    }[m
+[32m+[m[32m                }[m
+[32m+[m[32m                {[m
+[32m+[m[32m                    const i32x8_t si_hi =[m
+[32m+[m[32m                        __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a_hi, true, b_hi, zero8, false);[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m                    for (int q = 0; q < MAXC; ++q) {[m
+[32m+[m[32m                        const float dx = __shfl(my_dx, q);[m
+[32m+[m[32m                        if (q < ncols) acc2[q] += dw * dx * float(si_hi[q]);[m
+[32m+[m[32m                    }[m
+[32m+[m[32m                }[m
+[32m+[m[32m            }[m
+[32m+[m
+[32m+[m[32m            if (n_base >= 0 && n_base < nb) {[m
+[32m+[m[32m                store_tile_lds(buf ^ 1, nxt_rw, nxt_vec, nxt_words);[m
+[32m+[m[32m                buf ^= 1;[m
+[32m+[m[32m                lds_barrier();[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m        for (int q = 0; q < MAXC; ++q) {[m
+[32m+[m[32m            v0[q] = (yy == 0) ? acc0[q] : v0[q] + acc0[q];[m
+[32m+[m[32m            v2[q] = (yy == 0) ? acc2[q] : v2[q] + acc2[q];[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m[32m    lds_barrier();[m
+[32m+[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m    for (int q = 0; q < MAXC; ++q) {[m
+[32m+[m[32m        if (q < ncols) {[m
+[32m+[m[32m            sm.s_part[(q * 16 + l16) * 33 + 4 * wp + hi] = v0[q];[m
+[32m+[m[32m            sm.s_part[(q * 16 + l16) * 33 + 4 * wp + 2 + hi] = v2[q];[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m[32m    lds_barrier();[m
+[32m+[m[32m    float out_v = 0.0f;[m
+[32m+[m[32m    if (tid < 16 * ncols) {[m
+[32m+[m[32m        const int row = tid % 16, c = tid / 16;[m
+[32m+[m[32m        const float* p = sm.s_part + (c * 16 + row) * 33;[m
+[32m+[m[32m        float r16[16], r8[8], r4[4];[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m        for (int L = 0; L < 16; ++L) r16[L] = p[L] + p[L + 16];[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m        for (int L = 0; L < 8; ++L) r8[L] = r16[L] + r16[L + 8];[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m        for (int L = 0; L < 4; ++L) r4[L] = r8[L] + r8[L + 4];[m
+[32m+[m[32m        const float r2a = r4[0] + r4[2], r2b = r4[1] + r4[3];[m
+[32m+[m[32m        out_v = r2a + r2b;[m
+[32m+[m[32m        if constexpr (!Scatter) {[m
+[32m+[m[32m            if (row0 + row < n_out) y[std::size_t(c) * n_out + row0 + row] = out_v;[m
+[32m+[m[32m        } else if (softcap > 0.0f) {[m
+[32m+[m[32m            out_v = softcap * tanhf(out_v * (1.0f / softcap));[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m[32m    if constexpr (Scatter) {[m
+[32m+[m[32m        lds_barrier();[m
+[32m+[m[32m        if (tid < 16 * ncols) sm.s_part[tid] = out_v;[m
+[32m+[m[32m        lds_barrier();[m
+[32m+[m[32m        const std::uintptr_t base_addr = reinterpret_cast<std::uintptr_t>(y + dst_off + row0);[m
+[32m+[m[32m        const bool aligned16 = (row0 + 16 <= n_out) && ((base_addr & 15u) == 0u) && ((dst_stride & 3) == 0);[m
+[32m+[m[32m        const bool aligned8 = ((base_addr & 7u) == 0u) && ((dst_stride & 1) == 0);[m
+[32m+[m[32m        if (aligned16) {[m
+[32m+[m[32m            if (tid < 4 * ncols) {[m
+[32m+[m[32m                const int q = tid & 3, c = tid >> 2;[m
+[32m+[m[32m                const float* sp = sm.s_part + c * 16 + q * 4;[m
+[32m+[m[32m                float* dp = y + std::size_t(c) * dst_stride + dst_off + row0 + q * 4;[m
+[32m+[m[32m                *reinterpret_cast<float4*>(dp) = make_float4(sp[0], sp[1], sp[2], sp[3]);[m
+[32m+[m[32m            }[m
+[32m+[m[32m        } else if (aligned8) {[m
+[32m+[m[32m            if (tid < 8 * ncols) {[m
+[32m+[m[32m                const int q = tid & 7, c = tid >> 3;[m
+[32m+[m[32m                const int r = row0 + q * 2;[m
+[32m+[m[32m                if (r + 2 <= n_out) {[m
+[32m+[m[32m                    const float* sp = sm.s_part + c * 16 + q * 2;[m
+[32m+[m[32m                    float* dp = y + std::size_t(c) * dst_stride + dst_off + r;[m
+[32m+[m[32m                    *reinterpret_cast<float2*>(dp) = make_float2(sp[0], sp[1]);[m
+[32m+[m[32m                } else if (r < n_out) {[m
+[32m+[m[32m                    y[std::size_t(c) * dst_stride + dst_off + r] = sm.s_part[c * 16 + q * 2];[m
+[32m+[m[32m                }[m
+[32m+[m[32m            }[m
+[32m+[m[32m        } else if (tid < 16 * ncols) {[m
+[32m+[m[32m            const int row = tid & 15, c = tid >> 4;[m
+[32m+[m[32m            if (row0 + row < n_out) y[std::size_t(c) * dst_stride + dst_off + row0 + row] = sm.s_part[tid];[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m[32m#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800[m
+     __shared__ float s_part[8 * 16 * 33];[m
+     const int wp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;[m
+     const int row0 = bx * 16, nb = n_in / 32;[m
+[35m@@ -1834,32 +2311,117 @@[m [m__device__ __forceinline__ void q80_mma_body(const Q80Block* __restrict__ w, con[m
+ #pragma unroll[m
+         for (int L = 0; L < 4; ++L) r4[L] = r8[L] + r8[L + 4];[m
+         const float r2a = r4[0] + r4[2], r2b = r4[1] + r4[3];[m
+[31m-        if (row0 + row < n_out) y[(size_t) col * n_out + row0 + row] = r2a + r2b;[m
+[32m+[m[32m        const float out_v = r2a + r2b;[m
+[32m+[m[32m        if (row0 + row < n_out) {[m
+[32m+[m[32m            if constexpr (!Scatter) {[m
+[32m+[m[32m                y[(size_t) col * n_out + row0 + row] = out_v;[m
+[32m+[m[32m            } else {[m
+[32m+[m[32m                const float v_cap = (softcap > 0.0f) ? (softcap * tanhf(out_v * (1.0f / softcap))) : out_v;[m
+[32m+[m[32m                y[(size_t) col * dst_stride + dst_off + row0 + row] = v_cap;[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+     }[m
+ #elif defined(__CUDA_ARCH__)[m
+     __trap();[m
+ #endif[m
+ }[m
+ [m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32mtemplate<int MAXC, bool ALIGNED8 = false, bool GRID_STRIDE = false>[m
+[32m+[m[32m__global__ void __launch_bounds__(256, 2) native_q80_mma_kernel(const Q80Block* __restrict__ w,[m
+[32m+[m[32m                                                                const Q81Block* __restrict__ x, float* __restrict__ y,[m
+[32m+[m[32m                                                                int n_in, int n_out, int ncols) {[m
+[32m+[m[32m    if constexpr (!GRID_STRIDE) {[m
+[32m+[m[32m        q80_mma_body<MAXC, ALIGNED8>(w, x, y, n_in, n_out, ncols, int(blockIdx.x));[m
+[32m+[m[32m    } else {[m
+[32m+[m[32m        const int n_blocks = (n_out + 15) >> 4;[m
+[32m+[m[32m        const int step = int(gridDim.x);[m
+[32m+[m[32m        for (int blk = int(blockIdx.x); blk < n_blocks; blk += step) {[m
+[32m+[m[32m            q80_mma_body<MAXC, ALIGNED8>(w, x, y, n_in, n_out, ncols, blk);[m
+[32m+[m[32m            if (blk + step < n_blocks) lds_barrier();[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32mtemplate<int MAXC, bool ALIGNED8 = false, bool GRID_STRIDE = false>[m
+[32m+[m[32m__global__ void __launch_bounds__(256, 2) native_q80_mma_scatter_kernel(const Q80Block* __restrict__ w,[m
+[32m+[m[32m                                                                        const Q81Block* __restrict__ x,[m
+[32m+[m[32m                                                                        float* __restrict__ dst, int n_in, int n_out,[m
+[32m+[m[32m                                                                        int ncols, float softcap, int dst_stride,[m
+[32m+[m[32m                                                                        int dst_off) {[m
+[32m+[m[32m    if constexpr (!GRID_STRIDE) {[m
+[32m+[m[32m        q80_mma_body<MAXC, ALIGNED8, true>(w, x, dst, n_in, n_out, ncols, int(blockIdx.x), softcap, dst_stride, dst_off);[m
+[32m+[m[32m    } else {[m
+[32m+[m[32m        const int n_blocks = (n_out + 15) >> 4;[m
+[32m+[m[32m        const int step = int(gridDim.x);[m
+[32m+[m[32m        for (int blk = int(blockIdx.x); blk < n_blocks; blk += step) {[m
+[32m+[m[32m            q80_mma_body<MAXC, ALIGNED8, true>(w, x, dst, n_in, n_out, ncols, blk, softcap, dst_stride, dst_off);[m
+[32m+[m[32m            if (blk + step < n_blocks) lds_barrier();[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32mtemplate<int MAXC, bool ALIGNED8 = false>[m
+[32m+[m[32m__global__ void __launch_bounds__(256, 2) native_q80_mma_seg_kernel(const Q80Block* __restrict__ w, SegArgs a, int n_in,[m
+[32m+[m[32m                                                                    int ncols) {[m
+[32m+[m[32m    const SegPick p = seg_pick(a, int(blockIdx.x));[m
+[32m+[m[32m    q80_mma_body<MAXC, ALIGNED8>(w + std::size_t(p.row0) * (n_in / 32), p.x, p.y, n_in, p.n_out, ncols, p.bx);[m
+[32m+[m[32m}[m
+[32m+[m[32m#else[m
+ __global__ void __launch_bounds__(256) native_q80_mma_kernel(const Q80Block* __restrict__ w,[m
+                                                              const Q81Block* __restrict__ x, float* __restrict__ y,[m
+                                                              int n_in, int n_out, int ncols) {[m
+     q80_mma_body(w, x, y, n_in, n_out, ncols, int(blockIdx.x));[m
+ }[m
+ [m
+[32m+[m[32m__global__ void __launch_bounds__(256) native_q80_mma_scatter_kernel(const Q80Block* __restrict__ w,[m
+[32m+[m[32m                                                                     const Q81Block* __restrict__ x,[m
+[32m+[m[32m                                                                     float* __restrict__ dst, int n_in, int n_out,[m
+[32m+[m[32m                                                                     int ncols, float softcap, int dst_stride,[m
+[32m+[m[32m                                                                     int dst_off) {[m
+[32m+[m[32m    q80_mma_body<8, false, true>(w, x, dst, n_in, n_out, ncols, int(blockIdx.x), softcap, dst_stride, dst_off);[m
+[32m+[m[32m}[m
+[32m+[m
+ __global__ void __launch_bounds__(256) native_q80_mma_seg_kernel(const Q80Block* __restrict__ w, SegArgs a, int n_in,[m
+                                                                  int ncols) {[m
+     const SegPick p = seg_pick(a, int(blockIdx.x));[m
+     q80_mma_body(w + std::size_t(p.row0) * (n_in / 32), p.x, p.y, n_in, p.n_out, ncols, p.bx);[m
+ }[m
+[32m+[m[32m#endif[m
+ [m
+ bool launch_q80_mma(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {[m
+     // a head-sized product (many blocks of 16 rows) from 4 columns, others from 7 (narrow dense products lose at 4-6[m
+     // columns, where 16-row blocks at two a SM hide less latency)[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    if (!q80_mma_hip_ok(n_in, ncols)) return false;[m
+[32m+[m[32m    const bool aligned8 = ((n_in % 256) == 0) && (((reinterpret_cast<std::uintptr_t>(weights)) & 15u) == 0u);[m
+[32m+[m[32m    const int n_blocks = (n_out + 15) / 16;[m
+[32m+[m[32m    const int max_g = q80_mma_hip_max_grid();[m
+[32m+[m[32m    const bool stride = (max_g > 0 && n_blocks > max_g);[m
+[32m+[m[32m    const dim3 g(unsigned(stride ? max_g : n_blocks));[m
+[32m+[m[32m    const auto* w = static_cast<const Q80Block*>(weights);[m
+[32m+[m[32m    const auto* x = static_cast<const Q81Block*>(x_q8_1);[m
+[32m+[m[32m    auto dispatch = [&](auto atag, auto stag) {[m
+[32m+[m[32m        constexpr bool A = decltype(atag)::value;[m
+[32m+[m[32m        constexpr bool S = decltype(stag)::value;[m
+[32m+[m[32m        if (ncols <= 2) launch_pdl(native_q80_mma_kernel<2, A, S>, g, dim3(256), 0, s, w, x, y, n_in, n_out, ncols);[m
+[32m+[m[32m        else if (ncols == 3) launch_pdl(native_q80_mma_kernel<3, A, S>, g, dim3(256), 0, s, w, x, y, n_in, n_out, ncols);[m
+[32m+[m[32m        else if (ncols == 4) launch_pdl(native_q80_mma_kernel<4, A, S>, g, dim3(256), 0, s, w, x, y, n_in, n_out, ncols);[m
+[32m+[m[32m        else launch_pdl(native_q80_mma_kernel<8, A, S>, g, dim3(256), 0, s, w, x, y, n_in, n_out, ncols);[m
+[32m+[m[32m    };[m
+[32m+[m[32m    auto dispatch_s = [&](auto atag) {[m
+[32m+[m[32m        if (stride) dispatch(atag, std::true_type{});[m
+[32m+[m[32m        else dispatch(atag, std::false_type{});[m
+[32m+[m[32m    };[m
+[32m+[m[32m    if (aligned8) dispatch_s(std::true_type{});[m
+[32m+[m[32m    else dispatch_s(std::false_type{});[m
+[32m+[m[32m    return true;[m
+[32m+[m[32m#else[m
+     if (mmvq_mma_sms() == 0 || ncols < (n_out >= 65536 ? 4 : 7)) return false;[m
+     launch_pdl(native_q80_mma_kernel, dim3(unsigned((n_out + 15) / 16)), dim3(256), 0, s,[m
+                static_cast<const Q80Block*>(weights), static_cast<const Q81Block*>(x_q8_1), y, n_in, n_out, ncols);[m
+     return true;[m
+[32m+[m[32m#endif[m
+ }[m
+ [m
+ constexpr int MAX_PLANES_NCOLS = 320;[m
+[35m@@ -1921,6 +2483,14 @@[m [mvoid small_mmvq(const void* weights, const void* x_q8_1, float* y,[m
+     const auto* x = static_cast<const Q81Block*>(x_q8_1);[m
+     const auto s = static_cast<cudaStream_t>(stream);[m
+     const dim3 threads(WARP, WARPS);[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    if constexpr (std::is_same_v<Weight, Q80Block>) {[m
+[32m+[m[32m        const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);[m
+[32m+[m[32m        launch_pdl(native_small_q80_kernel<true>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out);[m
+[32m+[m[32m        launch_check();[m
+[32m+[m[32m        return;[m
+[32m+[m[32m    }[m
+[32m+[m[32m#endif[m
+     if (n_in / 32 < 2 * WARPS * WARP / Qi) {[m
+         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);[m
+         if constexpr (std::is_same_v<Weight, Q80Block>)[m
+[35m@@ -2220,6 +2790,97 @@[m [mvoid native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,[m
+     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);[m
+ }[m
+ [m
+[32m+[m[32mvoid native_q8_0_mmvq_softcap_scatter(const void* weights, const void* x_q8_1, float* dst,[m
+[32m+[m[32m                                      int n_in, int n_out, int ncols, float softcap,[m
+[32m+[m[32m                                      int dst_stride, int dst_off, void* stream) {[m
+[32m+[m[32m    validate_shape(n_in, ncols, 32);[m
+[32m+[m[32m    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");[m
+[32m+[m[32m    if (dst_off < 0 || dst_stride < dst_off + n_out) {[m
+[32m+[m[32m        throw std::invalid_argument("native MMVQ softcap_scatter requires dst_off >= 0 and dst_stride >= dst_off + n_out");[m
+[32m+[m[32m    }[m
+[32m+[m[32m    validate_pointer(weights);[m
+[32m+[m[32m    validate_pointer(x_q8_1);[m
+[32m+[m[32m    validate_pointer(dst);[m
+[32m+[m[32m    validate_stream(stream);[m
+[32m+[m[32m    const auto* w = static_cast<const Q80Block*>(weights);[m
+[32m+[m[32m    const auto* x = static_cast<const Q81Block*>(x_q8_1);[m
+[32m+[m[32m    const auto s = static_cast<cudaStream_t>(stream);[m
+[32m+[m[32m    const dim3 threads(WARP, WARPS);[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    if (ncols == 1) {[m
+[32m+[m[32m        const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);[m
+[32m+[m[32m        launch_pdl(native_small_q80_scatter_kernel<true, 1>, dim3(blocks), threads, 0, s,[m
+[32m+[m[32m                   w, x, dst, n_in, n_out, softcap, dst_stride, dst_off);[m
+[32m+[m[32m        launch_check();[m
+[32m+[m[32m        return;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    if (q80_mma_hip_ok(n_in, ncols)) {[m
+[32m+[m[32m        const bool aligned8 = ((n_in % 256) == 0) && (((reinterpret_cast<std::uintptr_t>(weights)) & 15u) == 0u);[m
+[32m+[m[32m        const int n_blocks = (n_out + 15) / 16;[m
+[32m+[m[32m        const int max_g = q80_mma_hip_max_grid();[m
+[32m+[m[32m        const bool stride = (max_g > 0 && n_blocks > max_g);[m
+[32m+[m[32m        const dim3 g(unsigned(stride ? max_g : n_blocks));[m
+[32m+[m[32m        auto dispatch = [&](auto atag, auto stag) {[m
+[32m+[m[32m            constexpr bool A = decltype(atag)::value;[m
+[32m+[m[32m            constexpr bool S = decltype(stag)::value;[m
+[32m+[m[32m            if (ncols <= 2) launch_pdl(native_q80_mma_scatter_kernel<2, A, S>, g, dim3(256), 0, s, w, x, dst, n_in, n_out, ncols, softcap, dst_stride, dst_off);[m
+[32m+[m[32m            else if (ncols == 3) launch_pdl(native_q80_mma_scatter_kernel<3, A, S>, g, dim3(256), 0, s, w, x, dst, n_in, n_out, ncols, softcap, dst_stride, dst_off);[m
+[32m+[m[32m            else if (ncols == 4) launch_pdl(native_q80_mma_scatter_kernel<4, A, S>, g, dim3(256), 0, s, w, x, dst, n_in, n_out, ncols, softcap, dst_stride, dst_off);[m
+[32m+[m[32m            else launch_pdl(native_q80_mma_scatter_kernel<8, A, S>, g, dim3(256), 0, s, w, x, dst, n_in, n_out, ncols, softcap, dst_stride, dst_off);[m
+[32m+[m[32m        };[m
+[32m+[m[32m        auto dispatch_s = [&](auto atag) {[m
+[32m+[m[32m            if (stride) dispatch(atag, std::true_type{});[m
+[32m+[m[32m            else dispatch(atag, std::false_type{});[m
+[32m+[m[32m        };[m
+[32m+[m[32m        if (aligned8) dispatch_s(std::true_type{});[m
+[32m+[m[32m        else dispatch_s(std::false_type{});[m
+[32m+[m[32m        launch_check();[m
+[32m+[m[32m        return;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    const int rows_sc = (ncols <= 6) ? WARPS : 2;[m
+[32m+[m[32m    const unsigned blocks = unsigned((std::size_t(n_out) + rows_sc - 1) / rows_sc);[m
+[32m+[m[32m    switch (ncols) {[m
+[32m+[m[32m    case 2: launch_pdl(native_small_q80_scatter_kernel<true, 2>, dim3(blocks), threads, 0, s, w, x, dst, n_in, n_out, softcap, dst_stride, dst_off); break;[m
+[32m+[m[32m    case 3: launch_pdl(native_small_q80_scatter_kernel<true, 3>, dim3(blocks), threads, 0, s, w, x, dst, n_in, n_out, softcap, dst_stride, dst_off); break;[m
+[32m+[m[32m    case 4: launch_pdl(native_small_q80_scatter_kernel<true, 4>, dim3(blocks), threads, 0, s, w, x, dst, n_in, n_out, softcap, dst_stride, dst_off); break;[m
+[32m+[m[32m    case 5: launch_pdl(native_small_q80_scatter_kernel<true, 5>, dim3(blocks), threads, 0, s, w, x, dst, n_in, n_out, softcap, dst_stride, dst_off); break;[m
+[32m+[m[32m    case 6: launch_pdl(native_small_q80_scatter_kernel<true, 6>, dim3(blocks), threads, 0, s, w, x, dst, n_in, n_out, softcap, dst_stride, dst_off); break;[m
+[32m+[m[32m    case 7: launch_pdl(native_small_q80_scatter_kernel<true, 7>, dim3(blocks), threads, 0, s, w, x, dst, n_in, n_out, softcap, dst_stride, dst_off); break;[m
+[32m+[m[32m    default: launch_pdl(native_small_q80_scatter_kernel<true, 8>, dim3(blocks), threads, 0, s, w, x, dst, n_in, n_out, softcap, dst_stride, dst_off); break;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    launch_check();[m
+[32m+[m[32m#else[m
+[32m+[m[32m    if (ncols == 1) {[m
+[32m+[m[32m        if (n_in / 32 < 2 * WARPS * WARP / 8) {[m
+[32m+[m[32m            const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);[m
+[32m+[m[32m            launch_pdl(native_small_q80_scatter_kernel<true, 1>, dim3(blocks), threads, 0, s,[m
+[32m+[m[32m                       w, x, dst, n_in, n_out, softcap, dst_stride, dst_off);[m
+[32m+[m[32m        } else {[m
+[32m+[m[32m            launch_pdl(native_small_q80_scatter_kernel<false, 1>, dim3(unsigned(n_out)), threads, 0, s,[m
+[32m+[m[32m                       w, x, dst, n_in, n_out, softcap, dst_stride, dst_off);[m
+[32m+[m[32m        }[m
+[32m+[m[32m        launch_check();[m
+[32m+[m[32m        return;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    if (mmvq_mma_sms() != 0 && n_in / 32 >= 32 && ncols >= (n_out >= 65536 ? 4 : 7)) {[m
+[32m+[m[32m        launch_pdl(native_q80_mma_scatter_kernel, dim3(unsigned((n_out + 15) / 16)), dim3(256), 0, s,[m
+[32m+[m[32m                   w, x, dst, n_in, n_out, ncols, softcap, dst_stride, dst_off);[m
+[32m+[m[32m        launch_check();[m
+[32m+[m[32m        return;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    switch (ncols) {[m
+[32m+[m[32m    case 2: launch_pdl(native_small_q80_scatter_kernel<false, 2>, dim3(unsigned(n_out)), threads, 0, s, w, x, dst, n_in, n_out, softcap, dst_stride, dst_off); break;[m
+[32m+[m[32m    case 3: launch_pdl(native_small_q80_scatter_kernel<false, 3>, dim3(unsigned(n_out)), threads, 0, s, w, x, dst, n_in, n_out, softcap, dst_stride, dst_off); break;[m
+[32m+[m[32m    case 4: launch_pdl(native_small_q80_scatter_kernel<false, 4>, dim3(unsigned(n_out)), threads, 0, s, w, x, dst, n_in, n_out, softcap, dst_stride, dst_off); break;[m
+[32m+[m[32m    case 5: launch_pdl(native_small_q80_scatter_kernel<false, 5>, dim3(unsigned(n_out)), threads, 0, s, w, x, dst, n_in, n_out, softcap, dst_stride, dst_off); break;[m
+[32m+[m[32m    case 6: launch_pdl(native_small_q80_scatter_kernel<false, 6>, dim3(unsigned(n_out)), threads, 0, s, w, x, dst, n_in, n_out, softcap, dst_stride, dst_off); break;[m
+[32m+[m[32m    case 7: launch_pdl(native_small_q80_scatter_kernel<false, 7>, dim3(unsigned(n_out)), threads, 0, s, w, x, dst, n_in, n_out, softcap, dst_stride, dst_off); break;[m
+[32m+[m[32m    default: launch_pdl(native_small_q80_scatter_kernel<false, 8>, dim3(unsigned(n_out)), threads, 0, s, w, x, dst, n_in, n_out, softcap, dst_stride, dst_off); break;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    launch_check();[m
+[32m+[m[32m#endif[m
+[32m+[m[32m}[m
+[32m+[m
+ void native_q8_0_mmvq_segments(const void* weights, const Q80Segments& seg, int n_in, int ncols, void* stream) {[m
+     if (seg.n < 1 || seg.n > 3) throw std::invalid_argument("native_q8_0_mmvq_segments takes 1 to 3 segments");[m
+     validate_shape(n_in, ncols, 32);[m
+[35m@@ -2241,12 +2902,20 @@[m [mvoid native_q8_0_mmvq_segments(const void* weights, const Q80Segments& seg, int[m
+         validate_pointer(seg.x[i]);[m
+         validate_pointer(seg.y[i]);[m
+         if (seg.n_out[i] <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m        const bool m = q80_mma_hip_ok(n_in, ncols);[m
+[32m+[m[32m#else[m
+         const bool m = ncols >= 4 && mmvq_mma_sms() != 0 && ncols >= (seg.n_out[i] >= 65536 ? 4 : 7);[m
+[32m+[m[32m#endif[m
+         if (i == 0) mma = m;[m
+         else if (m != mma) return separate();[m
+     }[m
+     if (n_in / 32 < BPI || (ncols > 1 && !g_multi_exact)) return separate();[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    const int rows_a_block = mma ? 16 : (ncols == 1 ? WARPS : 1);[m
+[32m+[m[32m#else[m
+     const int rows_a_block = mma ? 16 : 1;[m
+[32m+[m[32m#endif[m
+     SegArgs a{};[m
+     int end = 0;[m
+     for (int i = 0; i < 3; ++i) {[m
+[35m@@ -2261,7 +2930,20 @@[m [mvoid native_q8_0_mmvq_segments(const void* weights, const Q80Segments& seg, int[m
+     const dim3 grid{unsigned(end)}, threads(WARP, WARPS);[m
+     using F = SmallTraits<Q80Block, 8>;[m
+     if (mma) {[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m        const bool aligned8 = ((n_in % 256) == 0) && (((reinterpret_cast<std::uintptr_t>(weights)) & 15u) == 0u);[m
+[32m+[m[32m        auto dispatch = [&](auto tag) {[m
+[32m+[m[32m            constexpr bool A = decltype(tag)::value;[m
+[32m+[m[32m            if (ncols <= 2) launch_pdl(native_q80_mma_seg_kernel<2, A>, grid, dim3(256), 0, s, w, a, n_in, ncols);[m
+[32m+[m[32m            else if (ncols == 3) launch_pdl(native_q80_mma_seg_kernel<3, A>, grid, dim3(256), 0, s, w, a, n_in, ncols);[m
+[32m+[m[32m            else if (ncols == 4) launch_pdl(native_q80_mma_seg_kernel<4, A>, grid, dim3(256), 0, s, w, a, n_in, ncols);[m
+[32m+[m[32m            else launch_pdl(native_q80_mma_seg_kernel<8, A>, grid, dim3(256), 0, s, w, a, n_in, ncols);[m
+[32m+[m[32m        };[m
+[32m+[m[32m        if (aligned8) dispatch(std::true_type{});[m
+[32m+[m[32m        else dispatch(std::false_type{});[m
+[32m+[m[32m#else[m
+         launch_pdl(native_q80_mma_seg_kernel, grid, dim3(256), 0, s, w, a, n_in, ncols);[m
+[32m+[m[32m#endif[m
+     } else {[m
+         switch (ncols) {[m
+         case 1: launch_pdl(native_small_q80_seg_kernel<1>, grid, threads, 0, s, w, a, n_in); break;[m
+[35m@@ -2286,6 +2968,117 @@[m [mstruct Q8Planes {[m
+     const half* scales;[m
+ };[m
+ [m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m__host__ __device__ __forceinline__ Q8Planes q8p_offset(Q8Planes p, int row0, int n_in) {[m
+[32m+[m[32m    return {p.codes + std::size_t(row0) * n_in, p.scales + std::size_t(row0) * (n_in / 32)};[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32m// 1 warp per row, 4 rows per CTA, 16-byte coalesced int4 (LDG.128) weight loads, zero shared memory & zero __syncthreads.[m
+[32m+[m[32m// Two lanes cover each 32-value block (lane&1 picks bytes 0..15 or 16..31), so one warp sweeps 16 blocks (512 bytes) per step.[m
+[32m+[m[32mtemplate<int NCOLS, int NPRE>[m
+[32m+[m[32m__device__ __forceinline__ void q8p_w1_body(Q8Planes w, const Q81Block* __restrict__ x, float* __restrict__ y,[m
+[32m+[m[32m                                            int n_in, int n_out, int bx, float softcap = 0.0f) {[m
+[32m+[m[32m    const int row = bx * WARPS + int(threadIdx.y);[m
+[32m+[m[32m    if (row >= n_out) {[m
+[32m+[m[32m        pdl_launch_dependents();[m
+[32m+[m[32m        pdl_wait();[m
+[32m+[m[32m        return;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    const int lane = int(threadIdx.x);[m
+[32m+[m[32m    const int nb = n_in / 32;[m
+[32m+[m[32m    const int b0 = lane >> 1;[m
+[32m+[m[32m    const int h = lane & 1;   // 0: bytes 0..15, 1: bytes 16..31[m
+[32m+[m[32m    const int8_t* wc = w.codes + std::size_t(row) * n_in;[m
+[32m+[m[32m    const half* ws = w.scales + std::size_t(row) * nb;[m
+[32m+[m[32m    float tmp[NCOLS] = {};[m
+[32m+[m[32m    if constexpr (NPRE > 0) {[m
+[32m+[m[32m        int4 q[NPRE];[m
+[32m+[m[32m        float d[NPRE];[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m        for (int p = 0; p < NPRE; ++p) {[m
+[32m+[m[32m            const int kbx = b0 + p * 16;[m
+[32m+[m[32m            if (kbx < nb) {[m
+[32m+[m[32m                q[p] = __ldg(reinterpret_cast<const int4*>(wc + kbx * 32 + h * 16));[m
+[32m+[m[32m                d[p] = __half2float(__ldg(ws + kbx));[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m        pdl_launch_dependents();[m
+[32m+[m[32m        pdl_wait();[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m        for (int p = 0; p < NPRE; ++p) {[m
+[32m+[m[32m            const int kbx = b0 + p * 16;[m
+[32m+[m[32m            if (kbx < nb) {[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m                for (int j = 0; j < NCOLS; ++j) {[m
+[32m+[m[32m                    const Q81Block* xj = x + std::size_t(j) * nb + kbx;[m
+[32m+[m[32m                    const int* u = reinterpret_cast<const int*>(xj->qs) + h * 4;[m
+[32m+[m[32m                    int sumi = DP4A(q[p].x, u[0], 0);[m
+[32m+[m[32m                    sumi = DP4A(q[p].y, u[1], sumi);[m
+[32m+[m[32m                    sumi = DP4A(q[p].z, u[2], sumi);[m
+[32m+[m[32m                    sumi = DP4A(q[p].w, u[3], sumi);[m
+[32m+[m[32m                    tmp[j] = fmaf(__fmul_rn(d[p], __low2float(xj->ds)), float(sumi), tmp[j]);[m
+[32m+[m[32m                }[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m    } else {[m
+[32m+[m[32m        pdl_launch_dependents();[m
+[32m+[m[32m        pdl_wait();[m
+[32m+[m[32m    }[m
+[32m+[m[32m    for (int kbx = b0 + NPRE * 16; kbx < nb; kbx += 16) {[m
+[32m+[m[32m        const int4 q = __ldg(reinterpret_cast<const int4*>(wc + kbx * 32 + h * 16));[m
+[32m+[m[32m        const float d = __half2float(__ldg(ws + kbx));[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m        for (int j = 0; j < NCOLS; ++j) {[m
+[32m+[m[32m            const Q81Block* xj = x + std::size_t(j) * nb + kbx;[m
+[32m+[m[32m            const int* u = reinterpret_cast<const int*>(xj->qs) + h * 4;[m
+[32m+[m[32m            int sumi = DP4A(q.x, u[0], 0);[m
+[32m+[m[32m            sumi = DP4A(q.y, u[1], sumi);[m
+[32m+[m[32m            sumi = DP4A(q.z, u[2], sumi);[m
+[32m+[m[32m            sumi = DP4A(q.w, u[3], sumi);[m
+[32m+[m[32m            tmp[j] = fmaf(__fmul_rn(d, __low2float(xj->ds)), float(sumi), tmp[j]);[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m[32m    const float inv_cap = softcap > 0.0f ? 1.0f / softcap : 0.0f;[m
+[32m+[m[32m#pragma unroll[m
+[32m+[m[32m    for (int j = 0; j < NCOLS; ++j) {[m
+[32m+[m[32m        float val = warp_sum(tmp[j]);[m
+[32m+[m[32m        if (lane == 0) y[std::size_t(j) * n_out + row] = softcap > 0.0f ? softcap * tanhf(val * inv_cap) : val;[m
+[32m+[m[32m    }[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32mtemplate<int NCOLS, int NPRE>[m
+[32m+[m[32m__launch_bounds__(WARPS * WARP)[m
+[32m+[m[32m__global__ void native_q8p_w1_kernel(Q8Planes w, const Q81Block* __restrict__ x, float* __restrict__ y, int n_in, int n_out, float softcap) {[m
+[32m+[m[32m    q8p_w1_body<NCOLS, NPRE>(w, x, y, n_in, n_out, int(blockIdx.x), softcap);[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32mtemplate<int NCOLS, int NPRE>[m
+[32m+[m[32m__launch_bounds__(WARPS * WARP)[m
+[32m+[m[32m__global__ void native_q8p_w1_seg_kernel(Q8Planes w, SegArgs a, int n_in) {[m
+[32m+[m[32m    const SegPick p = seg_pick(a, int(blockIdx.x));[m
+[32m+[m[32m    q8p_w1_body<NCOLS, NPRE>(q8p_offset(w, p.row0, n_in), p.x, p.y, n_in, p.n_out, p.bx);[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32mvoid launch_q8p(Q8Planes w, const Q81Block* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s, float softcap = 0.0f) {[m
+[32m+[m[32m    if (ncols > 8) {[m
+[32m+[m[32m        for (int c0 = 0; c0 < ncols; c0 += 8)[m
+[32m+[m[32m            launch_q8p(w, x + std::size_t(c0) * (n_in / 32), y + std::size_t(c0) * n_out, n_in, n_out, std::min(8, ncols - c0), s, softcap);[m
+[32m+[m[32m        return;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    const dim3 threads(WARP, WARPS);[m
+[32m+[m[32m    const dim3 grid{unsigned((n_out + WARPS - 1) / WARPS)};[m
+[32m+[m[32m    switch (ncols) {[m
+[32m+[m[32m    case 1: launch_pdl(native_q8p_w1_kernel<1, 2>, grid, threads, 0, s, w, x, y, n_in, n_out, softcap); break;[m
+[32m+[m[32m    case 2: launch_pdl(native_q8p_w1_kernel<2, 2>, grid, threads, 0, s, w, x, y, n_in, n_out, softcap); break;[m
+[32m+[m[32m    case 3: launch_pdl(native_q8p_w1_kernel<3, 2>, grid, threads, 0, s, w, x, y, n_in, n_out, softcap); break;[m
+[32m+[m[32m    case 4: launch_pdl(native_q8p_w1_kernel<4, 1>, grid, threads, 0, s, w, x, y, n_in, n_out, softcap); break;[m
+[32m+[m[32m    case 5: launch_pdl(native_q8p_w1_kernel<5, 1>, grid, threads, 0, s, w, x, y, n_in, n_out, softcap); break;[m
+[32m+[m[32m    case 6: launch_pdl(native_q8p_w1_kernel<6, 1>, grid, threads, 0, s, w, x, y, n_in, n_out, softcap); break;[m
+[32m+[m[32m    case 7: launch_pdl(native_q8p_w1_kernel<7, 1>, grid, threads, 0, s, w, x, y, n_in, n_out, softcap); break;[m
+[32m+[m[32m    default: launch_pdl(native_q8p_w1_kernel<8, 0>, grid, threads, 0, s, w, x, y, n_in, n_out, softcap); break;[m
+[32m+[m[32m    }[m
+[32m+[m[32m}[m
+[32m+[m[32m#else[m
+ [m
+ // Q8_0 planes times Q8_1 columns in one fixed order at every column count: y[col][row] is (c0 + c1) + (c2 + c3), chain c[m
+ // the blocks kbx = c, c + 4, .. in order of acc = fmaf(d_w * d_x, float(dot), acc) from 0, dot the block's exact 32-value[m
+[35m@@ -2544,6 +3337,7 @@[m [mvoid launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Bl[m
+     } else if (ncols <= 16) launch_q8p_chain_as<2, 1, 2, 1>(w, a, end, n_in, ncols, s, softcap);[m
+     else launch_q8p_chain_as<2, 4, 8, 2>(w, a, end, n_in, ncols, s, softcap);[m
+ }[m
+[32m+[m[32m#endif[m
+ [m
+ }  // namespace[m
+ [m
+[35m@@ -2557,9 +3351,14 @@[m [mvoid native_q8_planes_mmvq(const void* planes, const void* x_q8_1, float* y, int[m
+     validate_stream(stream);[m
+     const auto* codes = static_cast<const int8_t*>(planes);[m
+     const auto* scales = reinterpret_cast<const half*>(codes + std::size_t(n_out) * n_in);[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    launch_q8p({codes, scales}, static_cast<const Q81Block*>(x_q8_1), y, n_in, n_out, ncols,[m
+[32m+[m[32m               static_cast<cudaStream_t>(stream), softcap);[m
+[32m+[m[32m#else[m
+     const int row0 = 0;[m
+     const Q81Block* xs = static_cast<const Q81Block*>(x_q8_1);[m
+     launch_q8p_chain({codes, scales}, &row0, &n_out, &xs, &y, 1, n_in, ncols, static_cast<cudaStream_t>(stream), softcap);[m
+[32m+[m[32m#endif[m
+     launch_check();[m
+ }[m
+ [m
+[35m@@ -2572,6 +3371,44 @@[m [mvoid native_q8_planes_mmvq_segments(const void* planes, int total_rows, const Q8[m
+     const auto* codes = static_cast<const int8_t*>(planes);[m
+     const auto* scales = reinterpret_cast<const half*>(codes + std::size_t(total_rows) * n_in);[m
+     const Q8Planes w{codes, scales};[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    const auto s = static_cast<cudaStream_t>(stream);[m
+[32m+[m[32m    constexpr int BPI = 2 * WARPS * WARP / 8;[m
+[32m+[m[32m    for (int i = 0; i < seg.n; ++i) {[m
+[32m+[m[32m        validate_pointer(seg.x[i]);[m
+[32m+[m[32m        validate_pointer(seg.y[i]);[m
+[32m+[m[32m        if (seg.n_out[i] <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");[m
+[32m+[m[32m    }[m
+[32m+[m[32m    if (n_in / 32 < BPI || ncols > 8) {[m
+[32m+[m[32m        for (int j = 0; j < seg.n; ++j)[m
+[32m+[m[32m            launch_q8p(q8p_offset(w, seg.row0[j], n_in), static_cast<const Q81Block*>(seg.x[j]), seg.y[j], n_in,[m
+[32m+[m[32m                       seg.n_out[j], ncols, s);[m
+[32m+[m[32m        launch_check();[m
+[32m+[m[32m        return;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    SegArgs a{};[m
+[32m+[m[32m    int end = 0;[m
+[32m+[m[32m    for (int i = 0; i < 3; ++i) {[m
+[32m+[m[32m        const int k = i < seg.n ? i : seg.n - 1;[m
+[32m+[m[32m        if (i < seg.n) end += (seg.n_out[i] + WARPS - 1) / WARPS;[m
+[32m+[m[32m        a.end[i] = end;[m
+[32m+[m[32m        a.row0[i] = seg.row0[k];[m
+[32m+[m[32m        a.n_out[i] = seg.n_out[k];[m
+[32m+[m[32m        a.x[i] = static_cast<const Q81Block*>(seg.x[k]);[m
+[32m+[m[32m        a.y[i] = seg.y[k];[m
+[32m+[m[32m    }[m
+[32m+[m[32m    const dim3 grid{unsigned(end)}, threads(WARP, WARPS);[m
+[32m+[m[32m    switch (ncols) {[m
+[32m+[m[32m    case 1: launch_pdl(native_q8p_w1_seg_kernel<1, 2>, grid, threads, 0, s, w, a, n_in); break;[m
+[32m+[m[32m    case 2: launch_pdl(native_q8p_w1_seg_kernel<2, 2>, grid, threads, 0, s, w, a, n_in); break;[m
+[32m+[m[32m    case 3: launch_pdl(native_q8p_w1_seg_kernel<3, 2>, grid, threads, 0, s, w, a, n_in); break;[m
+[32m+[m[32m    case 4: launch_pdl(native_q8p_w1_seg_kernel<4, 1>, grid, threads, 0, s, w, a, n_in); break;[m
+[32m+[m[32m    case 5: launch_pdl(native_q8p_w1_seg_kernel<5, 1>, grid, threads, 0, s, w, a, n_in); break;[m
+[32m+[m[32m    case 6: launch_pdl(native_q8p_w1_seg_kernel<6, 1>, grid, threads, 0, s, w, a, n_in); break;[m
+[32m+[m[32m    case 7: launch_pdl(native_q8p_w1_seg_kernel<7, 1>, grid, threads, 0, s, w, a, n_in); break;[m
+[32m+[m[32m    default: launch_pdl(native_q8p_w1_seg_kernel<8, 0>, grid, threads, 0, s, w, a, n_in); break;[m
+[32m+[m[32m    }[m
+[32m+[m[32m#else[m
+     const Q81Block* xs[3];[m
+     for (int i = 0; i < seg.n; ++i) {[m
+         validate_pointer(seg.x[i]);[m
+[35m@@ -2580,6 +3417,7 @@[m [mvoid native_q8_planes_mmvq_segments(const void* planes, int total_rows, const Q8[m
+         xs[i] = static_cast<const Q81Block*>(seg.x[i]);[m
+     }[m
+     launch_q8p_chain(w, seg.row0, seg.n_out, xs, seg.y, seg.n, n_in, ncols, static_cast<cudaStream_t>(stream), 0.0f);[m
+[32m+[m[32m#endif[m
+     launch_check();[m
+ }[m
+ [m
+[35m@@ -2594,11 +3432,16 @@[m [mvoid native_q8_0_mmvq_stream(const void* weights, const void* x_q8_1, float* y,[m
+     const auto* x = static_cast<const Q81Block*>(x_q8_1);[m
+     const auto s = static_cast<cudaStream_t>(stream);[m
+     const dim3 threads(WARP, WARPS);[m
+[32m+[m[32m#if defined(__HIP_PLATFORM_AMD__)[m
+[32m+[m[32m    launch_pdl(native_small_q80_kernel<true, true>, dim3(unsigned((std::size_t(n_out) + WARPS - 1) / WARPS)), threads,[m
+[32m+[m[32m               0, s, w, x, y, n_in, n_out);[m
+[32m+[m[32m#else[m
+     if (n_in / 32 < 2 * WARPS * WARP / 8)   // small_mmvq<Q80Block, 8>'s choice, so the same layout[m
+         launch_pdl(native_small_q80_kernel<true, true>, dim3(unsigned((std::size_t(n_out) + WARPS - 1) / WARPS)), threads,[m
+                    0, s, w, x, y, n_in, n_out);[m
+     else[m
+         launch_pdl(native_small_q80_kernel<false, true>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in, n_out);[m
+[32m+[m[32m#endif[m
+     launch_check();[m
+ }[m
+ [m

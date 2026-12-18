@@ -1,0 +1,83 @@
+[33mdiff --git a/tests/kernels/gqa_attn_parity.cpp b/tests/kernels/gqa_attn_parity.cpp[m
+[33mindex 829dc5d29..7ab05b62c 100644[m
+[33m--- a/tests/kernels/gqa_attn_parity.cpp[m
+[33m+++ b/tests/kernels/gqa_attn_parity.cpp[m
+[35m@@ -961,39 +961,53 @@[m [mint main(int argc, char** argv) {[m
+             }[m
+         };[m
+         const int64_t starts[] = {0, 1, 31, 32, 33, 500, 1999, 2047, 3000, 4000};[m
+[31m-        for (int cache = 0; cache < 2; ++cache) {[m
+[31m-            const uint16_t* kk = cache ? nullptr : dk;[m
+[31m-            const uint16_t* vv = cache ? nullptr : dv;[m
+[31m-            const basalt::kernels::KvInt8 q8 = cache ? c8 : basalt::kernels::KvInt8{};[m
+[31m-            for (int T : {1, 2, 5, 8, 12, 16})[m
+[31m-                for (int64_t p0 : starts) {[m
+[31m-                    if (p0 + T > cap) continue;[m
+[31m-                    basalt::kernels::gqa_decode_attn(dq, kk, vv, NH, NKV, p0, T, dscr, cap, dout, nullptr, nullptr, q8);[m
+[31m-                    fold(hash[cache], (size_t) T * NH * HD);[m
+[32m+[m[32m        const auto sweep = [&](unsigned long long h[4]) {[m
+[32m+[m[32m            for (int cache = 0; cache < 2; ++cache) {[m
+[32m+[m[32m                const uint16_t* kk = cache ? nullptr : dk;[m
+[32m+[m[32m                const uint16_t* vv = cache ? nullptr : dv;[m
+[32m+[m[32m                const basalt::kernels::KvInt8 q8 = cache ? c8 : basalt::kernels::KvInt8{};[m
+[32m+[m[32m                for (int T : {1, 2, 5, 8, 12, 16})[m
+[32m+[m[32m                    for (int64_t p0 : starts) {[m
+[32m+[m[32m                        if (p0 + T > cap) continue;[m
+[32m+[m[32m                        basalt::kernels::gqa_decode_attn(dq, kk, vv, NH, NKV, p0, T, dscr, cap, dout, nullptr, nullptr, q8);[m
+[32m+[m[32m                        fold(h[cache], (size_t) T * NH * HD);[m
+[32m+[m[32m                    }[m
+[32m+[m[32m                for (int p0 : {1500, 3000}) {[m
+[32m+[m[32m                    ck(cudaMemcpy(dpos, &p0, 4, cudaMemcpyHostToDevice), "copy");[m
+[32m+[m[32m                    basalt::kernels::gqa_decode_attn(dq, kk, vv, NH, NKV, 0, 3, dscr, cap, dout, nullptr, dpos, q8);[m
+[32m+[m[32m                    fold(h[2], (size_t) 3 * NH * HD);[m
+                 }[m
+[31m-            for (int p0 : {1500, 3000}) {[m
+[31m-                ck(cudaMemcpy(dpos, &p0, 4, cudaMemcpyHostToDevice), "copy");[m
+[31m-                basalt::kernels::gqa_decode_attn(dq, kk, vv, NH, NKV, 0, 3, dscr, cap, dout, nullptr, dpos, q8);[m
+[31m-                fold(hash[2], (size_t) 3 * NH * HD);[m
+[32m+[m[32m                basalt::kernels::GqaSeg sg[2];[m
+[32m+[m[32m                sg[0].T = 5;[m
+[32m+[m[32m                sg[0].k_cache = kk;[m
+[32m+[m[32m                sg[0].v_cache = vv;[m
+[32m+[m[32m                sg[0].pos0 = 1000;[m
+[32m+[m[32m                sg[0].q8 = q8;[m
+[32m+[m[32m                sg[1] = sg[0];[m
+[32m+[m[32m                sg[1].T = 7;[m
+[32m+[m[32m                sg[1].pos0 = 3333;[m
+[32m+[m[32m                basalt::kernels::gqa_decode_attn_segs(dq, NH, NKV, sg, 2, dscr, cap, dout, nullptr);[m
+[32m+[m[32m                fold(h[3], (size_t) 12 * NH * HD);[m
+             }[m
+[31m-            basalt::kernels::GqaSeg sg[2];[m
+[31m-            sg[0].T = 5;[m
+[31m-            sg[0].k_cache = kk;[m
+[31m-            sg[0].v_cache = vv;[m
+[31m-            sg[0].pos0 = 1000;[m
+[31m-            sg[0].q8 = q8;[m
+[31m-            sg[1] = sg[0];[m
+[31m-            sg[1].T = 7;[m
+[31m-            sg[1].pos0 = 3333;[m
+[31m-            basalt::kernels::gqa_decode_attn_segs(dq, NH, NKV, sg, 2, dscr, cap, dout, nullptr);[m
+[31m-            fold(hash[3], (size_t) 12 * NH * HD);[m
+[31m-        }[m
+[32m+[m[32m        };[m
+[32m+[m[32m        sweep(hash);[m
+         const unsigned long long frozen[4] = {0x430a8888287f57faull, 0xb6471ecdf9c79b73ull, 0x1c64ae81d108b6b5ull, 0x24e2ead0c780fabeull};[m
+         std::printf("decode hashes: %016llx %016llx %016llx %016llx\n", hash[0], hash[1], hash[2], hash[3]);[m
+[32m+[m[32m#if defined(BASALT_HIP)[m
+[32m+[m[32m        unsigned long long hash2[4] = {1469598103934665603ull, 1469598103934665603ull, 1469598103934665603ull, 1469598103934665603ull};[m
+[32m+[m[32m        sweep(hash2);[m
+[32m+[m[32m        bool det_ok = true;[m
+[32m+[m[32m        for (int i = 0; i < 4; ++i) det_ok = det_ok && hash[i] == hash2[i];[m
+[32m+[m[32m        std::printf("decode kernel bits against CUDA frozen hashes: skipped on HIP (deterministic on HIP: %s)\n",[m
+[32m+[m[32m                    det_ok ? "identical" : "DIFFERENT");[m
+[32m+[m[32m        if (!det_ok) ++fails;[m
+[32m+[m[32m        (void) frozen;[m
+[32m+[m[32m#else[m
+         bool frozen_ok = true;[m
+         for (int i = 0; i < 4; ++i) frozen_ok = frozen_ok && hash[i] == frozen[i];[m
+         std::printf("decode kernel bits against the frozen hashes: %s\n", frozen_ok ? "identical" : "DIFFERENT");[m
+         if (!frozen_ok) ++fails;[m
+[32m+[m[32m#endif[m
+     }[m
+     std::printf("%s\n", fails ? "FAIL" : "PASS");[m
+     return fails ? 1 : 0;[m

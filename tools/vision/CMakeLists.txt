@@ -33,7 +33,9 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # the root project's `warnings` and `platform` targets, read from the one file both configurations include
   include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/platform.cmake)
 endif()
-find_package(CUDAToolkit REQUIRED)
+if(NOT BASALT_BACKEND STREQUAL "HIP")
+  find_package(CUDAToolkit REQUIRED)
+endif()
 find_package(Threads REQUIRED)
 
 set(VISION_ROOT ${CMAKE_CURRENT_LIST_DIR}/../..)
@@ -76,16 +78,27 @@ endif()
 target_link_libraries(vision_core PUBLIC model_file platform Threads::Threads)
 
 # device side
-add_library(vision_cuda STATIC
-  ${VISION_ROOT}/src/vision/encoder_cuda.cu
-  ${VISION_ROOT}/src/vision/encoder_region.cpp
-  ${VISION_ROOT}/src/vision/vision_kernels.cu)
-target_include_directories(vision_cuda PUBLIC ${VISION_ROOT}/include ${VISION_ROOT}/src/vision)
-# the root project has made cublas_library already; on its own this configuration makes it here
-if(NOT TARGET cublas_library)
-  include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/cublas.cmake)
+if(BASALT_BACKEND STREQUAL "HIP")
+  set(_vision_cuda_sources
+    ${VISION_ROOT}/src/vision/encoder_cuda.cu
+    ${VISION_ROOT}/src/vision/vision_kernels.cu)
+  set(_vision_cpp_sources ${VISION_ROOT}/src/vision/encoder_region.cpp)
+  set_source_files_properties(${_vision_cuda_sources} PROPERTIES LANGUAGE HIP)
+  add_library(vision_cuda STATIC ${_vision_cuda_sources} ${_vision_cpp_sources})
+  target_include_directories(vision_cuda PUBLIC ${VISION_ROOT}/include ${VISION_ROOT}/src/vision ${_gpu_include_directories})
+  target_link_libraries(vision_cuda PUBLIC vision_core ${_gpu_runtime_target})
+else()
+  add_library(vision_cuda STATIC
+    ${VISION_ROOT}/src/vision/encoder_cuda.cu
+    ${VISION_ROOT}/src/vision/encoder_region.cpp
+    ${VISION_ROOT}/src/vision/vision_kernels.cu)
+  target_include_directories(vision_cuda PUBLIC ${VISION_ROOT}/include ${VISION_ROOT}/src/vision)
+  # the root project has made cublas_library already; on its own this configuration makes it here
+  if(NOT TARGET cublas_library)
+    include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/cublas.cmake)
+  endif()
+  target_link_libraries(vision_cuda PUBLIC vision_core CUDA::cudart_static cublas_library)
 endif()
-target_link_libraries(vision_cuda PUBLIC vision_core CUDA::cudart_static cublas_library)
 
 add_executable(basalt-vision vision.cpp)
 target_compile_definitions(basalt-vision PRIVATE BASALT_VISION_CUDA)
@@ -101,6 +114,9 @@ endif()
 if(BUILD_TESTING)
   add_executable(vision_cpu_parity ${VISION_ROOT}/tests/vision/cpu_parity.cpp)
   target_link_libraries(vision_cpu_parity PRIVATE vision_core)
+  if(BASALT_BACKEND STREQUAL "HIP")
+    set_source_files_properties(${VISION_ROOT}/tests/vision/cuda_parity.cu PROPERTIES LANGUAGE HIP)
+  endif()
   add_executable(vision_cuda_parity ${VISION_ROOT}/tests/vision/cuda_parity.cu)
   target_link_libraries(vision_cuda_parity PRIVATE vision_cuda)
   # the parity program is outside src/vision and needs the private kernel header

@@ -3,7 +3,9 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
 
+#if !defined(BASALT_HIP)
 #include <cublas_v2.h>
+#endif
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -25,11 +27,13 @@ namespace basalt::vision {
         cudaError_t e_ = (x);                                                                    \
         if (e_ != cudaSuccess) { fail(std::string(#x) + ": " + cudaGetErrorString(e_)); return false; } \
     } while (0)
+#if !defined(BASALT_HIP)
 #define CB(x)                                                                                    \
     do {                                                                                         \
         cublasStatus_t s_ = (x);                                                                 \
         if (s_ != CUBLAS_STATUS_SUCCESS) { fail(std::string(#x) + " failed: " + std::to_string((int) s_)); return false; } \
     } while (0)
+#endif
 
 namespace {
 __global__ void probe_kernel(int*) {}
@@ -48,6 +52,9 @@ bool probe_device(std::string& err) {
 }
 
 void* current_context() {
+#if defined(BASALT_HIP)
+    return nullptr;
+#else
     // the runtime makes its context current on first use; the driver's own call through the runtime's entry
     // points, so nothing links the driver library
     if (cudaFree(nullptr) != cudaSuccess) {
@@ -67,6 +74,7 @@ void* current_context() {
     }
     void* ctx = nullptr;
     return reinterpret_cast<int (*)(void**)>(fn)(&ctx) == 0 ? ctx : nullptr;
+#endif
 }
 
 namespace {
@@ -74,7 +82,11 @@ constexpr int H = 16;   // heads, every tower
 
 constexpr size_t kAlign = 256;
 // the product library's scratch: a fixed size, so the algorithm choice never depends on where the arena sits
+#if defined(BASALT_HIP)
+constexpr size_t kBlasWorkspace = 0;
+#else
 constexpr size_t kBlasWorkspace = 32u << 20;
+#endif
 // merged rows of room beyond a picture's tokens for the newline rows of its lines (a picture 200 times as wide as it is tall
 // at most, 4096 merged tokens: 905 lines)
 constexpr size_t kNewlineRows = 1024;
@@ -123,7 +135,9 @@ struct CudaEncoder::Impl {
     size_t o_stdb = 0, o_stds = 0;
     float *stdb = nullptr, *stds = nullptr;
     cudaStream_t stream = nullptr;
+#if !defined(BASALT_HIP)
     cublasHandle_t blas = nullptr;
+#endif
     int device = -1;
     int image_device = -1;
     std::string err;
@@ -167,7 +181,9 @@ struct CudaEncoder::Impl {
             own = nullptr;
         }
         release_image();
+#if !defined(BASALT_HIP)
         if (blas) cublasDestroy(blas);
+#endif
         if (stream) cudaStreamDestroy(stream);
         if (copy_stream) cudaStreamDestroy(copy_stream);
         for (cudaEvent_t ev : {copied[0], copied[1], done[0], done[1]})
@@ -214,26 +230,48 @@ struct CudaEncoder::Impl {
 
     // Y[M][N] = X[M][K] . W[N][K]^T
     bool gemm_bf16(const __nv_bfloat16* X, const __nv_bfloat16* W, float* Y, int M, int N, int K) {
+#if defined(BASALT_HIP)
+        launch_gemm_bf16(X, W, Y, M, N, K, stream);
+        CK(cudaGetLastError());
+        return true;
+#else
         const float one = 1.f, zero = 0.f;
         CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, CUDA_R_16BF, K, X, CUDA_R_16BF, K, &zero, Y,
                         CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
         return true;
+#endif
     }
     bool gemm_f32(const float* X, const float* W, float* Y, int M, int N, int K) {
+#if defined(BASALT_HIP)
+        launch_gemm_f32(X, W, Y, M, N, K, stream);
+        CK(cudaGetLastError());
+        return true;
+#else
         const float one = 1.f, zero = 0.f;
         CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, CUDA_R_32F, K, X, CUDA_R_32F, K, &zero, Y,
                         CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
         return true;
+#endif
     }
 
     bool create(std::string& e) {
-        if (stream && blas) return true;
         int dev = -1;
         if (cudaGetDevice(&dev) != cudaSuccess) {
             (void) cudaGetLastError();
             e = "cannot query the encoder's CUDA device";
             return false;
         }
+#if defined(BASALT_HIP)
+        if (stream) {
+            device = dev;
+            return true;
+        }
+        if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+            e = "cannot create the encoder's stream and product handle";
+            return false;
+        }
+#else
+        if (stream && blas) return true;
         if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess || cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS ||
             cublasSetStream(blas, stream) != CUBLAS_STATUS_SUCCESS ||
             cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking) != cudaSuccess ||
@@ -250,6 +288,7 @@ struct CudaEncoder::Impl {
             e = "cannot create the encoder's stream and product handle";
             return false;
         }
+#endif
         device = dev;
         return true;
     }
@@ -642,7 +681,11 @@ struct CudaEncoder::Impl {
         qh = (__half*) next(w.q); kh = (__half*) next(w.k); vh = (__half*) next(w.v);
         d_out = (float*) next(w.out);
         uint8_t* ws = next(w.blas);
+#if !defined(BASALT_HIP)
         CB(cublasSetWorkspace(blas, ws, w.blas));
+#else
+        (void) ws;
+#endif
         CK(cudaMemcpyAsync(arena, image, pool ? o_layers : wbytes, cudaMemcpyHostToDevice, stream));
         // the padding columns of q, k, v stay zero for good: the kernels write columns 0..71 only
         if (DP != D) {

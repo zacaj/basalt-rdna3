@@ -15,8 +15,24 @@ namespace {
 
 namespace bk = basalt::kernels;
 using Clock = std::chrono::steady_clock;
-using SystemWord = cuda::atomic_ref<uint32_t, cuda::thread_scope_system>;
 using namespace std::chrono_literals;
+
+#if defined(__HIP_PLATFORM_AMD__)
+inline uint32_t host_load_relaxed(const uint32_t& r) { return __atomic_load_n(&r, __ATOMIC_RELAXED); }
+inline uint32_t host_load_acquire(const uint32_t& r) { return __atomic_load_n(&r, __ATOMIC_ACQUIRE); }
+inline void host_store_relaxed(uint32_t& r, uint32_t v) { __atomic_store_n(&r, v, __ATOMIC_RELAXED); }
+inline void host_store_release(uint32_t& r, uint32_t v) { __atomic_store_n(&r, v, __ATOMIC_RELEASE); }
+__device__ __forceinline__ uint32_t ld_sys_u32(const uint32_t* p) {
+    return __hip_atomic_load(const_cast<uint32_t*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+#else
+using SystemWord = cuda::atomic_ref<uint32_t, cuda::thread_scope_system>;
+inline uint32_t host_load_relaxed(uint32_t& r) { return SystemWord(r).load(cuda::memory_order_relaxed); }
+inline uint32_t host_load_acquire(uint32_t& r) { return SystemWord(r).load(cuda::memory_order_acquire); }
+inline void host_store_relaxed(uint32_t& r, uint32_t v) { SystemWord(r).store(v, cuda::memory_order_relaxed); }
+inline void host_store_release(uint32_t& r, uint32_t v) { SystemWord(r).store(v, cuda::memory_order_release); }
+__device__ __forceinline__ uint32_t ld_sys_u32(const uint32_t* p) { return __ldcv(p); }
+#endif
 
 constexpr uint32_t kWant = 3, kPoison = 0xf4f4f4f4u;
 struct Bell {
@@ -27,12 +43,12 @@ struct Bell {
 __global__ void consume(Bell* bell, const uint32_t* seq) {
     bk::doorbell_store_release(&bell->started, 1);
     const bool matched = bk::doorbell_spin(&bell->flag, *seq, &bell->abort, 1);
-    if (matched) bell->observed = __ldcv(&bell->payload);
+    if (matched) bell->observed = ld_sys_u32(&bell->payload);
     bell->matched = matched;
 }
 
 __global__ void read_payload(Bell* bell) {
-    bell->observed = __ldcv(&bell->payload);
+    bell->observed = ld_sys_u32(&bell->payload);
 }
 
 cudaError_t poll_stream(cudaStream_t stream, Clock::duration timeout) {
@@ -46,9 +62,9 @@ cudaError_t poll_stream(cudaStream_t stream, Clock::duration timeout) {
 }
 
 void release_waiters(Bell& bell) {
-    SystemWord(bell.abort).store(1, cuda::memory_order_release);
+    host_store_release(bell.abort, 1);
     // The legacy wait only observes the flag.
-    SystemWord(bell.flag).store(kWant, cuda::memory_order_release);
+    host_store_release(bell.flag, kWant);
 }
 
 class Watchdog {
@@ -119,7 +135,7 @@ void drain(Bell& bell, cudaStream_t stream, const char* what) {
 void wait_for_consumer(Bell& bell, cudaStream_t stream) {
     const auto deadline = Clock::now() + 60s;
     do {
-        if (SystemWord(bell.started).load(cuda::memory_order_acquire)) return;
+        if (host_load_acquire(bell.started)) return;
         std::this_thread::yield();
     } while (Clock::now() < deadline);
     fail("published payload", "consumer did not start within 60 seconds", &bell, stream);
@@ -133,7 +149,7 @@ void passed(const char* what, Clock::time_point start) {
 
 void publish(Bell& bell, uint32_t payload) {
     bell.payload = payload;
-    SystemWord(bell.flag).store(kWant, cuda::memory_order_release);
+    host_store_release(bell.flag, kWant);
 }
 
 }  // namespace
@@ -159,10 +175,10 @@ int main() {
     watchdog.reset_bell();
     bk::doorbell_wait(&device->flag, seq, &device->abort, stream);
     const bool waiting = cudaStreamQuery(stream) == cudaErrorNotReady;
-    SystemWord(host->abort).store(1, cuda::memory_order_release);
+    host_store_release(host->abort, 1);
     drain(*host, stream, "abort a waiting stream");
-    if (SystemWord(host->flag).load(cuda::memory_order_relaxed) != 0 ||
-        SystemWord(host->abort).load(cuda::memory_order_relaxed) != 1 || host->payload != kPoison ||
+    if (host_load_relaxed(host->flag) != 0 ||
+        host_load_relaxed(host->abort) != 1 || host->payload != kPoison ||
         host->started != 0 || host->matched != kPoison || host->observed != kPoison)
         fail("abort a waiting stream", "unexpected bell state", host, stream);
     std::printf("  abortable wait: immediate not-ready observed: %s (diagnostic only)\n", waiting ? "yes" : "no");
@@ -189,8 +205,8 @@ int main() {
     watchdog.set_case("pre-aborted stale flag");
     start = Clock::now();
     watchdog.reset_bell();
-    SystemWord(host->flag).store(kWant - 1, cuda::memory_order_relaxed);
-    SystemWord(host->abort).store(1, cuda::memory_order_release);
+    host_store_relaxed(host->flag, kWant - 1);
+    host_store_release(host->abort, 1);
     consume<<<1, 1, 0, stream>>>(device, seq);
     check(cudaGetLastError(), "launch pre-aborted consumer", host, stream);
     drain(*host, stream, "pre-aborted stale flag");

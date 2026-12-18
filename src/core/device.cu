@@ -76,8 +76,13 @@ bool device_summary(int ordinal, std::string& name, std::string& detail) {
         return false;
     }
     char buf[160];
+#if defined(BASALT_HIP)
+    std::snprintf(buf, sizeof(buf), "%s, %.1f GiB", p.gcnArchName,
+                  (double) p.totalGlobalMem / (1024.0 * 1024 * 1024));
+#else
     std::snprintf(buf, sizeof(buf), "compute capability %d.%d, %.1f GiB", p.major, p.minor,
                   (double) p.totalGlobalMem / (1024.0 * 1024 * 1024));
+#endif
     name = p.name;
     detail = buf;
     return true;
@@ -105,6 +110,10 @@ bool device_is_integrated(int ordinal) {
 
 DeviceRates device_rates(int ordinal) {
     DeviceRates r;
+#if defined(BASALT_HIP)
+    (void) ordinal;
+    return r;
+#else
     std::string bus;
     int sms = 0;
     if (!device_pci_bus_id(ordinal, bus) || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, ordinal) != cudaSuccess) {
@@ -135,6 +144,7 @@ DeviceRates device_rates(int ordinal) {
     }
     if (shut) shut();
     return r;
+#endif
 }
 
 namespace {
@@ -288,6 +298,13 @@ DeviceInfo device_info(int ordinal) {
 
     // The binary holds code for one compute capability only; a card of another compute capability is refused here rather than failing
     // at its first kernel launch.
+#if defined(BASALT_HIP)
+    if (std::strncmp(p.gcnArchName, "gfx1201", 7) != 0) {
+        throw CudaError("device " + d.name + " reports HIP arch " + std::string(p.gcnArchName) +
+                            "; basalt HIP build needs gfx1201",
+                        -1);
+    }
+#else
     if (!cuda_cc_is_ours(d.cc_major, d.cc_minor)) {
         const std::string hint = cuda_cc_package_hint(d.cc_major, d.cc_minor, kCudaCC);
         if (!hint.empty()) throw CudaError("device " + d.name + " is " + hint, -1);
@@ -296,6 +313,7 @@ DeviceInfo device_info(int ordinal) {
                             cuda_cc_dotted(),
                         -1);
     }
+#endif
     return d;
 }
 
