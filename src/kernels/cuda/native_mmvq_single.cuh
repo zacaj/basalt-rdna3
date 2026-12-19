@@ -83,6 +83,7 @@ __device__ __forceinline__ float q5_q8_dot_impl(
     const int* __restrict__ vl, const int* __restrict__ vh, const int* __restrict__ u,
     const uint32_t scm, const half2& dm5,
     const float* __restrict__ d8) {
+    BASALT_FP_NOCONTRACT
     float sumf_d = 0.0f;
     float sumf_m = 0.0f;
 #pragma unroll
@@ -104,6 +105,7 @@ __device__ __forceinline__ float q5_q8_dot_impl(
 
 __device__ __forceinline__ float q5_q8_dot(const Q5KBlock* __restrict__ bq5,
                                           const Q81Block* __restrict__ bq8, int iqs) {
+    BASALT_FP_NOCONTRACT
     int vl[2];
     int vh[2];
     int u[4];
@@ -188,6 +190,7 @@ __global__ void native_q5_k_mmvq_kernel(const Q5KBlock* __restrict__ w,
 // int16_t, unlike the naturally 4-byte aligned activation codes.
 __device__ __forceinline__ float q2_q8_dot(const Q20Block* __restrict__ w,
                                           const Q81Block* __restrict__ x, int iqs) {
+    BASALT_FP_NOCONTRACT
     const float d2 = w->d;
     const int16_t* qs = reinterpret_cast<const int16_t*>(w->qs) + iqs * 4;
     const Q81Block* chunk = x + iqs;
@@ -262,6 +265,7 @@ __device__ __forceinline__ float q3_q8_dot_impl(int vl, int vh, const int* __res
                                               const uint8_t* __restrict__ scales,
                                               int scale_offset, float d3,
                                               const float* __restrict__ d8) {
+    BASALT_FP_NOCONTRACT
     float sumf = 0.0f;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -283,6 +287,7 @@ __device__ __forceinline__ float q3_q8_dot_impl(int vl, int vh, const int* __res
 
 __device__ __forceinline__ float q3_q8_dot(const Q3KBlock* __restrict__ w,
                                           const Q81Block* __restrict__ x, int iqs) {
+    BASALT_FP_NOCONTRACT
     const int bq8_offset = 4 * (iqs / 8);
     const int scale_offset = iqs - iqs % 8 + (iqs % 8) / 4;
     const float d = w->d;
@@ -362,6 +367,7 @@ __device__ __forceinline__ int2 iq4_table_lookup(int q4) {
 // then multiplies the two half scales and integer sum in the original order.
 __device__ __forceinline__ float iq4_xs_q8_dot(const IQ4XSBlock* __restrict__ w,
                                               const Q81Block* __restrict__ x, int iqs) {
+    BASALT_FP_NOCONTRACT
     int sumi = 0;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -424,6 +430,7 @@ __device__ __forceinline__ float q4_q8_dot_impl(
     const int* __restrict__ v, const int* __restrict__ u,
     const uint32_t scm, const half2& dm4,
     const float* __restrict__ d8) {
+    BASALT_FP_NOCONTRACT
     float sumf_d = 0.0f;
     float sumf_m = 0.0f;
 #pragma unroll
@@ -441,6 +448,7 @@ __device__ __forceinline__ float q4_q8_dot_impl(
 
 __device__ __forceinline__ float q4_q8_dot(const Q4KBlock* __restrict__ bq4,
                                           const Q81Block* __restrict__ bq8, int iqs) {
+    BASALT_FP_NOCONTRACT
     int v[2];
     int u[4];
     float d8[2];

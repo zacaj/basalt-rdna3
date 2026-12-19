@@ -22,6 +22,8 @@
 // `#elif defined(__HIP_DEVICE_COMPILE__)` branch with this: the kernel traps (the GPU fault report names it) instead of silently being empty.
 // If a body is ported to AMD, replace the trap by the port (or add `|| defined(__HIP_DEVICE_COMPILE__)` to the guard).
 #define BASALT_HIP_BODY_UNPORTED() __builtin_trap()
+// clang HIP fuses multiply-adds per instantiation; a function that has to give the same bits whichever kernel inlines it opts out of fusion.
+#define BASALT_FP_NOCONTRACT _Pragma("clang fp contract(off)")
 
 // Types
 using cudaError_t = hipError_t;

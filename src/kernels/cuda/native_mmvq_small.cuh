@@ -47,6 +47,7 @@ namespace {
 // as the pinned CUDA dot does; a signed-integer code substitution would differ.
 __device__ __forceinline__ float small_q8_dot(const Q40Block* __restrict__ w,
                                              const Q81Block* __restrict__ x, int iqs) {
+    BASALT_FP_NOCONTRACT
     int sumi = 0;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
@@ -63,6 +64,7 @@ __device__ __forceinline__ float small_q8_dot(const Q40Block* __restrict__ w,
 
 __device__ __forceinline__ float small_q8_dot(const Q50Block* __restrict__ w,
                                              const Q81Block* __restrict__ x, int iqs) {
+    BASALT_FP_NOCONTRACT
     int sumi = 0;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
@@ -88,6 +90,7 @@ __device__ __forceinline__ float small_q8_dot(const Q50Block* __restrict__ w,
 
 __device__ __forceinline__ float small_q8_dot(const Q80Block* __restrict__ w,
                                              const Q81Block* __restrict__ x, int iqs) {
+    BASALT_FP_NOCONTRACT
     int sumi = 0;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
@@ -112,11 +115,13 @@ template<bool Stream> __device__ __forceinline__ int q80_word(const int8_t* qs, 
     }
 }
 template<bool Stream> __device__ __forceinline__ float q80_scale(const Q80Block* b) {
+    BASALT_FP_NOCONTRACT
     if constexpr (Stream) return __half2float(__ldcs(&b->d));
     else return b->d;
 }
 template<bool Stream> __device__ __forceinline__ float small_q8_dot_s(const Q80Block* __restrict__ w,
                                                                     const Q81Block* __restrict__ x, int iqs) {
+    BASALT_FP_NOCONTRACT
     int sumi = 0;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
@@ -131,6 +136,7 @@ template<bool Stream> __device__ __forceinline__ float small_q8_dot_s(const Q80B
 
 __device__ __forceinline__ float small_q8_dot(const IQ4NLBlock* __restrict__ w,
                                              const Q81Block* __restrict__ x, int iqs) {
+    BASALT_FP_NOCONTRACT
     const int* q8 = reinterpret_cast<const int*>(x->qs) + iqs;
     int sumi = 0;
 #pragma unroll
