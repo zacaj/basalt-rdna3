@@ -446,6 +446,8 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
         __syncthreads();                                        // the item is done with every buffer; misc[1]
         w = misc[1];
     }
+#elif defined(__HIP_DEVICE_COMPILE__)
+    BASALT_HIP_BODY_UNPORTED();   // no AMD port of this body: trap rather than be an empty kernel
 #endif
 }
 }  // namespace

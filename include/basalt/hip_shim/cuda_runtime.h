@@ -17,6 +17,12 @@
 #include <cstdlib>
 #include <type_traits>
 
+// Device code behind `#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= N` compiles to NOTHING under HIP (clang defines no __CUDA_ARCH__), so a
+// kernel whose whole body is guarded that way launches, does nothing and leaves its outputs untouched without any error.  Such guards get an
+// `#elif defined(__HIP_DEVICE_COMPILE__)` branch with this: the kernel traps (the GPU fault report names it) instead of silently being empty.
+// If a body is ported to AMD, replace the trap by the port (or add `|| defined(__HIP_DEVICE_COMPILE__)` to the guard).
+#define BASALT_HIP_BODY_UNPORTED() __builtin_trap()
+
 // Types
 using cudaError_t = hipError_t;
 using cudaStream_t = hipStream_t;

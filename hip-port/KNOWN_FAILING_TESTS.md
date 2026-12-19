@@ -114,3 +114,15 @@ routed through `ptx_compat.cuh`; the two `--wrap` tests wrap `hip*` symbols unde
   Gated on HIP.
 - `moe_fp4_tma_test`: `cuTensorMapEncodeTiled is unavailable` (TMA).  Gated on HIP.
 - `prefill_fused_moe_test`: **fixed**: the kernel body in `moe_fused.cu` was behind `__CUDA_ARCH__ >= 800`, which HIP never defines, so it compiled empty and the output stayed 0xff (NaN) while `available()` still said true.  The guard now also accepts `__HIP_DEVICE_COMPILE__`; fused matches MMQ (rel RMS 3e-5).  Other files with the same guard (`grep -rl "__CUDA_ARCH__ >= 800" src`) were not checked.
+
+## Silent-empty kernels (2026-12-18)
+
+clang defines no `__CUDA_ARCH__` under HIP, so a body behind `#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= N` compiled to nothing and
+the kernel launched, did nothing and raised no error (this is what made `prefill_fused_moe_test` return NaN).  Every such guard that wraps a
+kernel body (15 sites in the `native_mmvq_*`, `iq_kernels_mma`, `dense_*`, `mid_chain`, `moe_fused_iq_*` files, plus the `dense_tc_*` /
+`qsa_mid` wrappers) now has an `#elif defined(__HIP_DEVICE_COMPILE__)` branch with `BASALT_HIP_BODY_UNPORTED()` (`__builtin_trap()`,
+defined in `hip_shim/cuda_runtime.h`), so launching one aborts and the GPU fault report names the kernel.  Not touched: guards around
+helper definitions (a HIP caller fails to compile), one-line hints (`cp_async_commit/wait`, prefetch, `griddepcontrol`), and guards that
+already have an `#else` or a HIP branch.  A full `ctest -j1` run with this in place: 271 of 340 pass, 69 fail; the failures are not
+triaged except that the six `q80_vhead` / `q6k_head` / `q5k_head` / `q80_proxy` / `i8p_head` / `mmvf_multi` parity tests fail the same
+way with and without the trap (they run the unported wide-mma kernels and were failing silently before).  List: `ctest --rerun-failed`.
