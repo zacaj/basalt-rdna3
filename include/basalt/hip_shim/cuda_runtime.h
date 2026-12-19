@@ -359,12 +359,32 @@ __device__ __forceinline__ unsigned long long _basalt_match_any_sync(MaskT mask,
 #define __fsqrt_rn(x) __builtin_sqrtf(x)
 
 // runtime names HIP has under a hip prefix
-#ifndef cudaMemcpy2DAsync
-#define cudaMemcpy2DAsync hipMemcpy2DAsync
-#endif
-#ifndef cudaMemcpy2D
-#define cudaMemcpy2D hipMemcpy2D
-#endif
+// hipMemcpy2D / hipMemcpy2DAsync refuse (hipErrorInvalidValue) a pitched copy whose rows span several of a virtual-memory range's separate
+// mappings (hipMemCreate / hipMemMap: ElasticArray, the KV arenas): a snapshot of a 576-row, 96 KiB-pitch KV array failed that way, while
+// the same bytes copy fine as 1D rows.  So a rejected pitched copy is redone one row at a time; a copy the runtime accepts is unchanged.
+inline hipError_t basalt_memcpy2d_rows(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height,
+                                       hipMemcpyKind kind, hipStream_t stream, bool is_async) {
+    for (size_t r = 0; r < height; ++r) {
+        void* d = static_cast<char*>(dst) + r * dpitch;
+        const void* sp = static_cast<const char*>(src) + r * spitch;
+        const hipError_t e = is_async ? hipMemcpyAsync(d, sp, width, kind, stream) : hipMemcpy(d, sp, width, kind);
+        if (e != hipSuccess) return e;
+    }
+    return hipSuccess;
+}
+inline hipError_t cudaMemcpy2D(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height, hipMemcpyKind kind) {
+    const hipError_t e = hipMemcpy2D(dst, dpitch, src, spitch, width, height, kind);
+    if (e != hipErrorInvalidValue || width == 0 || height == 0 || width > dpitch || width > spitch) return e;
+    (void) hipGetLastError();
+    return basalt_memcpy2d_rows(dst, dpitch, src, spitch, width, height, kind, nullptr, false);
+}
+inline hipError_t cudaMemcpy2DAsync(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height,
+                                    hipMemcpyKind kind, hipStream_t stream = nullptr) {
+    const hipError_t e = hipMemcpy2DAsync(dst, dpitch, src, spitch, width, height, kind, stream);
+    if (e != hipErrorInvalidValue || width == 0 || height == 0 || width > dpitch || width > spitch) return e;
+    (void) hipGetLastError();
+    return basalt_memcpy2d_rows(dst, dpitch, src, spitch, width, height, kind, stream, true);
+}
 #ifndef cudaMemset2DAsync
 #define cudaMemset2DAsync hipMemset2DAsync
 #endif

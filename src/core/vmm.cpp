@@ -6,7 +6,10 @@
 #if defined(BASALT_HIP)
 #include <hip/hip_runtime.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <thread>
 #include <vector>
 
 namespace basalt::core::vmm {
@@ -17,6 +20,7 @@ namespace {
 // always matches on the first entry.
 struct HandleGroup {
     std::vector<hipMemGenericAllocationHandle_t> parts;
+    size_t piece = 0;   // the bytes of each part (what a release adds to the wipe backlog)
 };
 
 int current_device() {
@@ -26,6 +30,36 @@ int current_device() {
         dev = 0;
     }
     return dev;
+}
+
+// ROCm releases a page's memory asynchronously: after hipMemRelease returns, the driver still wipes the freed pages in the background, and a
+// hipMemCreate that is handed some of them before that is done (the next KV grow after a shrink, the next page a reservoir creates) can have
+// the wipe land on top of what its owner has already written.  Standalone repro, no basalt code: kernel writes into two adjacent ranges and
+// the first one released: 8-11 of 200 cycles zeroed 0.6-2 MiB of the OTHER range (0 when the pages were not released), 145 of 200 cycles
+// lost parts of a memset when each cycle's pages were freed and re-created; with a long enough pause after the release, 0.  How long
+// depends on how much was freed: 0.5 ms for 8 MiB, 20 ms for 128 MiB, ~50 ms for 256 MiB, ~100 ms or more for 512 MiB (about 5 GB/s, with a
+// rare tail), so a release adds bytes / kWipeBytesPerSec to a "wipe done" deadline (assuming 2 GB/s, 2.5x the measured) and a create waits for
+// it.  Nothing waits when nothing was released recently.  See hip-port/KNOWN_FAILING_TESTS.md.
+std::atomic<int64_t> g_wipe_done_ns{0};
+constexpr double kWipeNsPerByte = 0.5;           // 2 GB/s
+constexpr int64_t kWipeBaseNs = 10'000'000;      // and 10 ms of slack per release
+
+int64_t steady_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+hipError_t release_page(hipMemGenericAllocationHandle_t h, size_t bytes) {
+    const hipError_t r = hipMemRelease(h);
+    const int64_t now = steady_ns(), add = kWipeBaseNs + static_cast<int64_t>(static_cast<double>(bytes) * kWipeNsPerByte);
+    int64_t done = g_wipe_done_ns.load(std::memory_order_relaxed);
+    while (!g_wipe_done_ns.compare_exchange_weak(done, std::max(done, now) + add, std::memory_order_acq_rel)) {}
+    return r;
+}
+
+hipError_t create_page(hipMemGenericAllocationHandle_t* h, size_t bytes, const hipMemAllocationProp* prop, unsigned long long flags) {
+    const int64_t wait = g_wipe_done_ns.load(std::memory_order_acquire) - steady_ns();
+    if (wait > 0) std::this_thread::sleep_for(std::chrono::nanoseconds(wait));
+    return hipMemCreate(h, bytes, prop, flags);
 }
 
 hipMemAllocationProp device_prop(int dev) {
@@ -128,19 +162,20 @@ unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
     const std::vector<hipMemAccessDesc> access = device_access_descs(dev);
 
     auto* grp = new HandleGroup();
+    grp->piece = static_cast<size_t>(piece);
     grp->parts.reserve(n_parts);
     const auto rollback = [&]() {
         for (size_t j = 0; j < grp->parts.size(); ++j) {
             if (hipMemUnmap(va + static_cast<uint64_t>(j) * piece, static_cast<size_t>(piece)) != hipSuccess)
                 (void) hipGetLastError();
-            if (hipMemRelease(grp->parts[j]) != hipSuccess) (void) hipGetLastError();
+            if (release_page(grp->parts[j], static_cast<size_t>(piece)) != hipSuccess) (void) hipGetLastError();
         }
         delete grp;
     };
     for (size_t i = 0; i < n_parts; ++i) {
         uint8_t* const at = va + static_cast<uint64_t>(i) * piece;
         hipMemGenericAllocationHandle_t h = nullptr;
-        if (const hipError_t r = hipMemCreate(&h, static_cast<size_t>(piece), &prop, 0); r != hipSuccess) {
+        if (const hipError_t r = create_page(&h, static_cast<size_t>(piece), &prop, 0); r != hipSuccess) {
             if (out_of_memory) *out_of_memory = (r == hipErrorOutOfMemory || r == hipErrorMemoryAllocation);
             (void) hipGetLastError();
             rollback();
@@ -148,14 +183,14 @@ unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
         }
         if (hipMemMap(at, static_cast<size_t>(piece), 0, h, 0) != hipSuccess) {
             (void) hipGetLastError();
-            if (hipMemRelease(h) != hipSuccess) (void) hipGetLastError();
+            if (release_page(h, static_cast<size_t>(piece)) != hipSuccess) (void) hipGetLastError();
             rollback();
             return 0;
         }
         if (hipMemSetAccess(at, static_cast<size_t>(piece), access.data(), access.size()) != hipSuccess) {
             (void) hipGetLastError();
             if (hipMemUnmap(at, static_cast<size_t>(piece)) != hipSuccess) (void) hipGetLastError();
-            if (hipMemRelease(h) != hipSuccess) (void) hipGetLastError();
+            if (release_page(h, static_cast<size_t>(piece)) != hipSuccess) (void) hipGetLastError();
             rollback();
             return 0;
         }
@@ -179,7 +214,7 @@ bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle) {
             (void) hipGetLastError();
             ok = false;
         }
-        if (hipMemRelease(grp->parts[i]) != hipSuccess) {
+        if (release_page(grp->parts[i], piece) != hipSuccess) {
             (void) hipGetLastError();
             ok = false;
         }
@@ -197,14 +232,15 @@ unsigned long long create(uint64_t bytes, bool* out_of_memory) {
     const size_t n_parts = static_cast<size_t>(bytes / piece);
     const hipMemAllocationProp prop = device_prop(current_device());
     auto* grp = new HandleGroup();
+    grp->piece = static_cast<size_t>(piece);
     grp->parts.reserve(n_parts);
     for (size_t i = 0; i < n_parts; ++i) {
         hipMemGenericAllocationHandle_t h = nullptr;
-        if (const hipError_t r = hipMemCreate(&h, static_cast<size_t>(piece), &prop, 0); r != hipSuccess) {
+        if (const hipError_t r = create_page(&h, static_cast<size_t>(piece), &prop, 0); r != hipSuccess) {
             (void) hipGetLastError();
             if (out_of_memory != nullptr && r == hipErrorOutOfMemory) *out_of_memory = true;
             for (hipMemGenericAllocationHandle_t prev : grp->parts) {
-                if (hipMemRelease(prev) != hipSuccess) (void) hipGetLastError();
+                if (release_page(prev, static_cast<size_t>(piece)) != hipSuccess) (void) hipGetLastError();
             }
             delete grp;
             return 0;
@@ -261,7 +297,7 @@ bool release(unsigned long long handle) {
     HandleGroup* grp = ull_to_group(handle);
     bool ok = true;
     for (hipMemGenericAllocationHandle_t h : grp->parts) {
-        if (hipMemRelease(h) != hipSuccess) {
+        if (release_page(h, grp->piece) != hipSuccess) {
             (void) hipGetLastError();
             ok = false;
         }
