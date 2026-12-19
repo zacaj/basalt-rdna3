@@ -307,7 +307,8 @@ __global__ void __launch_bounds__(32) dense_tc_l2_kernel(const uint8_t* __restri
     pdl_launch_dependents();
     pdl_wait();
 #elif defined(__HIP_DEVICE_COMPILE__)
-    BASALT_HIP_BODY_UNPORTED();   // no AMD port of this body: trap rather than be an empty kernel
+    // No AMD prefetch to port and none needed: this kernel is only an L2 warm-up hint that decode launches whatever the device, so on HIP it
+    // is meant to do nothing (a trap here aborted every decode; the other empty-on-HIP kernel bodies trap on purpose).
 #endif
 }
 
