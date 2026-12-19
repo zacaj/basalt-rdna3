@@ -217,17 +217,26 @@ if(BUILD_TESTING)
     tests/models/qwen4exp/kernels/dec_moe_parity_window.cpp)
   target_include_directories(dec_moe_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(dec_moe_parity PRIVATE model_qwen4exp_kernels artifact ggml_quants ${_gpu_runtime_target})
+  # NVFP4 and MXFP8 experts: not supported on RDNA3 (the K-quant variants below are)
+  if(NOT BASALT_BACKEND STREQUAL "HIP")
   basalt_gpu_test(NAME dec_moe_parity_nvfp4 COMMAND dec_moe_parity --nvfp4)   # synthetic experts: no GGUF needed
   basalt_gpu_test(NAME dec_moe_parity_a3b COMMAND dec_moe_parity --a3b)   # the same at Qwen4-35B-A3B's widths, peer kernel included
   basalt_gpu_test(NAME dec_moe_parity_a3b_mxfp8 COMMAND dec_moe_parity --a3b-mxfp8)   # MXFP8 experts at Qwen4-35B-A3B's widths, peer kernel included
+  endif()
   basalt_gpu_test(NAME dec_moe_parity_kq COMMAND dec_moe_parity --kq)   # synthetic K-quant and i-quant experts at the real geometry
+  # drives the TMA expert copy ("dec_moe_vram: the TMA path is not built for this device"): no TMA on AMD
+  if(NOT BASALT_BACKEND STREQUAL "HIP")
   basalt_gpu_test(NAME dec_moe_parity_a3b_kq COMMAND dec_moe_parity --a3b-kq)   # the K-quant pairs of the Unsloth Qwen4-35B-A3B files, CUDA0's tail
+  endif()
   # the peer window kernel's tensor-core experts (the f16 rows CUDA0 publishes) bitwise vs the main card's tile call
+  # the peer card's window kernel takes more than gfx11's 64 KiB of shared memory ("moe tile smem: invalid argument")
+  if(NOT BASALT_BACKEND STREQUAL "HIP")
   add_executable(dec_moe_peer_tile_parity tests/models/qwen4exp/kernels/dec_moe_peer_tile_parity.cpp)
   target_include_directories(dec_moe_peer_tile_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(dec_moe_peer_tile_parity PRIVATE model_qwen4exp_kernels kernels kernels_cpu ${_gpu_runtime_target})
   basalt_gpu_test(NAME dec_moe_peer_tile_parity COMMAND dec_moe_peer_tile_parity)
   set_tests_properties(dec_moe_peer_tile_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  endif()
   endif()
   # native expert pairs on synthetic ggml-quantized weights at 2560/640: GPU and CPU experts against the float
   # reference, GPU dequantizers against to_float.

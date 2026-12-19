@@ -363,11 +363,14 @@ target_link_libraries(mmvq_multi_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME mmvq_multi_parity COMMAND mmvq_multi_parity)
 # native_mmvq's MXFP8 and BF16 tensor-core rows and MMQ's MXFP8 products against exact host sums, the columns bitwise
 # alone and batched (synthetic, GPU, no model; --bench adds decode GB/s and prompt TFLOPS)
+# MXFP8 (type 46) matrices: trapped under HIP
+if(NOT BASALT_BACKEND STREQUAL "HIP")
 add_executable(mmvq_mx_parity tests/kernels/mmvq_mx_parity.cu)
 target_include_directories(mmvq_mx_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(mmvq_mx_parity PRIVATE kernels mmq ${_gpu_runtime_target})
 basalt_gpu_test(NAME mmvq_mx_parity COMMAND mmvq_mx_parity)
 set_tests_properties(mmvq_mx_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
 # native_mmvq wide exact MMA path (ncols > 8) for Q8_0, Q6_K, Q5_K, Q4_K: bitwise vs T single-column calls,
 # position/width invariance, CUDA Graph capture, and L2-cold microbench (--bench)
 add_executable(mmvq_wide_parity tests/kernels/mmvq_wide_parity.cpp)
@@ -507,12 +510,17 @@ target_link_libraries(hc_fp8_mix_parity PRIVATE model_qwen4exp_kernels ${_gpu_ru
 basalt_gpu_test(NAME hc_fp8_mix_parity COMMAND hc_fp8_mix_parity)
 # the 2048-wide hc read (hc_fp8_mix.cu, its engine library) against a CPU reference, width invariance bitwise (GPU,
 # synthetic, no model; --bench adds timings)
+# Blackwell fp8 hyper-connection path (inline PTX): trapped under HIP
+if(NOT BASALT_BACKEND STREQUAL "HIP")
 add_executable(hc_fp8_mix_ref_parity tests/models/qwen4exp/kernels/hc_fp8_mix_ref_parity.cu)
 set_target_properties(hc_fp8_mix_ref_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(hc_fp8_mix_ref_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(hc_fp8_mix_ref_parity PRIVATE model_qwen4exp_hc_fp8_mix $<LINK_ONLY:kernels> ${_gpu_runtime_target})
 basalt_gpu_test(NAME hc_fp8_mix_ref_parity COMMAND hc_fp8_mix_ref_parity)
 set_tests_properties(hc_fp8_mix_ref_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
+# tensor mode (tp_sync.cuh PTX: system-scope atomics and fences) is not ported to HIP
+if(NOT BASALT_BACKEND STREQUAL "HIP")
 # tensor mode's two-card all-reduces (decode FP32, prompt reduce-scatter + all-gather) against the CPU over every link
 # the pair has, plus a stress run (GPU, two cards, synthetic; --bench adds timings)
 add_executable(tp_allreduce_parity tests/models/qwen4exp/kernels/tp_allreduce_parity.cu)
@@ -521,14 +529,18 @@ target_include_directories(tp_allreduce_parity PRIVATE ${_gpu_include_directorie
 target_link_libraries(tp_allreduce_parity PRIVATE kernels model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME tp_allreduce_parity COMMAND tp_allreduce_parity)
 set_tests_properties(tp_allreduce_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+endif()
 add_executable(mid_chain_parity tests/models/qwen4exp/kernels/mid_chain_parity.cpp
     tests/models/qwen4exp/kernels/mid_chain_parity_a3b_bench.cpp)
 target_include_directories(mid_chain_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(mid_chain_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME mid_chain_parity COMMAND mid_chain_parity 20)
 set_tests_properties(mid_chain_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+# needs 101 KB of shared memory a block (Blackwell); RDNA3 has 64 KB
+if(NOT BASALT_BACKEND STREQUAL "HIP")
 basalt_gpu_test(NAME mid_chain_parity_a3b COMMAND mid_chain_parity --a3b-parity)
 set_tests_properties(mid_chain_parity_a3b PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+endif()
 # mid_chain with one SM held (mid_chain_parity --hold), built with a short wait bound: below it the launch waits for the
 # release and is bitwise, past it the waits give up through the abort word instead of trapping
 add_executable(mid_chain_hold tests/models/qwen4exp/kernels/mid_chain_parity.cpp
@@ -651,12 +663,15 @@ endif()
 # The red-control of the compute-sanitizer tail check: it plants a one-byte over-read past a 17-byte allocation, so a
 # sanitizer run that cannot see the over-read is caught before a green parity run is believed.  The plain run reads
 # inside the allocation and must stay clean.  tools/run_sanitizer.sh runs both under `--padding 65536`.
+# the NVIDIA compute-sanitizer over-read control (device printf, red.global): not applicable under HIP
+if(NOT BASALT_BACKEND STREQUAL "HIP")
 add_executable(red_control tests/kernels/red_control.cu)
 target_include_directories(red_control PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels)
 # `warnings` carries the project's warning policy, which under -DWERROR=ON turns a CUDA warning into an error.
 target_link_libraries(red_control PRIVATE warnings ${_gpu_runtime_target})
 basalt_gpu_test(NAME red_control COMMAND red_control)
 set_tests_properties(red_control PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+endif()
 
 add_executable(bf16_gemv_parity tests/kernels/bf16_gemv_parity.cpp)
 target_include_directories(bf16_gemv_parity PRIVATE ${_gpu_include_directories})
@@ -840,11 +855,14 @@ target_include_directories(s2_expert_grouped_parity PRIVATE ${_gpu_include_direc
 target_link_libraries(s2_expert_grouped_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME s2_expert_grouped_parity COMMAND s2_expert_grouped_parity --selftest)
 # The MTP draft layer's shared-weight kernels give a row in a several-row pass its bits alone (GPU, synthetic).
+# CUDA conditional graph nodes: not in HIP
+if(NOT BASALT_BACKEND STREQUAL "HIP")
 add_executable(mtp_rows_parity tests/models/qwen4exp/kernels/mtp_rows_parity.cpp)
 target_include_directories(mtp_rows_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(mtp_rows_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME mtp_rows_parity COMMAND mtp_rows_parity)
 set_tests_properties(mtp_rows_parity PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 endif()
 # Mistral 5 Nano's routed experts at decode, L2-cold: the time a layer and the outputs' hash (synthetic, GPU, no model)
 add_executable(m5_expert_bench tests/kernels/m5_expert_bench.cu)

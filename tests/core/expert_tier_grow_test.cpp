@@ -26,6 +26,10 @@ using namespace basalt;
 #if defined(BASALT_TEST_BULK_SYNC_FAILURE)
 // Report a failed completion after the real sync drains the work, without poisoning the CUDA context for the retry.
 static std::atomic_bool fail_bulk_sync = false;
+#if defined(__HIP_PLATFORM_AMD__)   // the shim renames the call to hipStreamSynchronize, and --wrap works on that symbol
+#define __real_cudaStreamSynchronize __real_hipStreamSynchronize
+#define __wrap_cudaStreamSynchronize __wrap_hipStreamSynchronize
+#endif
 extern "C" cudaError_t __real_cudaStreamSynchronize(cudaStream_t stream);
 extern "C" cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t stream) {
     const cudaError_t result = __real_cudaStreamSynchronize(stream);

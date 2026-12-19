@@ -206,10 +206,13 @@ target_include_directories(prefill_fp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/includ
 target_link_libraries(prefill_fp8 PUBLIC core ${_gpu_runtime_target})
 if(BUILD_TESTING)
   # the quantizer and product against CPU references, rows bitwise at any chunk length; --bench for TFLOP/s
+  # Blackwell FP8 GEMM: trapped under HIP
+  if(NOT BASALT_BACKEND STREQUAL "HIP")
   add_executable(fp8_gemm_test tests/kernels/fp8_gemm_test.cpp)
   target_link_libraries(fp8_gemm_test PRIVATE prefill_fp8 ${_gpu_runtime_target})
   basalt_gpu_test(NAME fp8_gemm_test COMMAND fp8_gemm_test)
   set_tests_properties(fp8_gemm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  endif()
   # the producers that round their rows to E4M3 for an F8 output projection: bitwise quantize's
   add_executable(e4m3_producers_test tests/kernels/e4m3_producers_test.cpp)
   target_link_libraries(e4m3_producers_test PRIVATE prefill_fp8 prefill_i8 kernels ${_gpu_runtime_target})
@@ -253,6 +256,8 @@ target_link_libraries(prefill_mxfp8 PUBLIC core ${_gpu_runtime_target})
 # MMQ's MXFP8 products run on this GEMM
 target_link_libraries(mmq PUBLIC prefill_mxfp8)
 if(BUILD_TESTING)
+  # Blackwell mxf8f6f4 MMA: trapped under HIP
+  if(NOT BASALT_BACKEND STREQUAL "HIP")
   add_executable(moe_mxfp8_test tests/kernels/moe_mxfp8_test.cpp)
   target_link_libraries(moe_mxfp8_test PRIVATE prefill_mxfp8 ${_gpu_runtime_target})
   basalt_gpu_test(NAME moe_mxfp8_test COMMAND moe_mxfp8_test)
@@ -261,6 +266,7 @@ if(BUILD_TESTING)
   target_link_libraries(mx8_dense_test PRIVATE prefill_mxfp8 ${_gpu_runtime_target})
   basalt_gpu_test(NAME mx8_dense_test COMMAND mx8_dense_test)
   set_tests_properties(mx8_dense_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  endif()
   add_executable(qwen4_mx8_prefill_parity tests/kernels/qwen4_mx8_prefill_parity.cpp)
   target_link_libraries(qwen4_mx8_prefill_parity PRIVATE prefill_mxfp8 ${_gpu_runtime_target})
   basalt_gpu_test(NAME qwen4_mx8_prefill_parity COMMAND qwen4_mx8_prefill_parity)

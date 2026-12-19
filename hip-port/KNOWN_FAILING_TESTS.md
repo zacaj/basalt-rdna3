@@ -1,0 +1,108 @@
+# HIP / RDNA3 - test status
+
+State of the C++ test targets on the HIP build (`./build.sh`, gfx1100 / 7900 XT), as of the rebase onto upstream `e43be87c4`
+(2026-12-18).  The whole tree builds (`./build.sh` exits 0).  GPU tests need the card: run them under the lock,
+e.g. `llm sh 15 -- ctest -R <name> --timeout 300` from `build-hip/`.
+
+## Known failing (investigated)
+
+| test | status | priority |
+|---|---|---|
+| `gqa_window_parity` | one check fails: int8 window attention is not bitwise the fp16 path on the decoded cache | low |
+| `window_gemm_parity` | fails after the first F8 shape (see below) | medium |
+| `dec_moe_parity_kq` | no longer hangs (10 s); real mismatches, see below | medium (covers the dec_moe type pairs) |
+
+### `gqa_window_parity`: "int8: bitwise the fp16 path on the decoded cache: NO (14 of 14 windows differ)"
+
+Low priority; known failing.  Everything else in the test passes (accuracy, width invariance, segments, `pos_dev` graphs).
+
+- The check is sensible: the int8 kernel decodes `(float)code * scale` to half in shared memory, the test builds its "decoded
+  cache" the same way on the host, and after staging both instantiations run the same MMA softmax code, so the outputs are
+  expected bit-identical.
+- The mismatch is tiny: 8 of 768 (row, head) pairs differ (always the same 8: r0h18 r5h8 r7h4 r7h10 r8h7 r12h10 r28h7 r30h21,
+  query data dependent, not position or cache dependent), each in about half of the 256 dims, which is one of the kernel's two
+  dim-half warps (`dh = warp & 1`).  Differences are ~1e-4 absolute.
+- Both paths are equally accurate against the double reference on those pairs (e.g. 2.3e-4 vs 2.3e-4), so neither is "the wrong one".
+- Each path is deterministic against itself (no race).
+- Not FMA contraction: rebuilding `gqa_attn.cu` with `-ffp-contract=off` changes nothing.  Not chunking: `n_chunks` and the tile
+  count do not depend on the instantiation.
+- Guess (untested): the emulated m16n8k16 MMA (`hip_wmma`) compiles differently in the int8 and fp16 instances.
+- Next step if it matters: debug build dumping the row max, the sum and the P tile of one differing pair from both instances.
+- Reproduce: `llm sh 4 -- ./gqa_window_parity` in `build-hip/`.  Rebuilding one object by hand: take its command from
+  `ninja -t commands gqa_window_parity`, and relink with the last two lines of that output (plain `ninja` recompiles it).
+
+### `window_gemm_parity`
+
+NVFP4 cases are skipped on HIP (`#if defined(__HIP_PLATFORM_AMD__)` in `main`; NVFP4 packs are not supported on RDNA3).  After the first
+F8 shape the next launch fails with "window gemm: invalid argument".  Likely cause (inferred from the numbers, not confirmed):
+F8 with `K % 512 == 0` and few tiles picks the 8-warp sliced kernel, and `SlicedCfg<8,1,8,1>` (a 64-row window) needs 73,728 B
+of shared memory against gfx11's 65,536 B.  If so, F8 windows over 32 rows cannot launch on this card, in the product as well as
+the test.  Capping the test's window (`R`) at 32 segfaults instead (cause not found); capping the F8 warps at 4 in `f8_warps` on HIP
+would fix the launch but changes the numerics, so it needs a decision.
+
+### `dec_moe_parity_kq`
+
+**The hang is fixed.**  `dm_experts_any` (dec_moe_experts.cuh) was a real function call in the HIP build; `dm_test_kernel` then never
+finished (waves cycling through the item loops, 148 B/lane of scratch for the call's stack, 248 VGPRs; any `printf` in the kernel
+changed the codegen and made it finish, which is how to tell).  `__forceinline__` on it fixes it.  Only `dm_test_kernel` and the peer
+card's kernel call `dm_experts_any`; the single-card path calls `dm_experts<TG, TD>`, which was never affected.  Root cause inside the
+call-ABI codegen (flat-addressed `DmShared&`, barriers in the callee) not pinned down.
+
+With the hang gone the test runs in ~10 s: 912 checks bitwise equal, and these differ:
+- **peer math** (the persistent kernel against the grouped reference) differed, by about 1 ulp (max rel 2e-7) in 10-50 % of the
+  columns, for the layers whose down type is 7 (Q5_1): layers 0, 11, 12, 13 (`12/7`, `22/7`, `18/7`, `21/7`), and only for the entries
+  of a group's tail chunk of exactly 2 (the `n == 2` branch of `dm_down_item`: groups of 2, and the last 2 of the group of 8).
+  **Cause: FP contraction.**  The reference `native_down_multi_kernel` and `dm_down_item` both call `row_dot_multi<TD, 2, true>`, but the
+  reference with a compile-time `KC` (unrolled) and the persistent kernel with the looped form, and clang (`-ffp-contract=fast` is
+  its HIP default) fuses the multiply-adds differently in the two (valid roundings, so only the "same bits whichever kernel runs"
+  contract breaks).  **Fixed (2026-12-18):** `-ffp-contract=off` on `iq_kernels.cu` and the nine translation units that compile
+  `dec_moe_prelude.cuh` (`CMakeLists.txt`, `BASALT_HIP_NO_CONTRACT_SOURCES`, added in the deferred HIP retag step).  All of them are needed:
+  with only `iq_kernels.cu` and `dec_moe.cu` changed, the fused-VRAM stages went from 3 mismatches to 44.  Speed: no measurable cost.
+  Whole tree with `-ffp-contract=off` against stock, served through `serve.server` with `configs/basalt-qwen4-35b-a3b-iq3_xxs.json`
+  (spec 4), `bench.py` prompts, 4 alternating rounds x 3 timed samples each: code 177.2 vs 176.7 tok/s (B/A 0.997), prose 121.9 vs
+  121.4 tok/s (0.996); run-to-run sd is 4-7 tok/s, so the 0.4 % gap is noise.  (A one-sample shakedown showed -9 %, also noise.)
+  Peer math went from 11 mismatches to 1.
+- **one whole output row differs** (peer math layer 7 `18/6`: 2560 of 99840; `fused VRAM` / `VRAM kind 2 / 3` at layer 13 `T=3 (20 groups)`:
+  2560 of 64000; which layers and Ts hit it depends on the random groups the test draws).  Not garbage: every column of one
+  entry's row is off by 1e-5..6e-4 relative.  **Cause found:** that entry's *gate/up* values differ by about 1 ulp from the reference
+  (about half of its 640 gate and up values, e.g. gate[0] `13.6243896` vs `13.6243887`), which flips one q8_1 rounding in the hidden
+  vector and shifts the whole down projection.  The reference runs `native_gu2_kernel<18, 18, 80>` for this layer (two rows a
+  warp, explicit `__fmaf_rn(d, f, acc)`), while `dm_test_kernel` runs the test's `gu2 = false` path, `row_dot_multi`, whose
+  `s[c] += S::apply(...)` (`apply` returns `d * sumi`) matches the explicit fma only when the compiler fuses it.  On NVIDIA nvcc's
+  contraction makes them bit-identical, which is what the "gu2 rows: the same bits" comments rely on; under the HIP default
+  (`-ffp-contract=fast`) they matched here too (layer 7 was bit-exact in the stock build), and `-ffp-contract=off` un-fuses
+  `row_dot_multi` and breaks that match in rare entries.  **Fixed (2026-12-18):** the `Split` types whose `apply` is `d * sumi` (IQ2_XXS/XS/S, types 18, 19, 21, 23, IQ4_NL, MXFP4,
+  Q2_0) now spell out `apply_df(w, x, iqs, d, f)` (the same pair as `Fmt2<TY>` in `gu2.cuh`) and `row_dot_multi`, the down
+  kernel and `dec_moe_share` accumulate through `split_acc<S>` (`__fmaf_rn(d, f, acc)`), so those rows no longer depend on
+  compiler fusion and equal the gu2 kernels' bits.  Types without `apply_acc` (Q5_1 and the K-quants) still rely on the
+  compiler; the `-ffp-contract=off` flag stays for them (without it, with the pinning, the Q5_1 peer-math/fused-VRAM mismatches
+  return: 912 equal).  Result with both: `dec_moe_parity --kq` 931 equal, 168 differ, all of them tail/combine below.
+- **tail / combine** (`tail T=1|3|8`, `combine, no wait | own wait | own wait (landing late)`) differ on all 14 layers, Q8_0/Q8_0
+  included (about 40-60 % of the output columns), with `detail: out=1015 seen=6 (want 6) tags_not_restored=0`.  **Not contraction**
+  (168 mismatches with or without `-ffp-contract=off`).  The `combine, gate inside (...)` variants, every `glue ...` stage and the
+  `VRAM kind 2 / 3` stages are bit-exact.  The tail tests mix CPU-computed experts ("route T=1 (3 cpu, 0 peer)") that land through
+  host-visible memory with tags; a host-memory visibility or ordering difference on HIP is a guess, not tested.
+- The `--a3b-kq` variant is not built on HIP: it drives the TMA expert copy ("the TMA path is not built for this device").
+
+## Skipped by the test itself (exit 77, "device not covered")
+
+`dense_tc_parity`, `mid_chain_parity`, `mid_chain_hold`, `mid_chain_hold_abort`: the fused kernels need more shared memory than
+gfx11 has, so the tests skip and the unfused kernels run.
+
+## Not built on HIP (not applicable to RDNA3; the registration is wrapped in `if(NOT BASALT_BACKEND STREQUAL "HIP")`)
+
+| test | why |
+|---|---|
+| `host_registration_test` | CUDA driver VMM API (`cuMemGetAccess`) |
+| `mtp_rows_parity` | CUDA conditional graph nodes |
+| `red_control` | the NVIDIA compute-sanitizer over-read control |
+| `fp8_gemm_test`, `moe_mxfp8_test`, `hc_fp8_mix_ref_parity`, `mmvq_mx_parity` | Blackwell FP8 / MXFP8 paths (trapped on AMD) |
+| `dec_moe_parity_nvfp4`, `dec_moe_parity_a3b`, `dec_moe_parity_a3b_mxfp8` | NVFP4 / MXFP8 experts |
+| `dec_moe_parity_a3b_kq` | drives the TMA expert copy: no TMA on AMD |
+| `dec_moe_peer_tile_parity` | the peer card's window kernel asks for more than 64 KiB of shared memory ("moe tile smem: invalid argument") |
+| `mid_chain_parity_a3b` | needs 101 KB of shared memory a block |
+
+## Passing after the rebase
+
+`gdn_chunk_parity`, `expert_tier_grow_test`, `conversation_transfer_test`, `prefill_cancel_stream_sync_test`.  The first needed `cp.async`
+routed through `ptx_compat.cuh`; the two `--wrap` tests wrap `hip*` symbols under HIP because the shim renames the calls.
