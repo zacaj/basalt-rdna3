@@ -2,6 +2,9 @@
 // mmvq_kernel) and the decode-once Split that applies a weight part to every column.
 #pragma once
 
+#include <type_traits>
+#include <utility>
+
 #include "iq_kernels_vecdot.cuh"
 
 #include "basalt/kernels/iq_kernels.hpp"
@@ -138,6 +141,34 @@ __global__ void __launch_bounds__(128) mmvq_kernel(const uint8_t* __restrict__ w
 // step and the same float expression).  `apply(load(...))` does the dot's integer and float operations in the same
 // order on the same values, so a column of the kernels below is BITWISE equal to the same column of mmvq_kernel /
 // native_gu_kernel / native_down_kernel (iq_multi_parity checks it).
+// The scale product d and the integer sum f of an apply that returns d * f, apart.  gu2.cuh's Fmt2<TY>::apply gives the same pair
+// and its rows accumulate __fmaf_rn(d, f, acc); split_acc does the same for `acc += apply(...)`, so what a row dot sums does not depend on
+// whether the compiler happens to fuse the product into the add in a given instantiation (it did not in all of them: the unrolled and
+// looped row_dot_multi differed by an ulp on HIP, and the gu2 kernels' bits are the reference).  Types without apply_acc keep the plain add.
+#define BASALT_SPLIT_APPLY_FROM_DF \
+    __device__ static float apply(const W& r, const block_q8_1* __restrict__ x, int iqs) { \
+        float d, f; \
+        apply_df(r, x, iqs, d, f); \
+        return d * f; \
+    } \
+    __device__ static float apply_acc(const W& r, const block_q8_1* __restrict__ x, int iqs, float acc) { \
+        float d, f; \
+        apply_df(r, x, iqs, d, f); \
+        return __fmaf_rn(d, f, acc); \
+    }
+
+template<class S, class = void> struct SplitHasAcc : std::false_type {};
+template<class S>
+struct SplitHasAcc<S, std::void_t<decltype(S::apply_acc(std::declval<const typename S::W&>(), (const block_q8_1*) nullptr, 0, 0.0f))>>
+    : std::true_type {};
+
+/// acc + S::apply(w, x, iqs), as one fused add where the type spells out its scale product and integer sum.
+template<class S>
+__device__ __forceinline__ float split_acc(float acc, const typename S::W& w, const block_q8_1* __restrict__ x, int iqs) {
+    if constexpr (SplitHasAcc<S>::value) return S::apply_acc(w, x, iqs, acc);
+    else return acc + S::apply(w, x, iqs);
+}
+
 template<int TY> struct Split;
 // Formats with a Split below take the decode-once kernels; the others the
 // per-entry ones, which call Fmt<TY>::dot per column (the launchers test kSplit at compile time, so the multi kernels
@@ -170,28 +201,30 @@ template<> struct Split<16> {   // IQ2_XXS
         r.dw = __half2float(bq2->d);
         return r;
     }
-    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+    __device__ static void apply_df(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs, float& d, float& f) {
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j) sumi = ggml_cuda_dp4a(r.g[j], get_int_b4(bq8_1[iqs / 2].qs, j), sumi);
         sumi = sumi * r.ls / 8;
-        const float d = r.dw * __low2float(bq8_1[iqs / 2].ds);
-        return d * sumi;
+        d = r.dw * __low2float(bq8_1[iqs / 2].ds);
+        f = (float) sumi;
     }
+    BASALT_SPLIT_APPLY_FROM_DF
 };
 // IQ2_XS and IQ2_S share the apply: two half sums, two 4-bit scales
 struct SplitLs2 {
     struct W { int g[8]; int ls0, ls1; float dw; };
-    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+    __device__ static void apply_df(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs, float& d, float& f) {
         int sumi0 = 0, sumi1 = 0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) sumi0 = ggml_cuda_dp4a(r.g[j], get_int_b4(bq8_1[iqs / 2].qs, j), sumi0);
 #pragma unroll
         for (int j = 4; j < 8; ++j) sumi1 = ggml_cuda_dp4a(r.g[j], get_int_b4(bq8_1[iqs / 2].qs, j), sumi1);
         const int sumi = (sumi0 * r.ls0 + sumi1 * r.ls1 + (sumi0 + sumi1) / 2) / 4;
-        const float d = r.dw * __low2float(bq8_1[iqs / 2].ds);
-        return d * sumi;
+        d = r.dw * __low2float(bq8_1[iqs / 2].ds);
+        f = (float) sumi;
     }
+    BASALT_SPLIT_APPLY_FROM_DF
 };
 template<> inline constexpr bool kSplit<17> = true;
 template<> struct Split<17> : SplitLs2 {   // IQ2_XS
@@ -271,14 +304,15 @@ template<> struct Split<18> {   // IQ3_XXS
         r.dw = __half2float(bq3->d);
         return r;
     }
-    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+    __device__ static void apply_df(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs, float& d, float& f) {
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j) sumi = ggml_cuda_dp4a(r.g[j], get_int_b4(bq8_1[iqs / 2].qs, j), sumi);
         sumi = (r.ls * sumi + sumi / 2) / 2;
-        const float d = r.dw * __low2float(bq8_1[iqs / 2].ds);
-        return d * sumi;
+        d = r.dw * __low2float(bq8_1[iqs / 2].ds);
+        f = (float) sumi;
     }
+    BASALT_SPLIT_APPLY_FROM_DF
 };
 template<> inline constexpr bool kSplit<21> = true;
 template<> struct Split<21> {   // IQ3_S
@@ -304,14 +338,15 @@ template<> struct Split<21> {   // IQ3_S
         r.dw = __half2float(bq3->d);
         return r;
     }
-    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+    __device__ static void apply_df(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs, float& d, float& f) {
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j) sumi = ggml_cuda_dp4a(r.g[j], get_int_b4(bq8_1[iqs / 2].qs, j), sumi);
         sumi *= r.ls;
-        const float d = r.dw * __low2float(bq8_1[iqs / 2].ds);
-        return d * sumi;
+        d = r.dw * __low2float(bq8_1[iqs / 2].ds);
+        f = (float) sumi;
     }
+    BASALT_SPLIT_APPLY_FROM_DF
 };
 template<> inline constexpr bool kSplit<29> = true;
 template<> struct Split<29> {   // IQ1_M
@@ -382,7 +417,7 @@ template<> struct Split<19> {   // IQ1_S
         r.dw = __half2float(bq1->d);
         return r;
     }
-    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+    __device__ static void apply_df(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs, float& d, float& f) {
         int sumi = 0, sumy = 0;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
@@ -394,8 +429,10 @@ template<> struct Split<19> {   // IQ1_S
             sumy = ggml_cuda_dp4a(u1, 0x01010101, sumy);
         }
         const float d1q = r.dw * r.ls;
-        return d1q * __low2float(bq8_1[iqs].ds) * ((float) sumi + r.delta * (float) sumy);
+        d = __fmul_rn(d1q, __low2float(bq8_1[iqs].ds));   // the two products, then the sum as one fused add (gu2.cuh Fmt2<19>)
+        f = __fmaf_rn(r.delta, (float) sumy, (float) sumi);
     }
+    BASALT_SPLIT_APPLY_FROM_DF
 };
 template<> inline constexpr bool kSplit<20> = true;
 template<> struct Split<20> {   // IQ4_NL
@@ -409,7 +446,7 @@ template<> struct Split<20> {   // IQ4_NL
         r.dw = __half2float(bq4->d);
         return r;
     }
-    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+    __device__ static void apply_df(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs, float& d, float& f) {
         const int* q8 = (const int*) bq8_1->qs + iqs;
         int sumi = 0;
 #pragma unroll
@@ -417,9 +454,10 @@ template<> struct Split<20> {   // IQ4_NL
             sumi = ggml_cuda_dp4a(r.v[l].x, q8[l + 0], sumi);
             sumi = ggml_cuda_dp4a(r.v[l].y, q8[l + 4], sumi);
         }
-        const float d = r.dw * __low2float(bq8_1->ds);
-        return d * sumi;
+        d = r.dw * __low2float(bq8_1->ds);
+        f = (float) sumi;
     }
+    BASALT_SPLIT_APPLY_FROM_DF
 };
 template<> inline constexpr bool kSplit<39> = true;
 template<> struct Split<39> {   // MXFP4
@@ -449,7 +487,7 @@ template<> struct Split<39> {   // MXFP4
         r.dw = mxfp4_scale(e);
         return r;
     }
-    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+    __device__ static void apply_df(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs, float& d, float& f) {
         const int* q8 = (const int*) bq8_1->qs + iqs;
         int sumi = 0;
 #pragma unroll
@@ -457,9 +495,10 @@ template<> struct Split<39> {   // MXFP4
             sumi = ggml_cuda_dp4a(r.v[l].x, q8[l + 0], sumi);
             sumi = ggml_cuda_dp4a(r.v[l].y, q8[l + 4], sumi);
         }
-        const float d = r.dw * __low2float(bq8_1->ds);
-        return d * sumi;
+        d = r.dw * __low2float(bq8_1->ds);
+        f = (float) sumi;
     }
+    BASALT_SPLIT_APPLY_FROM_DF
 };
 template<> inline constexpr bool kSplit<23> = true;
 template<> struct Split<23> {   // IQ4_XS
@@ -474,7 +513,7 @@ template<> struct Split<23> {   // IQ4_XS
         r.dw = __half2float(bq4->d);
         return r;
     }
-    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+    __device__ static void apply_df(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs, float& d, float& f) {
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -484,9 +523,10 @@ template<> struct Split<23> {   // IQ4_XS
             sumi = ggml_cuda_dp4a(r.v[j].y, u1, sumi);
         }
         sumi *= r.ls - 32;
-        const float d = r.dw * __low2float(bq8_1[iqs / 4].ds);
-        return d * sumi;
+        d = r.dw * __low2float(bq8_1[iqs / 4].ds);
+        f = (float) sumi;
     }
+    BASALT_SPLIT_APPLY_FROM_DF
 };
 template<> inline constexpr bool kSplit<42> = true;
 template<> struct Split<42> {   // Q2_0
@@ -507,7 +547,7 @@ template<> struct Split<42> {   // Q2_0
         }
         return r;
     }
-    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+    __device__ static void apply_df(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs, float& d, float& f) {
         const block_q8_1* bq8_1_chunk = bq8_1 + iqs;
         int sumi = 0;
 #pragma unroll
@@ -518,8 +558,10 @@ template<> struct Split<42> {   // Q2_0
             sumi = ggml_cuda_dp4a(v, r.qy[j], sumi);
         }
         const float d8 = __low2float(bq8_1_chunk->ds);
-        return r.d2 * d8 * sumi;
+        d = r.d2 * d8;
+        f = (float) sumi;
     }
+    BASALT_SPLIT_APPLY_FROM_DF
 };
 
 // The UD-Q4_K_XL expert formats.  `load` reads the weight side of vec_dot_*_q8_1 (the quantized words, the unpacked

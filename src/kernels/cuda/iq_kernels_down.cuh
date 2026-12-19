@@ -291,7 +291,7 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
             const typename S::W w = S::load(row, kbx, iqs);
 #pragma unroll
             for (int c = 0; c < NC; ++c)
-                if (EXACT_N || c < n) a[i][c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
+                if (EXACT_N || c < n) a[i][c] = split_acc<S>(a[i][c], w, x + off[c] + kbx * (F::qk / 32), iqs);
         };
         if constexpr (KC > 0) {
 #pragma unroll

@@ -242,7 +242,7 @@ __device__ __forceinline__ void rows_dot_multi(const uint8_t* const (&rows)[NR],
                 for (int r = 0; r < NR; ++r)
 #pragma unroll
                     for (int c = 0; c < NC; ++c)
-                        if (EXACT_N || c < n) s[r][c] += S::apply(w[it][r], x + off[c] + kbx * (F::qk / 32), iqs);
+                        if (EXACT_N || c < n) s[r][c] = split_acc<S>(s[r][c], w[it][r], x + off[c] + kbx * (F::qk / 32), iqs);
             }
         }
     } else
@@ -255,7 +255,7 @@ __device__ __forceinline__ void rows_dot_multi(const uint8_t* const (&rows)[NR],
         for (int r = 0; r < NR; ++r)
 #pragma unroll
             for (int c = 0; c < NC; ++c)
-                if (EXACT_N || c < n) s[r][c] += S::apply(w[r], x + off[c] + kbx * (F::qk / 32), iqs);
+                if (EXACT_N || c < n) s[r][c] = split_acc<S>(s[r][c], w[r], x + off[c] + kbx * (F::qk / 32), iqs);
     }
 #pragma unroll
     for (int r = 0; r < NR; ++r)
