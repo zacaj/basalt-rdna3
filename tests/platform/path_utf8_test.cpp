@@ -146,7 +146,10 @@ int seam_cases() {
     check(have_cwd, "absolute_path of the current directory");
     if (have_cwd && basalt::platform::set_working_dir(dir) == 0) {
         std::string here;
-        check(basalt::platform::absolute_path(".", here) && slashes(here) == slashes(dir),
+        // absolute_path resolves symlinks (on an atomic distro /home is /var/home), so the directory is compared in its resolved form too
+        std::error_code ec;
+        const std::string resolved = std::filesystem::weakly_canonical(std::filesystem::path(dir), ec).string();
+        check(basalt::platform::absolute_path(".", here) && (slashes(here) == slashes(dir) || (!ec && slashes(here) == slashes(resolved))),
               "set_working_dir took the UTF-8 path");
         const std::string base = tail(file);
         check(read_file(base, bytes), "a path relative to it opens");
