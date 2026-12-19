@@ -41,7 +41,7 @@ __device__ __forceinline__ void row_dot_multi(const uint8_t* row, const block_q8
         const typename S::W w = S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
-            if (EXACT_N || c < n) s[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
+            if (EXACT_N || c < n) s[c] = split_acc<S>(s[c], w, x + off[c] + kbx * (F::qk / 32), iqs);
     };
     if constexpr (KC > 0) {
 #pragma unroll
@@ -69,7 +69,7 @@ __device__ __forceinline__ void row_dot_40_sub8(const uint8_t* row, const block_
         const typename S::W w = PRE ? pw[i] : S::load(row, kbx, iqs);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
-            if (EXACT_N || c < n) s[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
+            if (EXACT_N || c < n) s[c] = split_acc<S>(s[c], w, x + off[c] + kbx * (F::qk / 32), iqs);
     }
     {
         const int k = t + 16, kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
@@ -78,7 +78,7 @@ __device__ __forceinline__ void row_dot_40_sub8(const uint8_t* row, const block_
         for (int c = 0; c < NC; ++c) {
             if (EXACT_N || c < n) {
                 float s16 = 0.0f;
-                s16 += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
+                s16 = split_acc<S>(s16, w, x + off[c] + kbx * (F::qk / 32), iqs);
                 s[c] = __fadd_rn(s[c], s16);
             }
         }
@@ -91,7 +91,7 @@ __device__ __forceinline__ void row_dot_40_sub8(const uint8_t* row, const block_
         const typename S::W w = PRE ? pw[3] : S::load(row, kbx, iqs);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
-            if (EXACT_N || c < n) s8[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
+            if (EXACT_N || c < n) s8[c] = split_acc<S>(s8[c], w, x + off[c] + kbx * (F::qk / 32), iqs);
     }
     {
         const int k = t + 24, kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
@@ -100,7 +100,7 @@ __device__ __forceinline__ void row_dot_40_sub8(const uint8_t* row, const block_
         for (int c = 0; c < NC; ++c) {
             if (EXACT_N || c < n) {
                 float s24 = 0.0f;
-                s24 += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
+                s24 = split_acc<S>(s24, w, x + off[c] + kbx * (F::qk / 32), iqs);
                 s[c] = __fadd_rn(s[c], __fadd_rn(s8[c], s24));
             }
         }
@@ -128,7 +128,7 @@ __device__ __forceinline__ void row_dot_20_sub16(const uint8_t* row, const block
         const typename S::W w = S::load(row, kbx, iqs);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
-            if (EXACT_N || c < n) s[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
+            if (EXACT_N || c < n) s[c] = split_acc<S>(s[c], w, x + off[c] + kbx * (F::qk / 32), iqs);
     }
     float s16[NC];
 #pragma unroll
@@ -138,7 +138,7 @@ __device__ __forceinline__ void row_dot_20_sub16(const uint8_t* row, const block
         const typename S::W w = S::load(row, kbx, iqs);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
-            if (EXACT_N || c < n) s16[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
+            if (EXACT_N || c < n) s16[c] = split_acc<S>(s16[c], w, x + off[c] + kbx * (F::qk / 32), iqs);
     }
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
@@ -358,8 +358,8 @@ __global__ void __launch_bounds__(256) native_gu_rows2_kernel(const unsigned lon
                 const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
                 const typename S::W w0 = S::template load<false>(wr0, kbx, iqs, nullptr);
                 const typename S::W w1 = S::template load<false>(wr1, kbx, iqs, nullptr);
-                s0 += S::apply(w0, x + kbx * (F::qk / 32), iqs);
-                s1 += S::apply(w1, x + kbx * (F::qk / 32), iqs);
+                s0 = split_acc<S>(s0, w0, x + kbx * (F::qk / 32), iqs);
+                s1 = split_acc<S>(s1, w1, x + kbx * (F::qk / 32), iqs);
             }
             float s2[2] = { warp_sum(s0), warp_sum(s1) };
             tail_scale<TG>(s2, sc);
