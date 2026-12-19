@@ -193,3 +193,14 @@ as one 1D copy per row.  `conversation_snapshot_test` and `prompt_split_state_te
 the resolved one).  `pdl_order` gated on HIP (it reads SASS with `cuobjdump`).  **Still failing: `kv_q4_parity`**: steps 1-4 pass, step 5
 (`kv_append_fp4_bf16 ... VRAM, host, staging`) takes a GPU "Memory access fault ... Page not present" on a plain heap address (`0x55db...`), i.e. a
 kernel is handed pageable host memory; that needs HMM/XNACK (or the test should register/map its host pool).  Not investigated further.
+
+## Full-suite status after the group A/D work (2026-12-18, second run): 279 of 320 pass, 41 fail, none new
+
+Group 1 of the remaining numeric mismatches, looked at but not fixed: `mmvq_multi_parity`, `iq_multi_parity`, `shared_expert_parity`, `q5k_head_parity`,
+`q6k_head_parity`, `mmvf_multi_parity`, `q80_proxy_parity`, `native_expert_parity_glm5next`.  An experiment with `-ffp-contract=off` on every
+`native_mmvq*.cu` (and `q5k_head.cu`) fixed all of the Q4_K and Q6_K rows of `mmvq_multi_parity` (those were the T-dependent fusion difference again) and
+took its FAIL lines from 42 to 30 and `shared_expert_parity`'s from 3 to 2, but changed nothing in `iq_multi_parity` (112 FAIL lines either way; ref
+rel ~3e-5, so only the bits differ), the two head tests, `mmvf_multi`, `q80_proxy` or `glm5next`.  Not committed: the decode matmul speed cost of
+the flag on these kernels was not measured.  What still fails there is therefore not (only) contraction: Q8_0 at T>=4, Q6_K "short", IQ4_XS at T>=2 and
+the Q8_0 one-column edge cases of `mmvq_multi_parity` need a look at which kernel each column count selects (`native_mmvq.cu` `native_mmvq`,
+`native_mmvq_wide`, the tiled Q6_K launch), and the head/proxy tests run the wide-mma kernels that are `__CUDA_ARCH__`-guarded (now trapping).
