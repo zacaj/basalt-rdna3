@@ -189,4 +189,7 @@ Not fixed at the source: report to ROCm / amdgpu (the kernel should make a new a
 (a KV snapshot save, `conversation_snapshot_test` "save a layer"; 576 rows at a 96 KiB pitch).  The shim's wrappers redo a rejected pitched copy
 as one 1D copy per row.  `conversation_snapshot_test` and `prompt_split_state_test` pass now.
 
-**Still open from group D:** `kv_q4_parity` (memory access fault), `path_utf8_test`, and `pdl_order` (needs the NVIDIA tool `cuobjdump`: gate it).
+**Group D, the rest (2026-12-18):** `path_utf8_test` fixed (an atomic distro's `/home` is `/var/home`; the test compared an unresolved path with
+the resolved one).  `pdl_order` gated on HIP (it reads SASS with `cuobjdump`).  **Still failing: `kv_q4_parity`**: steps 1-4 pass, step 5
+(`kv_append_fp4_bf16 ... VRAM, host, staging`) takes a GPU "Memory access fault ... Page not present" on a plain heap address (`0x55db...`), i.e. a
+kernel is handed pageable host memory; that needs HMM/XNACK (or the test should register/map its host pool).  Not investigated further.
