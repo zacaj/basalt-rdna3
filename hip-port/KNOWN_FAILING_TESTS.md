@@ -126,3 +126,32 @@ helper definitions (a HIP caller fails to compile), one-line hints (`cp_async_co
 already have an `#else` or a HIP branch.  A full `ctest -j1` run with this in place: 271 of 340 pass, 69 fail; the failures are not
 triaged except that the six `q80_vhead` / `q6k_head` / `q5k_head` / `q80_proxy` / `i8p_head` / `mmvf_multi` parity tests fail the same
 way with and without the trap (they run the unported wide-mma kernels and were failing silently before).  List: `ctest --rerun-failed`.
+
+## Full-suite triage, 2026-12-18 (`ctest -j1`: 271 of 340 pass, 69 fail; classified from the failure messages only, none investigated yet)
+
+Grouped by what the output says.  "Gate" means the test is not applicable to RDNA3 and can be skipped/gated the way the earlier ones were.
+
+**A. Hardware feature RDNA3 lacks (candidates to gate):** `shared-memory opt-in failed` / `smem: invalid argument` (needs more than 64 KiB LDS):
+`gqa_attn_parity`, `gqa_far_parity`, `dense_kv_k8v5_parity`, `window_gemm_parity`, `q6k_vhead_5120_parity`, `q80_vhead_parity`,
+`qsa_dec_attn_parity`, `bf16_chunk_test`, `qwen4_mx8_prefill_parity`, `fp4_dense_tma_test`, `prefill_fp4_test`.  TMA / tensor map
+(`FP8 TMA descriptor`, `tensor map for`): `hc_fp8_mix_parity`, `fp8_a8_gemm_test`, `i8p_head_parity`, `i8_gemm_epilogue_test`.  Thread-block
+clusters: `gdn_seg_split_parity`, `dec_gdn_parity`, `gdn_head_split_parity`.  Self-declared unsupported: `hc_fused_parity` ("does not run on this
+device"), `qsa_prompt_attn_parity` ("refused the pools"), `batch_graph_memory_test` ("no graph is kept"), `exl3_gpu_parity` ("exl3 dequantizer:
+invalid argument"), `prefill_fused_iq_test` ("v1-covered pairs must stay supported when v2 is off").
+
+**B. Kernel aborts (GPU exception or memory fault; some may be the new `BASALT_HIP_BODY_UNPORTED` trap, which is the intended loud failure):**
+`qsa_prompt_union_parity`, `cls_encoder_parity`, `pool_encoder_parity`, `dense_ops_parity`, `peer_tile_parity`, `mmvq_wide_parity`,
+`q6k_vhead_parity`, `qsa_two_pass_parity`, `qsa_verify_attn_parity`, `prefill_fused_refusal_test`, `prefill_hc_up_mix_q_test`, `kv_q4_parity`
+(memory access fault: worth looking at first, it is not a trap), `qsa_seg_parity` (also "scores: 645 differ").
+
+**C. Numeric mismatches (the interesting ones; some are probably the same FP-contraction/accumulation-order class fixed for dec_moe):**
+`mmvq_multi_parity` (Q8_0 4x2048 1007 differ), `iq_multi_parity` (IQ2_XXS, 32 outputs differ, ref rel 3e-5), `shared_expert_parity` (975 of 2048),
+`mmvf_multi_parity`, `q5k_head_parity`, `q6k_head_parity`, `q80_proxy_parity`, `q80_screen_parity`, `qsa_scores_parity`, `qsa_dec_fused_parity`
+(4 k codes), `qsa_dec_fused_fp4_parity` + `_split` (720 windows), `qsa_front_parity`, `hc8_parity`, `dm_table_put_parity`, `silu_parity` (44 M of
+2^32 inputs), `e4m3_producers_test` (gdn_recurrence yq), `prefill_hc_up_mix_test`, `prefill_mmq_mxfp4_test`, `prefill_mmq_tiles_test`
+(`-nan`, "WRITES be[yond]"), `native_expert_parity_glm5next` (width invariance), `ple_win_parity`, `ple_key_rows_parity`, `gqa_window_parity` (known).
+
+**D. Host-side / CPU-only failures (no GPU kernel involved; suspicious for the rebase rather than RDNA3):** segfaults in
+`conversation_snapshot_test`, `prompt_split_state_test`, `expert_cache_segmented_test`, `expert_cache_seg_start_test`, `kv_arena_test`,
+`expert_tier_test`; `elastic_array_test` (`std::length_error`), `path_utf8_test`, `pdl_order` (python exception).  These are the first thing to
+check: they should behave the same on any backend.
