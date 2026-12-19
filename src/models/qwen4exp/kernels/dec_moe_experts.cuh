@@ -260,8 +260,11 @@ __device__ __forceinline__ bool dm_formats_built(const NativeExpertLayout& L) {
 
 // dm_experts for the layer's formats, whichever built combination they are: the gate/up phase of its gate/up formats,
 // then the down phase of its down format.
+// forceinline: as a real function call, the HIP build of dm_test_kernel never finished (every wave kept cycling through the
+// item loops, 148 B/lane of scratch for the call's stack); inlined it completes and matches the grouped kernels bit for bit.
+// Only the test kernel and the peer card's kernel call this; the single-card path calls dm_experts<TG, TD>.
 template<bool Q2 = false>
-__device__ void dm_experts_any(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate, float* up,
+__device__ __forceinline__ void dm_experts_any(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate, float* up,
                                float* out, unsigned int* done, int b, int nb, bool gu2 = false,
                                const DmWatch* watch = nullptr) {
     if (!dm_formats_built(L)) return;

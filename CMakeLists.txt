@@ -245,12 +245,34 @@ if(BASALT_BACKEND STREQUAL "HIP")
       if(_type MATCHES "^(STATIC_LIBRARY|EXECUTABLE|OBJECT_LIBRARY|SHARED_LIBRARY|MODULE_LIBRARY)$")
         get_target_property(_srcs ${_t} SOURCES)
         foreach(_s IN LISTS _srcs)
-          if(_s MATCHES "\\.cu$")
+          if(_s MATCHES "\\.cu$" OR _s IN_LIST BASALT_HIP_CLANG_SOURCES)
             set_property(SOURCE ${_s} TARGET_DIRECTORY ${_t} PROPERTY LANGUAGE HIP)
+          endif()
+          if(_s IN_LIST BASALT_HIP_NO_CONTRACT_SOURCES)
+            set_property(SOURCE ${_s} TARGET_DIRECTORY ${_t} APPEND PROPERTY COMPILE_OPTIONS "-ffp-contract=off")
           endif()
         endforeach()
       endif()
     endforeach()
   endfunction()
+  # host-side test sources that include the fp8/bf16 headers, which ROCm only supports in clang (not g++)
+  set(BASALT_HIP_CLANG_SOURCES tests/kernels/window_gemm_parity.cpp)
+  # The grouped expert kernels and the persistent decode MoE kernel run the same row_dot_multi, the former with a compile-time K
+  # (unrolled) and the latter looped; clang's HIP default -ffp-contract=fast fuses their multiply-adds differently (about 1 ulp, Q5_1 down
+  # at 2-entry chunks) and breaks the "same bits whichever kernel runs" contract the parity tests check.  No measurable decode cost
+  # (hip-port/KNOWN_FAILING_TESTS.md); the IQ Split types pin their own fma (split_acc), the flag covers the rest.  APPEND, in the deferred step: COMPILE_OPTIONS is one property and a later set replaces it.
+  # Every translation unit that compiles the persistent kernel's code (dec_moe_prelude.cuh) has to agree with iq_kernels.cu, or the
+  # paths disagree again (the VRAM/fused stages did with only dec_moe.cu changed).
+  set(BASALT_HIP_NO_CONTRACT_SOURCES
+      src/kernels/cuda/iq_kernels.cu
+      src/models/qwen4exp/kernels/dec_moe.cu
+      src/models/qwen4exp/kernels/dec_moe_vram.cu
+      src/models/qwen4exp/kernels/pk_moe.cu
+      src/models/qwen4exp/kernels/dec_moe_peer_q0_m0.cu
+      src/models/qwen4exp/kernels/dec_moe_peer_q0_m1.cu
+      src/models/qwen4exp/kernels/dec_moe_peer_q1_m0.cu
+      src/models/qwen4exp/kernels/dec_moe_peer_q1_m1.cu
+      src/models/qwen4exp/kernels/dec_moe_peer_t_m0.cu
+      src/models/qwen4exp/kernels/dec_moe_peer_t_m1.cu)
   cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL _basalt_hip_retag)
 endif()

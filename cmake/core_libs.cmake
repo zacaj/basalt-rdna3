@@ -243,11 +243,14 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME peer_reassign_test COMMAND peer_reassign_test)
   set_tests_properties(peer_reassign_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
+  # CUDA driver VMM API (cuMemGetAccess): no HIP equivalent to test
+  if(NOT BASALT_BACKEND STREQUAL "HIP")
   add_executable(host_registration_test tests/core/host_registration_test.cpp)
   target_link_libraries(host_registration_test PRIVATE tiers)
   basalt_embed_manifest(host_registration_test)
   basalt_gpu_test(NAME host_registration_test COMMAND host_registration_test)
   set_tests_properties(host_registration_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  endif()
 endif()
 if(BASALT_MODEL_QWEN4EXP)
 # the learned expert profile (--expert-profile-save): its order and file format (CPU only)
@@ -315,9 +318,15 @@ if(BUILD_TESTING)
   if(NOT WIN32)
     add_executable(conversation_transfer_test tests/core/conversation_validation_test.cpp)
     target_compile_definitions(conversation_transfer_test PRIVATE CONVERSATION_TEST_TRANSFERS)
-    target_link_options(conversation_transfer_test PRIVATE
-      -Wl,--wrap=cudaMemcpy -Wl,--wrap=cudaMemcpyAsync -Wl,--wrap=cudaStreamSynchronize
-      -Wl,--wrap=cudaDeviceSynchronize -Wl,--wrap=cudaGetLastError)
+    if(BASALT_BACKEND STREQUAL "HIP")   # the shim renames each call to its hip* function, which is the symbol --wrap sees
+      target_link_options(conversation_transfer_test PRIVATE
+        -Wl,--wrap=hipMemcpy -Wl,--wrap=hipMemcpyAsync -Wl,--wrap=hipStreamSynchronize
+        -Wl,--wrap=hipDeviceSynchronize -Wl,--wrap=hipGetLastError)
+    else()
+      target_link_options(conversation_transfer_test PRIVATE
+        -Wl,--wrap=cudaMemcpy -Wl,--wrap=cudaMemcpyAsync -Wl,--wrap=cudaStreamSynchronize
+        -Wl,--wrap=cudaDeviceSynchronize -Wl,--wrap=cudaGetLastError)
+    endif()
     target_link_libraries(conversation_transfer_test PRIVATE model_qwen4exp_engine)
     basalt_cpu_test(NAME conversation_transfer_test COMMAND conversation_transfer_test)
     set_tests_properties(conversation_transfer_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)

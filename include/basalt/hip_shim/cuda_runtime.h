@@ -23,6 +23,17 @@ using cudaStream_t = hipStream_t;
 using cudaEvent_t = hipEvent_t;
 using cudaGraph_t = hipGraph_t;
 using cudaGraphExec_t = hipGraphExec_t;
+using cudaGraphNode_t = hipGraphNode_t;
+using cudaHostFn_t = hipHostFn_t;
+using cudaGraphNodeType = hipGraphNodeType;
+using cudaKernelNodeParams = hipKernelNodeParams;
+#define cudaGraphNodeTypeKernel hipGraphNodeTypeKernel
+#define cudaGraphNodeTypeEmpty hipGraphNodeTypeEmpty
+#define cudaGraphNodeGetType hipGraphNodeGetType
+#define cudaGraphKernelNodeGetParams hipGraphKernelNodeGetParams
+#ifndef CUDART_CB
+#define CUDART_CB   // the Windows calling convention of a host callback
+#endif
 using cudaDeviceProp = hipDeviceProp_t;
 using cudaFuncAttributes = hipFuncAttributes;
 using cudaPointerAttributes = hipPointerAttribute_t;
@@ -37,6 +48,7 @@ using cudaFunction_t = hipFunction_t;
 #define cudaErrorNotReady hipErrorNotReady
 #define cudaErrorInvalidDevice hipErrorInvalidDevice
 #define cudaErrorInvalidValue hipErrorInvalidValue
+#define cudaErrorUnknown hipErrorUnknown
 #define cudaErrorMemoryAllocation hipErrorMemoryAllocation
 #define cudaErrorPeerAccessAlreadyEnabled hipErrorPeerAccessAlreadyEnabled
 
@@ -57,12 +69,14 @@ using cudaFunction_t = hipFunction_t;
 #define cudaMemoryTypeHost hipMemoryTypeHost
 #define cudaStreamCaptureModeThreadLocal hipStreamCaptureModeThreadLocal
 #define cudaStreamCaptureModeRelaxed hipStreamCaptureModeRelaxed
+#define cudaStreamCaptureModeGlobal hipStreamCaptureModeGlobal
 #define cudaStreamCaptureStatusNone hipStreamCaptureStatusNone
 #define cudaFuncAttributeMaxDynamicSharedMemorySize hipFuncAttributeMaxDynamicSharedMemorySize
 
 // Device attributes
 #define cudaDevAttrComputeCapabilityMajor hipDeviceAttributeComputeCapabilityMajor
 #define cudaDevAttrMultiProcessorCount hipDeviceAttributeMultiprocessorCount
+#define cudaDevAttrMaxThreadsPerMultiProcessor hipDeviceAttributeMaxThreadsPerMultiProcessor
 #define cudaDevAttrMaxSharedMemoryPerMultiprocessor hipDeviceAttributeMaxSharedMemoryPerMultiprocessor
 #define cudaDevAttrGlobalMemoryBusWidth hipDeviceAttributeMemoryBusWidth
 #define cudaDevAttrMemoryClockRate hipDeviceAttributeMemoryClockRate
@@ -93,6 +107,7 @@ using cudaFunction_t = hipFunction_t;
 #define cudaMemcpy hipMemcpy
 #define cudaMemcpyAsync hipMemcpyAsync
 #define cudaMemcpyPeerAsync hipMemcpyPeerAsync
+#define cudaLaunchHostFunc hipLaunchHostFunc
 #define cudaMemcpyAttributes hipMemcpyAttributes
 #define cudaMemcpySrcAccessOrderStream hipMemcpySrcAccessOrderStream
 // CUDA 13's batched copy has no failure-index out-parameter; HIP's takes one

@@ -19,6 +19,13 @@ namespace {
 int copy_calls = 0, sync_calls = 0, fail_copy = 0, fail_sync = 0;
 size_t copied_bytes = 0;
 }
+#if defined(__HIP_PLATFORM_AMD__)   // the shim renames the runtime calls to hip*, so those are the symbols --wrap sees
+#define __wrap_cudaMemcpy __wrap_hipMemcpy
+#define __wrap_cudaMemcpyAsync __wrap_hipMemcpyAsync
+#define __wrap_cudaStreamSynchronize __wrap_hipStreamSynchronize
+#define __wrap_cudaDeviceSynchronize __wrap_hipDeviceSynchronize
+#define __wrap_cudaGetLastError __wrap_hipGetLastError
+#endif
 extern "C" cudaError_t __wrap_cudaMemcpy(void* dst, const void* src, size_t n, cudaMemcpyKind) {
     if (++copy_calls == fail_copy) return cudaErrorInvalidValue;
     copied_bytes += n;

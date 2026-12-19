@@ -49,7 +49,12 @@ float bf16f(uint16_t b) {
     std::memcpy(&f, &u, 4);
     return f;
 }
-uint16_t bf16_of(float v) { return __bfloat16_as_ushort(__float2bfloat16_rn(v)); }
+uint16_t bf16_of(float v) {
+    const __nv_bfloat16 b = __float2bfloat16_rn(v);
+    uint16_t u;
+    std::memcpy(&u, &b, sizeof u);   // the bits; __bfloat16_as_ushort is not declared for a host-compiled file under HIP
+    return u;
+}
 template <class T> T* up(const std::vector<T>& h) {
     T* d = nullptr;
     const size_t bytes = h.size() * sizeof(T);
@@ -831,10 +836,19 @@ int main(int argc, char** argv) {
         bench_call("Q8 gate 17408x5120", wg::Format::Q8, 17408, 5120, false);
         return 0;
     }
-    for (const Shape& sh : kShapes) parity(sh);
-    parity_swiglu(17408, 5120);
+    for (const Shape& sh : kShapes) {
+#if defined(__HIP_PLATFORM_AMD__)
+        if (sh.fmt == wg::Format::Nvfp4) continue;   // NVFP4 packs are not supported on RDNA3
+#endif
+        parity(sh);
+    }
+#if !defined(__HIP_PLATFORM_AMD__)
+    parity_swiglu(17408, 5120);   // NVFP4 gate/up
+#endif
     parity_multi();
-    parity_row_scales(8192, 5120);
+#if !defined(__HIP_PLATFORM_AMD__)
+    parity_row_scales(8192, 5120);   // NVFP4 row scales
+#endif
     parity_q8(5120, 5120);
     parity_drafter_rounding(6144, 2048, "drafter gate 6144x2048");
     parity_drafter_rounding(2048, 6144, "drafter down 2048x6144");
