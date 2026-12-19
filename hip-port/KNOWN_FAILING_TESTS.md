@@ -208,3 +208,11 @@ the Q8_0 one-column edge cases of `mmvq_multi_parity` need a look at which kerne
 **Speed of that `-ffp-contract=off` on the `native_mmvq*.cu` family + `q5k_head.cu` (2026-12-18, serve path, `basalt-qwen4-35b-a3b-iq3_xxs.json`, 4 alternating rounds x 3 timed runs per prompt):**
 code 179.8 -> 175.5 tok/s (B/A 0.976, sd ~6), prose 121.3 -> 120.0 (0.990, sd ~3).  About 1-2.5 %, borderline against the noise, for a gain that is
 test-only (Q4_K / Q6_K rows of `mmvq_multi_parity`), so it was not adopted; the remaining `mmvq_multi_parity` rows are not contraction anyway.
+
+**Fix for the T-dependent mismatch in the mmvq family (2026-12-18): `BASALT_FP_NOCONTRACT` (`#pragma clang fp contract(off)`, in `hip_shim/cuda_runtime.h`) at the top of
+the K-quant / small-format dot helpers (`q3/q4/q5/q6_q8_dot*`, `q2_q8_dot`, `iq4_xs_q8_dot`, `small_q8_dot*`, `q80_scale`) and of the `Traits::apply` bodies in
+`native_mmvq_multi.cuh`.**  The difference was inside the helpers (the same expression fused differently in different `NCOLS` instantiations), not at the accumulating
+add: pinning only that add with `__fadd_rn` made `mmvq_multi_parity` worse (55 FAIL lines from 42).  Result: Q4_K, Q5_K and Q6_K (regular sizes) of
+`mmvq_multi_parity` are now bitwise equal to the one-column call.  Still failing there: Q8_0 at T>=4 and its MMA edge cases, Q6_K "short" (n_in not a multiple of 256),
+IQ4_XS at T>=2; these take other kernels (tiled/wide/MMA).  Speed on `basalt-qwen4-35b-a3b-heretic-q5_k_m.json` (Q4_K/Q5_K/Q6_K, serve path, 4 alternating rounds, the first
+round dropped as a cold start): code 153.8 -> 156.7 tok/s, prose 113.1 -> 113.8: no cost.  (The whole-TU `-ffp-contract=off` earlier cost 1-2.5 % on the iq3 config.)

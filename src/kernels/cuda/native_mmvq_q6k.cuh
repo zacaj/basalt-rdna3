@@ -48,6 +48,7 @@ namespace {
 // sc[i] is the block's scales[4 * i] at the lane's scale offset.
 __device__ __forceinline__ float q6_q8_dot_sc(int vl, int vh, const int* __restrict__ u, const int (&sc)[2], float d,
                                               const float* __restrict__ d8) {
+    BASALT_FP_NOCONTRACT
     float sumf = 0.0f;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
@@ -62,12 +63,14 @@ __device__ __forceinline__ float q6_q8_dot_sc(int vl, int vh, const int* __restr
 __device__ __forceinline__ float q6_q8_dot_impl(int vl, int vh, const int* __restrict__ u,
                                               const int8_t* __restrict__ scales,
                                               float d, const float* __restrict__ d8) {
+    BASALT_FP_NOCONTRACT
     const int sc[2] = {scales[0], scales[4]};
     return q6_q8_dot_sc(vl, vh, u, sc, d, d8);
 }
 
 __device__ __forceinline__ float q6_q8_dot(const Q6KBlock* __restrict__ w,
                                           const Q81Block* __restrict__ x, int iqs) {
+    BASALT_FP_NOCONTRACT
     const int bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
     const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
     const int vh_shift = 2 * ((iqs % 16) / 8);

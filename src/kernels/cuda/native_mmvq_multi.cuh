@@ -85,6 +85,7 @@ struct Q5KTraits {
         return r;
     }
     __device__ static float apply(const W& r, const Q81Block* __restrict__ bq8, int iqs) {
+        BASALT_FP_NOCONTRACT
         int u[4];
         float d8[2];
 #pragma unroll
@@ -122,6 +123,7 @@ struct Q4KTraits {
         return r;
     }
     __device__ static float apply(const W& r, const Q81Block* __restrict__ bq8, int iqs) {
+        BASALT_FP_NOCONTRACT
         int u[4];
         float d8[2];
 #pragma unroll
@@ -155,6 +157,7 @@ struct Q20Traits {
         return r;
     }
     __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+        BASALT_FP_NOCONTRACT
         const Q81Block* chunk = x + iqs;
         const int* q8 = reinterpret_cast<const int*>(chunk->qs);
         int sumi = 0;
@@ -183,6 +186,7 @@ struct Q3KTraits {
         return r;
     }
     __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+        BASALT_FP_NOCONTRACT
         int u[4];
         float d8[4];
 #pragma unroll
@@ -210,6 +214,7 @@ struct Q6KTraits {
         return r;
     }
     __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+        BASALT_FP_NOCONTRACT
         int u[2];
         float d8[2];
 #pragma unroll
@@ -234,6 +239,7 @@ struct IQ4XSTraits {
         return r;
     }
     __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+        BASALT_FP_NOCONTRACT
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
