@@ -168,7 +168,7 @@ __global__ void place_kernel(const int32_t* __restrict__ ids, int64_t n, int k, 
 }
 
 // ---- the expert products
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800) || defined(__HIP_DEVICE_COMPILE__)
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
     ::basalt::kernels::cp_async<16, true>((unsigned) __cvta_generic_to_shared(dst), src);
 }
@@ -193,7 +193,7 @@ template <bool GU>
 __global__ void __launch_bounds__(THREADS, 1)
 expert_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ act, const int32_t* __restrict__ src,
               uint8_t* __restrict__ out, float* __restrict__ dm) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800) || defined(__HIP_DEVICE_COMPILE__)
     constexpr int NKB = GU ? 40 : 10;                 // 64-weight blocks along K
     constexpr int NFB = GU ? 5 : 10;                  // weight-row blocks per tile
     constexpr int CODE_LD = GU ? 640 : 160;           // code bytes per weight row
