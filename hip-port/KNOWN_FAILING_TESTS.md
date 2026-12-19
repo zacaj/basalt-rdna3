@@ -155,3 +155,13 @@ invalid argument"), `prefill_fused_iq_test` ("v1-covered pairs must stay support
 `conversation_snapshot_test`, `prompt_split_state_test`, `expert_cache_segmented_test`, `expert_cache_seg_start_test`, `kv_arena_test`,
 `expert_tier_test`; `elastic_array_test` (`std::length_error`), `path_utf8_test`, `pdl_order` (python exception).  These are the first thing to
 check: they should behave the same on any backend.
+
+### Group A gated (2026-12-18)
+
+Not registered on HIP any more (executables still build, run them by hand if wanted): `gqa_attn_parity`, `gqa_far_parity`, `dense_kv_k8v5_parity`,
+`window_gemm_parity`, `q6k_vhead_5120_parity`, `q80_vhead_parity`, `qsa_dec_attn_parity`, `bf16_chunk_test`, `qwen4_mx8_prefill_parity`,
+`fp4_dense_tma_test`, `prefill_fp4_test` (shared memory over 64 KiB); `hc_fp8_mix_parity`, `fp8_a8_gemm_test`, `i8p_head_parity`,
+`i8_gemm_epilogue_test` (TMA / tensor maps); `gdn_seg_split_parity`, `dec_gdn_parity`, `gdn_head_split_parity` (clusters); `hc_fused_parity`.
+Note that gating `window_gemm_parity` and the gqa tests drops coverage of kernels that RDNA3 does run at smaller shapes (a 4-warp F8 /
+smaller-window variant would be a real test).  Not gated because the message does not say it is an RDNA3 limit, to be looked at with B/C:
+`qsa_prompt_attn_parity`, `batch_graph_memory_test`, `exl3_gpu_parity`, `prefill_fused_iq_test`.
