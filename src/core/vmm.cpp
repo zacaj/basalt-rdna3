@@ -108,9 +108,12 @@ uint8_t* reserve(uint64_t bytes, uint64_t align) {
 }
 
 bool release_range(uint8_t* va, uint64_t bytes) {
-    if (va != nullptr && bytes > 0) {
-        if (hipMemAddressFree(va, static_cast<size_t>(bytes)) != hipSuccess) (void) hipGetLastError();
+    if (va == nullptr || bytes == 0) return true;
+    if (hipMemAddressFree(va, static_cast<size_t>(bytes)) != hipSuccess) {
+        (void) hipGetLastError();
+        return false;
     }
+    return true;
 }
 
 unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
@@ -256,10 +259,15 @@ bool unmap_only(uint8_t* va, uint64_t bytes) {
 bool release(unsigned long long handle) {
     if (handle == 0) return true;
     HandleGroup* grp = ull_to_group(handle);
+    bool ok = true;
     for (hipMemGenericAllocationHandle_t h : grp->parts) {
-        if (hipMemRelease(h) != hipSuccess) (void) hipGetLastError();
+        if (hipMemRelease(h) != hipSuccess) {
+            (void) hipGetLastError();
+            ok = false;
+        }
     }
     delete grp;
+    return ok;
 }
 }  // namespace basalt::core::vmm
 #else
