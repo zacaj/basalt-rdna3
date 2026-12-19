@@ -171,14 +171,22 @@ smaller-window variant would be a real test).  Not gated because the message doe
 **Fixed: `vmm.cpp` (HIP) `release_range` and `release` fell off the end of a `bool` function** (UB; clang ran on into the next code, a double release
 of the page group, heap corruption).  Segfaults in `elastic_array_test` / `expert_tier_test` / `KvArena` teardown are gone; both tests pass now.
 
-**Open, a ROCm runtime problem, not basalt: `hipMemcpy` device-to-host into *pageable* host memory from VMM-mapped memory (`hipMemCreate` /
-`hipMemMap`) returns stale or partly missing bytes after a GPU write.**  Standalone repro (no basalt code; a 12 MiB range mapped from six 2 MiB
-handles, zeroed, then written by `hipMemset` or by a kernel): 136-172 of 200 cycles read back wrong bytes (a few KB to ~500 KB of a 12 MB range).
-Not SDMA (`HSA_ENABLE_SDMA=0` is the same), not L2 write-back scope (a `__threadfence_system()` at the end of the writing kernel changes nothing).
-Reading back through a kernel, a device-to-device copy, or a D2H copy into **pinned** host memory: 0 of 200 wrong.  H2D copies are fine, and a D2H
-readback of data that was itself written by an H2D copy is fine.  ROCm 7 from `~/opt/rocm` (`.info/version` 10.2.0), kernel 7.3.6, gfx1100.
-Affected tests, all of which check KV/page contents with a plain `cudaMemcpy` to a `std::vector`: `kv_arena_test` ("kept below the grid line"),
-`conversation_snapshot_test` ("save a layer"), `expert_cache_segmented_test` ("tail kept").  Note that production code that copies KV or expert pages
-from VMM memory to pageable host memory (snapshots/saves) may read stale bytes the same way; kernels reading that memory are fine.
-Open questions: whether the engine's own D2H copies from VMM ranges need a pinned staging buffer on HIP (`device_copy` in
-`core/device_copy.hpp` is the natural place), and whether to report it to ROCm.
+**Fixed (workaround): ROCm wipes released VMM pages asynchronously, and a `hipMemCreate` that reuses them before the wipe is done loses data.**
+(The first diagnosis, "a pageable device-to-host `hipMemcpy` from VMM memory is stale", was wrong: pinned copies only looked right because they are
+slower.)  Standalone repro, no basalt code: two adjacent ranges written by a kernel, the first unmapped and `hipMemRelease`d, the second read back
+by a kernel: 8-11 of 200 cycles had 0.6-2 MiB of the OTHER range zeroed; unmapping without releasing: 0 of 200.  A memset right after fresh
+mappings lost parts in 136-172 of 200 cycles when each cycle's pages had been freed and re-created; a pause after the release makes both 0.
+The pause needed grows with what was freed: 0.5 ms for 8 MiB, 20 ms for 128 MiB, ~50 ms for 256 MiB, ~100 ms or more for 512 MiB (about 5 GB/s,
+with a rare tail).  Not SDMA, not L2 write-back scope, not the copy path (a kernel readback sees the same).  ROCm 7 from `~/opt/rocm`
+(`.info/version` 10.2.0), kernel 7.3.6, gfx1100.  Live effect before the workaround: any shrink that releases pages followed by a grow could hand
+the new KV pages back zeroed over what had just been written (the KV floor/reservoir path keeps pages and avoids it).  `vmm.cpp` now keeps a
+"wipe done" deadline: a release adds 10 ms + bytes / 2 GB/s to it, and `hipMemCreate` waits for it, so nothing waits unless pages were released
+a moment ago.  Cost: a grow right after a big shrink waits (about 0.5 s per GiB released); `kv_arena_test` takes 7 s instead of 0.3 s because it
+frees and re-maps a lot.  Fixed by it: `expert_cache_segmented_test`, `kv_arena_test`, `expert_tier_test` (flaky).
+Not fixed at the source: report to ROCm / amdgpu (the kernel should make a new allocation wait for the wipe fence of pages it reuses).
+
+**Fixed: `cudaMemcpy2D` / `cudaMemcpy2DAsync` returned `invalid argument` for a pitched copy whose rows span several mappings of a VMM range**
+(a KV snapshot save, `conversation_snapshot_test` "save a layer"; 576 rows at a 96 KiB pitch).  The shim's wrappers redo a rejected pitched copy
+as one 1D copy per row.  `conversation_snapshot_test` and `prompt_split_state_test` pass now.
+
+**Still open from group D:** `kv_q4_parity` (memory access fault), `path_utf8_test`, and `pdl_order` (needs the NVIDIA tool `cuobjdump`: gate it).
