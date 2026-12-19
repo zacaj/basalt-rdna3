@@ -168,6 +168,8 @@ native_q6k_mma_wide_kernel(const WideQ6KBlock* __restrict__ w, const WideQ81Bloc
     wide_reduce_epilogue<NTILES, 128>(s_part, y, row0, c0, nc, n_out, std::size_t(n_out));
 #elif defined(__CUDA_ARCH__)
     __trap();
+#elif defined(__HIP_DEVICE_COMPILE__)
+    BASALT_HIP_BODY_UNPORTED();   // no AMD port of this body: trap rather than be an empty kernel
 #endif
 }
 
@@ -343,6 +345,8 @@ native_q45k_mma_wide_kernel(const std::conditional_t<IsQ5K, WideQ5KBlock, WideQ4
     wide_reduce_epilogue<NTILES, 256>(s_part, y, row0, c0, nc, n_out, std::size_t(n_out));
 #elif defined(__CUDA_ARCH__)
     __trap();
+#elif defined(__HIP_DEVICE_COMPILE__)
+    BASALT_HIP_BODY_UNPORTED();   // no AMD port of this body: trap rather than be an empty kernel
 #endif
 }
 

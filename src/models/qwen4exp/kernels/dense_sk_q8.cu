@@ -319,6 +319,8 @@ dense_sk_q8_mma_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, i
     }
 #elif defined(__CUDA_ARCH__)
     __trap();
+#elif defined(__HIP_DEVICE_COMPILE__)
+    BASALT_HIP_BODY_UNPORTED();   // no AMD port of this body: trap rather than be an empty kernel
 #endif
 }
 

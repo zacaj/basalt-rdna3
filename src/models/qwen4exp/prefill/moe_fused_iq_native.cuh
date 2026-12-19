@@ -261,6 +261,8 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
                 }
         }
     }
+#elif defined(__HIP_DEVICE_COMPILE__)
+    BASALT_HIP_BODY_UNPORTED();   // no AMD port of this body: trap rather than be an empty kernel
 #endif
 }
 }  // namespace

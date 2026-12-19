@@ -226,6 +226,8 @@ __global__ void __launch_bounds__(256, 2) native_gu_mma_kernel(const unsigned lo
     }
 #elif defined(__CUDA_ARCH__)
     __trap();   // the host launches it only where device code for the tensor-core instructions was built
+#elif defined(__HIP_DEVICE_COMPILE__)
+    BASALT_HIP_BODY_UNPORTED();   // no AMD port of this body: trap rather than be an empty kernel
 #endif
 }
 
@@ -414,6 +416,8 @@ __global__ void __launch_bounds__(256, 2) mmvq_iq3s_mma_kernel(const uint8_t* __
     }
 #elif defined(__CUDA_ARCH__)
     __trap();   // the host launches it only where device code for the tensor-core instructions was built
+#elif defined(__HIP_DEVICE_COMPILE__)
+    BASALT_HIP_BODY_UNPORTED();   // no AMD port of this body: trap rather than be an empty kernel
 #endif
 }
 

@@ -283,6 +283,8 @@ __global__ void __launch_bounds__(256) dense_tc_pair_kernel(PairMat m0, PairMat 
     dense_tc_pair_block<XR, DB, LQ>((int) blockIdx.x, (int) gridDim.x, smem, m0, m1, x, n_in, ncols);
 #elif defined(__CUDA_ARCH__)
     __trap();
+#elif defined(__HIP_DEVICE_COMPILE__)
+    BASALT_HIP_BODY_UNPORTED();   // no AMD port of this body: trap rather than be an empty kernel
 #endif
 }
 
@@ -304,6 +306,8 @@ __global__ void __launch_bounds__(32) dense_tc_l2_kernel(const uint8_t* __restri
     }
     pdl_launch_dependents();
     pdl_wait();
+#elif defined(__HIP_DEVICE_COMPILE__)
+    BASALT_HIP_BODY_UNPORTED();   // no AMD port of this body: trap rather than be an empty kernel
 #endif
 }
 

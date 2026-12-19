@@ -268,6 +268,8 @@ __global__ void __launch_bounds__(256, 2) native_iq4_xs_mma_kernel(const IQ4XSBl
     }
 #elif defined(__CUDA_ARCH__)
     __trap();   // the host launches it only where device code for int8 MMA was built
+#elif defined(__HIP_DEVICE_COMPILE__)
+    BASALT_HIP_BODY_UNPORTED();   // no AMD port of this body: trap rather than be an empty kernel
 #endif
 }
 
