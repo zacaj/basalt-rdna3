@@ -106,7 +106,11 @@ gfx11 has, so the tests skip and the unfused kernels run.
 `gdn_chunk_parity`, `expert_tier_grow_test`, `conversation_transfer_test`, `prefill_cancel_stream_sync_test`.  The first needed `cp.async`
 routed through `ptx_compat.cuh`; the two `--wrap` tests wrap `hip*` symbols under HIP because the shim renames the calls.
 
-## Not yet triaged (failed in a `ctest -R moe` run on 2026-12-18)
+## Triaged 2026-12-18 (found by a `ctest -R moe` run)
 
-`moe_ffn_parity` and `moe_mxfp8_tile_parity` (subprocess aborted), `prefill_fused_moe_test` (non-finite output),
-`moe_fp4_tma_test` (`cuTensorMapEncodeTiled is unavailable`, so TMA: probably belongs in the "not built on HIP" table).
+- `moe_ffn_parity`: the tile MoE kernels request more dynamic shared memory than gfx11's 64 KiB (`moe tile smem: invalid argument`).
+  Gated on HIP.
+- `moe_mxfp8_tile_parity`: GPU hardware exception in `xt::gate_up_kernel<46, 2048, ...>` (58,752 B group segment; no MXFP8 on RDNA3).
+  Gated on HIP.
+- `moe_fp4_tma_test`: `cuTensorMapEncodeTiled is unavailable` (TMA).  Gated on HIP.
+- `prefill_fused_moe_test`: **not triaged**, `prefill fused MoE parity failed: a non-finite output` (256 tokens, 64 experts).
