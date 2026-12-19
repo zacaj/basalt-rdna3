@@ -204,3 +204,7 @@ rel ~3e-5, so only the bits differ), the two head tests, `mmvf_multi`, `q80_prox
 the flag on these kernels was not measured.  What still fails there is therefore not (only) contraction: Q8_0 at T>=4, Q6_K "short", IQ4_XS at T>=2 and
 the Q8_0 one-column edge cases of `mmvq_multi_parity` need a look at which kernel each column count selects (`native_mmvq.cu` `native_mmvq`,
 `native_mmvq_wide`, the tiled Q6_K launch), and the head/proxy tests run the wide-mma kernels that are `__CUDA_ARCH__`-guarded (now trapping).
+
+**Speed of that `-ffp-contract=off` on the `native_mmvq*.cu` family + `q5k_head.cu` (2026-12-18, serve path, `basalt-qwen4-35b-a3b-iq3_xxs.json`, 4 alternating rounds x 3 timed runs per prompt):**
+code 179.8 -> 175.5 tok/s (B/A 0.976, sd ~6), prose 121.3 -> 120.0 (0.990, sd ~3).  About 1-2.5 %, borderline against the noise, for a gain that is
+test-only (Q4_K / Q6_K rows of `mmvq_multi_parity`), so it was not adopted; the remaining `mmvq_multi_parity` rows are not contraction anyway.
