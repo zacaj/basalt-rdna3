@@ -47,7 +47,7 @@ __global__ void combine(const float* __restrict__ parts, const float* __restrict
     if (col >= n_embd) return;
     float sum = parts[col] * weights[0];
     for (int expert = 1; expert < k; ++expert) {
-        sum += parts[int64_t(expert) * n_embd + col] * weights[expert];
+        sum = __fmaf_rn(parts[int64_t(expert) * n_embd + col], weights[expert], sum);
     }
     if (shared) sum += shared[col];
     output[col] = sum;
@@ -122,7 +122,7 @@ __global__ void dm_combine_kernel(const float* __restrict__ parts, const float* 
     };
     float sum = row(0) * weights[0];
     for (int expert = 1; expert < k; ++expert) {
-        sum += row(expert) * weights[expert];
+        sum = __fmaf_rn(row(expert), weights[expert], sum);
     }
     if (shared) sum += sh_gate ? sh_mul(shared[tk * n_embd + col], sh_gate[tk]) : shared[tk * n_embd + col];
     output[tk * n_embd + col] = sum;
@@ -251,10 +251,10 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
 #pragma unroll
     for (int j = 1; j < KM; ++j) {
         if (j >= k) break;
-        sx += v[j].x * w[j];
-        sy += v[j].y * w[j];
-        sz += v[j].z * w[j];
-        sw += v[j].w * w[j];
+        sx = __fmaf_rn(v[j].x, w[j], sx);
+        sy = __fmaf_rn(v[j].y, w[j], sy);
+        sz = __fmaf_rn(v[j].z, w[j], sz);
+        sw = __fmaf_rn(v[j].w, w[j], sw);
     }
     if (shared) { sx += h.x; sy += h.y; sz += h.z; sw += h.w; }
     *reinterpret_cast<float4*>(output + tk * n_embd + col) = make_float4(sx, sy, sz, sw);
