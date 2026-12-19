@@ -113,4 +113,4 @@ routed through `ptx_compat.cuh`; the two `--wrap` tests wrap `hip*` symbols unde
 - `moe_mxfp8_tile_parity`: GPU hardware exception in `xt::gate_up_kernel<46, 2048, ...>` (58,752 B group segment; no MXFP8 on RDNA3).
   Gated on HIP.
 - `moe_fp4_tma_test`: `cuTensorMapEncodeTiled is unavailable` (TMA).  Gated on HIP.
-- `prefill_fused_moe_test`: **not triaged**, `prefill fused MoE parity failed: a non-finite output` (256 tokens, 64 experts).
+- `prefill_fused_moe_test`: **fixed**: the kernel body in `moe_fused.cu` was behind `__CUDA_ARCH__ >= 800`, which HIP never defines, so it compiled empty and the output stayed 0xff (NaN) while `available()` still said true.  The guard now also accepts `__HIP_DEVICE_COMPILE__`; fused matches MMQ (rel RMS 3e-5).  Other files with the same guard (`grep -rl "__CUDA_ARCH__ >= 800" src`) were not checked.
