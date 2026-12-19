@@ -165,3 +165,20 @@ Not registered on HIP any more (executables still build, run them by hand if wan
 Note that gating `window_gemm_parity` and the gqa tests drops coverage of kernels that RDNA3 does run at smaller shapes (a 4-warp F8 /
 smaller-window variant would be a real test).  Not gated because the message does not say it is an RDNA3 limit, to be looked at with B/C:
 `qsa_prompt_attn_parity`, `batch_graph_memory_test`, `exl3_gpu_parity`, `prefill_fused_iq_test`.
+
+## Group D findings (2026-12-18)
+
+**Fixed: `vmm.cpp` (HIP) `release_range` and `release` fell off the end of a `bool` function** (UB; clang ran on into the next code, a double release
+of the page group, heap corruption).  Segfaults in `elastic_array_test` / `expert_tier_test` / `KvArena` teardown are gone; both tests pass now.
+
+**Open, a ROCm runtime problem, not basalt: `hipMemcpy` device-to-host into *pageable* host memory from VMM-mapped memory (`hipMemCreate` /
+`hipMemMap`) returns stale or partly missing bytes after a GPU write.**  Standalone repro (no basalt code; a 12 MiB range mapped from six 2 MiB
+handles, zeroed, then written by `hipMemset` or by a kernel): 136-172 of 200 cycles read back wrong bytes (a few KB to ~500 KB of a 12 MB range).
+Not SDMA (`HSA_ENABLE_SDMA=0` is the same), not L2 write-back scope (a `__threadfence_system()` at the end of the writing kernel changes nothing).
+Reading back through a kernel, a device-to-device copy, or a D2H copy into **pinned** host memory: 0 of 200 wrong.  H2D copies are fine, and a D2H
+readback of data that was itself written by an H2D copy is fine.  ROCm 7 from `~/opt/rocm` (`.info/version` 10.2.0), kernel 7.3.6, gfx1100.
+Affected tests, all of which check KV/page contents with a plain `cudaMemcpy` to a `std::vector`: `kv_arena_test` ("kept below the grid line"),
+`conversation_snapshot_test` ("save a layer"), `expert_cache_segmented_test` ("tail kept").  Note that production code that copies KV or expert pages
+from VMM memory to pageable host memory (snapshots/saves) may read stale bytes the same way; kernels reading that memory are fine.
+Open questions: whether the engine's own D2H copies from VMM ranges need a pinned staging buffer on HIP (`device_copy` in
+`core/device_copy.hpp` is the natural place), and whether to report it to ROCm.
