@@ -10,7 +10,7 @@ e.g. `llm sh 15 -- ctest -R <name> --timeout 300` from `build-hip/`.
 |---|---|---|
 | `gqa_window_parity` | one check fails: int8 window attention is not bitwise the fp16 path on the decoded cache | low |
 | `window_gemm_parity` | fails after the first F8 shape (see below) | medium |
-| `dec_moe_parity_kq` | no longer hangs (10 s); real mismatches, see below | medium (covers the dec_moe type pairs) |
+| `dec_moe_parity_kq` | **passes** (10 s, all bitwise equal); history below | - |
 
 ### `gqa_window_parity`: "int8: bitwise the fp16 path on the decoded cache: NO (14 of 14 windows differ)"
 
@@ -77,11 +77,10 @@ With the hang gone the test runs in ~10 s: 912 checks bitwise equal, and these d
   compiler fusion and equal the gu2 kernels' bits.  Types without `apply_acc` (Q5_1 and the K-quants) still rely on the
   compiler; the `-ffp-contract=off` flag stays for them (without it, with the pinning, the Q5_1 peer-math/fused-VRAM mismatches
   return: 912 equal).  Result with both: `dec_moe_parity --kq` 931 equal, 168 differ, all of them tail/combine below.
-- **tail / combine** (`tail T=1|3|8`, `combine, no wait | own wait | own wait (landing late)`) differ on all 14 layers, Q8_0/Q8_0
-  included (about 40-60 % of the output columns), with `detail: out=1015 seen=6 (want 6) tags_not_restored=0`.  **Not contraction**
-  (168 mismatches with or without `-ffp-contract=off`).  The `combine, gate inside (...)` variants, every `glue ...` stage and the
-  `VRAM kind 2 / 3` stages are bit-exact.  The tail tests mix CPU-computed experts ("route T=1 (3 cpu, 0 peer)") that land through
-  host-visible memory with tags; a host-memory visibility or ordering difference on HIP is a guess, not tested.
+- **tail / combine** (`tail T=1|3|8`, `combine, no wait | own wait | own wait (landing late)`): **Fixed (2026-12-18).**  Not host-memory
+  visibility: the outputs differed by about 1 ulp.  `native_moe.cu`'s `combine`, `dm_combine_kernel` and `dm_combine4_kernel` each
+  accumulated `sum += row * weight`, and clang fused it differently in each kernel; the sums now use `__fmaf_rn(row, weight, sum)`
+  (what nvcc's contraction gives).  `dec_moe_parity --kq` is now all bitwise equal (1100 of 1100) and the test passes.
 - The `--a3b-kq` variant is not built on HIP: it drives the TMA expert copy ("the TMA path is not built for this device").
 
 ## Skipped by the test itself (exit 77, "device not covered")
@@ -106,3 +105,8 @@ gfx11 has, so the tests skip and the unfused kernels run.
 
 `gdn_chunk_parity`, `expert_tier_grow_test`, `conversation_transfer_test`, `prefill_cancel_stream_sync_test`.  The first needed `cp.async`
 routed through `ptx_compat.cuh`; the two `--wrap` tests wrap `hip*` symbols under HIP because the shim renames the calls.
+
+## Not yet triaged (failed in a `ctest -R moe` run on 2026-12-18)
+
+`moe_ffn_parity` and `moe_mxfp8_tile_parity` (subprocess aborted), `prefill_fused_moe_test` (non-finite output),
+`moe_fp4_tma_test` (`cuTensorMapEncodeTiled is unavailable`, so TMA: probably belongs in the "not built on HIP" table).
