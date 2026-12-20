@@ -63,6 +63,8 @@ using cudaFunction_t = hipFunction_t;
 // Error codes
 #define cudaSuccess hipSuccess
 #define cudaErrorNotReady hipErrorNotReady
+#define cudaErrorNoDevice hipErrorNoDevice
+#define cudaErrorSetOnActiveProcess hipErrorSetOnActiveProcess
 #define cudaErrorInvalidDevice hipErrorInvalidDevice
 #define cudaErrorInvalidValue hipErrorInvalidValue
 #define cudaErrorUnknown hipErrorUnknown
@@ -440,6 +442,13 @@ inline hipError_t cudaMemcpy2DAsync(void* dst, size_t dpitch, const void* src, s
 #endif
 #ifndef cudaEventRecordExternal
 #define cudaEventRecordExternal hipEventRecordExternal
+#endif
+#ifndef cudaStreamPerThread
+#define cudaStreamPerThread hipStreamPerThread
+#endif
+// the tensor-map parameter qualifier of the TMA kernels: AMD has no tensor maps, and the kernels that take one stay unported
+#ifndef __grid_constant__
+#define __grid_constant__
 #endif
 #ifndef cudaStreamLegacy
 #define cudaStreamLegacy hipStreamLegacy

@@ -1,5 +1,6 @@
 // src/models/mistral5/kernels/peer.cu - the exchange between the main card and a second card (kernels.hpp, PeerLink and
 // PeerChain). The second card runs these too, so the file is compiled for the older architectures a peer build covers.
+#include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/models/mistral5/kernels.hpp"
 
 #include "peer_flags.cuh"
@@ -52,7 +53,7 @@ __global__ void __launch_bounds__(kRingThreads) peer_wait_kernel(PeerLink l, con
     }
     const size_t lines = warm_bytes / 128, per = (lines + gridDim.x - 2) / (gridDim.x - 1);
     const size_t l0 = (size_t) (blockIdx.x - 1) * per, l1 = l0 + per < lines ? l0 + per : lines;
-    for (size_t i = l0 + threadIdx.x; i < l1; i += kRingThreads) asm volatile("prefetch.global.L2 [%0];" ::"l"(warm + i * 128));
+    for (size_t i = l0 + threadIdx.x; i < l1; i += kRingThreads) ::basalt::kernels::prefetch_l2(warm + i * 128);
 }
 
 __global__ void peer_take_kernel(PeerChain c) {

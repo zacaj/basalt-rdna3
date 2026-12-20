@@ -13,7 +13,11 @@ namespace {
 
 __device__ __forceinline__ unsigned long long timer_ns() {
     unsigned long long t;
+#if defined(__HIP_PLATFORM_AMD__)
+    t = (unsigned long long) wall_clock64() * 10ull;   // the 100 MHz constant clock, in ns
+#else
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
     return t;
 }
 

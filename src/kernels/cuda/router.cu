@@ -1154,7 +1154,7 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
         throw std::invalid_argument("router_select: unsupported geometry");
     cudaStream_t st = (cudaStream_t) stream;
     const int n_thread = (a.n_expert + 31) & ~31;   // whole warps; the generic kernel pads the experts past n_expert
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__) && 0   // the fork's router_select_128_kernel path: upstream's router_geometry_test finds ties it breaks differently
     if (a.n_expert == 128 && a.k <= 16) {
         if (a.prior > 0.0f && a.held.n > 0)
             launch_pdl(router_select_128_kernel<true>, dim3(n_tokens), dim3(32), 0, st, logits, bias, a.k, a.weight_scale,

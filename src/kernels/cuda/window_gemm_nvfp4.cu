@@ -6,10 +6,12 @@
 
 namespace basalt::kernels::wgemm::detail {
 #if defined(__HIP_PLATFORM_AMD__)
-template <int RS, int NM, int NT, int ACT_MODE = 0, bool SPLIT_K = false, bool FUSE_NORM = false>
+// The NVFP4 window GEMM is not built for AMD (its kernels use TMA tensor maps and bulk copies): the planning entries exist so the
+// dispatcher links, with no kernel behind them.
+template <int RS, int NM>
 Kernel make_nvfp4_hip_kernel() {
     Kernel k;
-    k.fn = nullptr;   // the NVFP4 window GEMM is not built for AMD (its fork kernel did not carry over)
+    k.fn = nullptr;
     k.threads = 128;
     k.smem = 0;
     k.rs = RS;
@@ -18,66 +20,19 @@ Kernel make_nvfp4_hip_kernel() {
     return k;
 }
 
-const Kernel& nvfp4(int nt) {
-    static const Kernel k1 = make_nvfp4_hip_kernel<16, 1, 1, 0>(),
-                        k2 = make_nvfp4_hip_kernel<16, 1, 2, 0>(),
-                        k4 = make_nvfp4_hip_kernel<16, 1, 4, 0>();
-    return nt > 2 ? k4 : nt > 1 ? k2 : k1;
+const Kernel& nvfp4() {
+    static const Kernel k = make_nvfp4_hip_kernel<16, 1>();
+    return k;
 }
 
-const Kernel& nvfp4_swiglu(int nt) {
-    static const Kernel k1 = make_nvfp4_hip_kernel<16, 2, 1, 0>(),
-                        k2 = make_nvfp4_hip_kernel<16, 2, 2, 0>(),
-                        k4 = make_nvfp4_hip_kernel<16, 2, 4, 0>();
-    return nt > 2 ? k4 : nt > 1 ? k2 : k1;
+const Kernel& nvfp4_swiglu() {
+    static const Kernel k = make_nvfp4_hip_kernel<16, 2>();
+    return k;
 }
 
-const Kernel& nvfp4_f16(int nt) {
-    static const Kernel k1 = make_nvfp4_hip_kernel<16, 1, 1, 1>(),
-                        k2 = make_nvfp4_hip_kernel<16, 1, 2, 1>(),
-                        k4 = make_nvfp4_hip_kernel<16, 1, 4, 1>();
-    return nt > 2 ? k4 : nt > 1 ? k2 : k1;
-}
+const Kernel& nvfp4_wide(int) { return nvfp4(); }
 
-const Kernel& nvfp4_swiglu_f16(int nt) {
-    static const Kernel k1 = make_nvfp4_hip_kernel<16, 2, 1, 1>(),
-                        k2 = make_nvfp4_hip_kernel<16, 2, 2, 1>(),
-                        k4 = make_nvfp4_hip_kernel<16, 2, 4, 1>();
-    return nt > 2 ? k4 : nt > 1 ? k2 : k1;
-}
-
-const Kernel& nvfp4_f32(int nt) {
-    static const Kernel k1 = make_nvfp4_hip_kernel<16, 1, 1, 2>(),
-                        k2 = make_nvfp4_hip_kernel<16, 1, 2, 2>(),
-                        k4 = make_nvfp4_hip_kernel<16, 1, 4, 2>();
-    return nt > 2 ? k4 : nt > 1 ? k2 : k1;
-}
-
-const Kernel& nvfp4_f16_splitk(int nt) {
-    static const Kernel k1 = make_nvfp4_hip_kernel<16, 1, 1, 1, true, false>(),
-                        k2 = make_nvfp4_hip_kernel<16, 1, 2, 1, true, false>(),
-                        k4 = make_nvfp4_hip_kernel<16, 1, 4, 1, true, false>();
-    return nt > 2 ? k4 : nt > 1 ? k2 : k1;
-}
-
-const Kernel& nvfp4_f32_splitk(int nt) {
-    static const Kernel k1 = make_nvfp4_hip_kernel<16, 1, 1, 2, true, false>(),
-                        k2 = make_nvfp4_hip_kernel<16, 1, 2, 2, true, false>(),
-                        k4 = make_nvfp4_hip_kernel<16, 1, 4, 2, true, false>();
-    return nt > 2 ? k4 : nt > 1 ? k2 : k1;
-}
-
-const Kernel& nvfp4_f16_splitk_norm(int nt) {
-    (void) nt;
-    static const Kernel k1 = make_nvfp4_hip_kernel<16, 1, 1, 1, true, true>();
-    return k1;
-}
-
-const Kernel& nvfp4_f32_splitk_norm(int nt) {
-    (void) nt;
-    static const Kernel k1 = make_nvfp4_hip_kernel<16, 1, 1, 2, true, true>();
-    return k1;
-}
+const Kernel& nvfp4_swiglu_wide(int) { return nvfp4_swiglu(); }
 #else
 namespace {
 constexpr int F = (int) Format::Nvfp4, CH = 256, ST = 4, MW = 1;

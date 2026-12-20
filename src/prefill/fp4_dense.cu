@@ -574,8 +574,23 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                         for (int k = 0; k < 2; ++k) {
                             const int f = 2 * grp + k;
                             unsigned short c;
+#if defined(__HIP_PLATFORM_AMD__)
+                            {   // cvt.rn.satfinite.e2m1x2: round to nearest even code, the first source in the high nibble
+                                const auto e2m1 = [](float x) -> unsigned {
+                                    const float a = fabsf(x);
+                                    unsigned q = 0;
+                                    const float mid[7] = {0.25f, 0.75f, 1.25f, 1.75f, 2.5f, 3.5f, 5.0f};
+#pragma unroll
+                                    for (int m = 0; m < 7; ++m)
+                                        if (a > mid[m] || (a == mid[m] && (m & 1))) q = (unsigned) m + 1u;
+                                    return ((__float_as_uint(x) >> 28) & 8u) | q;
+                                };
+                                c = (unsigned short) ((e2m1(v[f][1] * inv) << 4) | e2m1(v[f][0] * inv));
+                            }
+#else
                             asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
                                 : "=h"(c) : "f"(v[f][0] * inv), "f"(v[f][1] * inv));   // the first source is the high nibble
+#endif
                             w[k] = (uint32_t) (c & 0xff) << (8 * (lane & 3));
                             w[k] |= __shfl_xor_sync(0xffffffffu, w[k], 1);
                             w[k] |= __shfl_xor_sync(0xffffffffu, w[k], 2);

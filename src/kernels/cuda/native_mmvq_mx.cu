@@ -11,6 +11,7 @@
 // bitwise identical across warp counts, row block sizes, load widths, and column counts.
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/ptx_compat.cuh"
 #include "mx_mma.cuh"
 #include "native_mmvq_mx_cpasync.cuh"
 #include "native_mmvq_mx_epilogue.cuh"
@@ -480,7 +481,7 @@ __global__ void __launch_bounds__(32 * WPB) mx_mmvq_kernel(const uint8_t* __rest
         const int row = (int) blockIdx.x * RPB + (threadIdx.x >> 5);
         const int off = (threadIdx.x & 31) * 128;
         if (off < bytes)
-            asm volatile("prefetch.global.L2 [%0];" :: "l"(W + (int64_t) row * bytes + off));
+            ::basalt::kernels::prefetch_l2(W + (int64_t) row * bytes + off);
     }
     pdl_wait();
     if constexpr (Width) n_in = Width;

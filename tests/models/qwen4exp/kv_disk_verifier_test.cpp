@@ -67,8 +67,8 @@ T* dalloc(size_t n) {
 
 template <typename T>
 void halloc_pair(size_t n, T** h, T** d) {
-    if (cudaHostAlloc(h, n * sizeof(T), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-        cudaHostGetDevicePointer(d, *h, 0) != cudaSuccess) {
+    if (cudaHostAlloc((void**) h, n * sizeof(T), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+        cudaHostGetDevicePointer((void**) d, *h, 0) != cudaSuccess) {
         std::fprintf(stderr, "cudaHostAlloc failed\n");
         std::exit(1);
     }

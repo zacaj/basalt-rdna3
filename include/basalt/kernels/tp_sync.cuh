@@ -14,28 +14,48 @@ constexpr uint64_t kTimeoutNs = 1000000000ULL;
 
 __device__ __forceinline__ uint64_t global_ns() {
     uint64_t t;
+#if defined(__HIP_PLATFORM_AMD__)
+    t = (uint64_t) wall_clock64() * 10ull;   // the 100 MHz constant clock, in ns
+#else
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
     return t;
 }
 
 __device__ __forceinline__ void st_release_sys_u64(uint64_t* ptr, uint64_t val) {
+#if defined(__HIP_PLATFORM_AMD__)
+    __hip_atomic_store(ptr, val, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
     asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(ptr), "l"(val) : "memory");
+#endif
 }
 
 __device__ __forceinline__ uint64_t ld_acquire_sys_u64(const uint64_t* ptr) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return __hip_atomic_load(ptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
     uint64_t val;
     asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(val) : "l"(ptr) : "memory");
     return val;
+#endif
 }
 
 __device__ __forceinline__ void st_release_gpu_u64(uint64_t* ptr, uint64_t val) {
+#if defined(__HIP_PLATFORM_AMD__)
+    __hip_atomic_store(ptr, val, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+#else
     asm volatile("st.release.gpu.global.u64 [%0], %1;" :: "l"(ptr), "l"(val) : "memory");
+#endif
 }
 
 __device__ __forceinline__ uint64_t ld_acquire_gpu_u64(const uint64_t* ptr) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return __hip_atomic_load(ptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+#else
     uint64_t val;
     asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(val) : "l"(ptr) : "memory");
     return val;
+#endif
 }
 
 // A wait that times out or sees the abort word: the timeout word marks the pair as failed (the host fails the window
@@ -62,37 +82,65 @@ __device__ __forceinline__ void spin_wait_gpu_sig(const uint64_t* sig, uint64_t 
 }
 
 __device__ __forceinline__ void st_wt_v4_f32(float4* ptr, float4 val) {
+#if defined(__HIP_PLATFORM_AMD__)
+    volatile float* d = reinterpret_cast<volatile float*>(ptr);
+    d[0] = val.x, d[1] = val.y, d[2] = val.z, d[3] = val.w;
+#else
     asm volatile("st.global.wt.v4.f32 [%0], {%1, %2, %3, %4};"
                  :: "l"(ptr), "f"(val.x), "f"(val.y), "f"(val.z), "f"(val.w) : "memory");
+#endif
 }
 
 __device__ __forceinline__ void st_wt_v4_u32(uint4* ptr, uint4 val) {
+#if defined(__HIP_PLATFORM_AMD__)
+    volatile uint32_t* d = reinterpret_cast<volatile uint32_t*>(ptr);
+    d[0] = val.x, d[1] = val.y, d[2] = val.z, d[3] = val.w;
+#else
     asm volatile("st.global.wt.v4.u32 [%0], {%1, %2, %3, %4};"
                  :: "l"(ptr), "r"(val.x), "r"(val.y), "r"(val.z), "r"(val.w) : "memory");
+#endif
 }
 
 __device__ __forceinline__ float4 ld_cg_v4_f32(const float4* ptr) {
+#if defined(__HIP_PLATFORM_AMD__)
+    const volatile float* d = reinterpret_cast<const volatile float*>(ptr);
+    return make_float4(d[0], d[1], d[2], d[3]);
+#else
     float4 val;
     asm volatile("ld.global.cg.v4.f32 {%0, %1, %2, %3}, [%4];"
                  : "=f"(val.x), "=f"(val.y), "=f"(val.z), "=f"(val.w) : "l"(ptr) : "memory");
     return val;
+#endif
 }
 
 __device__ __forceinline__ uint4 ld_cg_v4_u32(const uint4* ptr) {
+#if defined(__HIP_PLATFORM_AMD__)
+    const volatile uint32_t* d = reinterpret_cast<const volatile uint32_t*>(ptr);
+    return make_uint4(d[0], d[1], d[2], d[3]);
+#else
     uint4 val;
     asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(val.x), "=r"(val.y), "=r"(val.z), "=r"(val.w) : "l"(ptr) : "memory");
     return val;
+#endif
 }
 
 __device__ __forceinline__ void st_wt_u64(uint64_t* ptr, uint64_t val) {
+#if defined(__HIP_PLATFORM_AMD__)
+    *reinterpret_cast<volatile uint64_t*>(ptr) = val;
+#else
     asm volatile("st.global.wt.u64 [%0], %1;" :: "l"(ptr), "l"(val) : "memory");
+#endif
 }
 
 __device__ __forceinline__ uint64_t ld_cg_u64(const uint64_t* ptr) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return *reinterpret_cast<const volatile uint64_t*>(ptr);
+#else
     uint64_t val;
     asm volatile("ld.global.cg.u64 %0, [%1];" : "=l"(val) : "l"(ptr) : "memory");
     return val;
+#endif
 }
 
 // Strict total order matching sampler.cu: larger finite value wins, lower token id wins ties, -inf/NaN -> 0.
