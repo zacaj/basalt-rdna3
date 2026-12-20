@@ -15,6 +15,7 @@ import argparse
 import contextlib
 import hashlib
 import json
+import os
 import math
 import re
 import sys
@@ -250,6 +251,25 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
     src = S.SourceModel(paths, own, size_of=lambda name, t: arch.own_section_bytes(name, t))
     # The pack names tensors as the converter saw them, after the arch split any the GGUF writes fused.
     arch.split_source(src, {k: v for g in src.files for k, v in g.metadata.items()})
+    # A thin pack (meta.external) holds no gguf and no experts section: it reads the source in place, so its shards'
+    # fingerprints and every place it names are checked against the GGUF instead of copied bytes.
+    thin = meta.get("external")
+    shard_of = {os.fspath(p): i for i, p in enumerate(src.paths)}
+    if thin:
+        shards = thin.get("shards", [])
+        if len(shards) != len(src.paths):
+            bad(f"meta.external has {len(shards)} shards, the source {len(src.paths)}")
+        for i, (rec, p, g) in enumerate(zip(shards, src.paths, src.files)):
+            with open(p, "rb") as f:
+                head = f.read(g.data_start)
+            have = (Path(p).stat().st_size, g.data_start, S.fnv1a64(head))
+            said = (rec.get("bytes"), rec.get("header_bytes"), rec.get("header_fnv1a64"))
+            if have != said:
+                bad(f"meta.external shard {i}: size / header bytes / header hash {said}, {Path(p).name} has {have}")
+        for name in ("gguf", "experts"):
+            if name in m.sections:
+                bad(f"a thin pack has a {name} section")
+
     conv = meta.get("conversions") or {}
     compat_bf16 = bool(conv.get("compat_bf16", False))
     converted = {r["name"]: r for r in conv.get("tensors", []) if isinstance(r, dict) and "name" in r}
@@ -276,7 +296,8 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
             bad(f"{loc[0]} holds {name}, which the source does not have")
             return
         have = where.setdefault(name, [])
-        if have and {have[0][0], loc[0]} not in ({"dense", "gguf"}, {"mtp/dense", "gguf"}):
+        if have and {have[0][0], loc[0]} not in ({"dense", "gguf"}, {"mtp/dense", "gguf"},
+                                                 {"dense", "external"}, {"mtp/dense", "external"}):
             bad(f"{name} is stored twice ({have[0][0]} and {loc[0]})")
         else:
             have.append(loc)
@@ -284,9 +305,13 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
     for pre in ("", "mtp/"):
         if pre + "experts.layout" in m.sections:
             layers, n_exp, total = parse_layout(m.read(pre + "experts.layout"))
-            if total != m.section(pre + "experts")[1]:
+            in_place = bool(thin) and pre == ""   # a thin pack's main experts stay in the source
+            places = (thin.get("experts") or {}) if in_place else {}
+            if in_place and (places.get("n_expert") != n_exp or len(places.get("layers", {})) != len(layers)):
+                bad("meta.external.experts does not list the layout's layers and experts")
+            if not in_place and total != m.section(pre + "experts")[1]:
                 bad(f"{pre}experts.layout totals {total} bytes, the section is {m.section(pre + 'experts')[1]}")
-            for l, (gt, ut, dt, off, blob) in layers.items():
+            for row, (l, (gt, ut, dt, off, blob)) in enumerate(layers.items()):
                 names = [f"blk.{l}.ffn_{r}_exps.weight" for r in ROLES]
                 if any(n not in src.where for n in names):
                     bad(f"{pre}experts layer {l}: the source lacks {names}")
@@ -297,8 +322,13 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
                         or off < 0 or off + blob * n_exp > total:
                     bad(f"{pre}experts layer {l}: layout {gt}/{ut}/{dt}/{blob} does not match the source tensors")
                 role_off = [0, per[0], per[0] + per[1]]
+                if in_place:
+                    want = [[shard_of[os.fspath(src.where[n][2])], src.where[n][0].data_start + t.offset,
+                             t.expected_bytes(), t.type_id] for n, t in zip(names, ts)]
+                    if places.get("layers", {}).get(str(row)) != want:
+                        bad(f"meta.external.experts layer {l}: the places differ from the source tensors'")
                 for n, ro, p in zip(names, role_off, per):
-                    place(n, (pre + "experts", off, blob, n_exp, ro, p))
+                    place(n, ("external-expert",) if in_place else (pre + "experts", off, blob, n_exp, ro, p))
             n_in = sum(1 for n in src.where if EXPERT.match(n) and int(EXPERT.match(n).group(1)) in
                        {l for l in layers})
             if n_in != 3 * len(layers):
@@ -325,7 +355,7 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
                     continue           # served from `gguf`; meta.tensors places it
                 place(name, (pre + "dense", int(r[3]), int(r[4]), r[2]))
     for name, e in meta["tensors"].items():
-        place(name, (e.get("section", "gguf"), e["offset"], e["bytes"], e))
+        place(name, ("external" if thin else e.get("section", "gguf"), e["offset"], e["bytes"], e))
     missing = [n for n in src.where if n not in where]
     if missing:
         bad(f"{len(missing)} source tensors are nowhere in the pack: {missing[:6]}")
@@ -348,7 +378,7 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
                     bad(f"{name}: converted dense entry kind {k} of {ln} bytes disagrees with {rec}")
             elif ln != nb or kind.get(k) != t.type_name:
                 bad(f"{name}: the dense index has kind {k} of {ln} bytes, the source {t.type_name} of {nb}")
-        elif loc[0] in ("experts", "mtp/experts"):
+        elif loc[0] in ("experts", "mtp/experts", "external-expert"):
             pass
         else:
             e = loc[3]
@@ -356,6 +386,9 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
                 bad(f"{name}: meta.tensors says {e['type']} {e['shape']} {e['bytes']} bytes, the source {t.type_name} {list(t.shape)} {nb}")
             if loc[0] == "gguf" and loc[1] % TENSOR_ALIGN:
                 bad(f"{name}: offset {loc[1]} in gguf is not 4096 aligned")
+            if loc[0] == "external" and (e.get("shard"), loc[1]) != (shard_of[os.fspath(p)], g.data_start + t.offset):
+                bad(f"{name}: meta.tensors places it at shard {e.get('shard')} offset {loc[1]}, the source has it at "
+                    f"shard {shard_of[os.fspath(p)]} offset {g.data_start + t.offset}")
 
     # Read native tensor bytes in bounded windows rather than retaining mappings of both files.
     reader = _Reader()
@@ -405,7 +438,7 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
         rng = source_range(name)
         t = src.where[name][1]
         converted_locs = []
-        for loc in where[name]:
+        for loc in where_copied[name]:
             if loc[0] in ("dense", "mtp/dense") and name in converted:
                 q, sec_off, sec_size = m.at(loc[0])
                 if loc[1] < 0 or loc[2] < 0 or loc[1] + loc[2] > sec_size:
@@ -453,7 +486,11 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
                     return name, False
         return name, True
 
-    todo = [n for n in where if n in src.where]
+    # a place in the source itself has no copy to compare
+    in_place = {"external", "external-expert"}
+    todo = [n for n in where if n in src.where and any(l[0] not in in_place for l in where[n])]
+    referenced = sum(1 for n in where if n in src.where) - len(todo)
+    where_copied = {n: [l for l in where[n] if l[0] not in in_place] for n in todo}
     done = 0
     mism, skipped = [], []
     try:
@@ -471,7 +508,8 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
     finally:
         reader.close()
         src.close()
-    print(f"tensors: {len(todo)} checked, {len(mism)} differ, {len(skipped)} copied from --sections-from")
+    print(f"tensors: {len(todo)} checked, {len(mism)} differ, {len(skipped)} copied from --sections-from"
+          + (f", {referenced} read in place from the source (places checked)" if thin else ""))
 
     # summary by role
     role = defaultdict(lambda: [0, 0])
