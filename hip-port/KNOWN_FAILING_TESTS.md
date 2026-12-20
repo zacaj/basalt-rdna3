@@ -297,3 +297,8 @@ unchanged afterwards (same 4 failures), `hip_unported_fault_test` passes, iq3 sm
 ## qsa_dec_fused_parity: fixed
 
 Two causes: (1) rope `a*c - z*s` fused to fma differently in the fused and separate kernels, now explicit `__fmul_rn`/`__fsub_rn`/`__fadd_rn` in `native_qsa_indexer_body.inc`, `qsa_dec_fused_body.inc`, `native_rope.cu`; (2) `__fdiv_rn`/`div_rn` on HIP was a plain `/`, which is approximate in the fast-math TUs, so the fused k quantize diverged from `kv_q8.cu`. The shim's `__fdiv_rn` is now rcp + one fma correction (exact for normal operands). Remaining failures: `gqa_window_parity`, `prefill_hc_up_mix_test`.
+
+
+## gqa_window_parity (int8 vs fp16 on the decoded cache): still failing, narrowed down
+
+Only the one check "int8 bitwise the fp16 path on the decoded cache" fails (everything else in the test passes, incl. int8 width invariance, segs, pos_dev graphs, max abs vs double 1e-3). Per window ~1% of outputs differ (max abs ~2e-4): **whole (row, head) outputs** of 128 values, about 8 of 768 per window, spread over rows and heads (not by KV group), so it is not one bad cached value. The int8 and fp16 paths are the same `decode_mma_kernel` template (I8 true/false), same `launch_window`. Ruled out: FP contraction (`BASALT_FP_NOCONTRACT` at the top of `gqa_decode_mma.cuh`, before its includes, changed nothing), the decode arithmetic (code x scale is exact in fp32; same rounding as the test's host decode). Not yet tried: differing smem hazards between the I8 (uint2 prefetch) and fp16 (uint4) instantiations, softmax `exp2f` per instantiation, and dumping per-row {max, sum} partials from both paths to see which stage diverges first.
