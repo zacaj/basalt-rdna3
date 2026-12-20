@@ -240,3 +240,25 @@ for the process, and nothing hangs.  The address encodes the source line of the 
 forks a child that launches a marked kernel) checks the abort and the message.  Still open: ~19 bodies need a port, and a real model that reaches one now dies at it
 instead of producing silently wrong output or hanging; only the iq3 MTP and Q5_K_M configs have been smoke-tested.
 `dec_moe_parity --kq` is NOT implicated (no kernel-log entry at its run times).
+
+## Full-suite status after the 2026-12-20 work: 289 of 305 run tests pass, 16 fail (list below), 10 NVIDIA-only tests DISABLED
+
+**Build flag.**  About 25 translation units (`native_bf16.cu`, the mmvq family, ...) were built with clang's `-ffast-math`, which reassociates and drops `x + 0.0f`;
+nvcc's `--use_fast_math` does neither.  `BASALT_FAST_MATH_FLAG` is now the nvcc-equivalent subset on HIP (`-fgpu-flush-denormals-to-zero
+-fno-hip-fp32-correctly-rounded-divide-sqrt`).  Fixed by it: `mmvf_multi_parity`, `ple_win_parity`, `ple_key_rows_parity`.  Speed on iq3 / Q5_K_M: neutral
+(code 1.000 / 0.978, prose 0.996 / 0.990, sd 2-7 %).  Also fixed: `silu_parity` (`silu_quotient` used `expf`, its contract is `__expf`), `dm_table_put_parity`
+(the test's legacy-stream `cudaMemset` raced the non-blocking stream; now `cudaMemsetAsync` on it), `hc8_parity` (hipBLAS bf16 GEMM is 3-4e-5 off the double
+reference, tolerance 1e-4 on AMD), `qsa_prompt_attn_parity` (formats the device refuses or that need NVFP4 are reported SKIPPED).
+
+**DISABLED on HIP (`basalt_gpu_test_nvidia_only`, "Not Run (Disabled)"): kernels that need NVIDIA-only PTX and trap:** `qsa_prompt_union_parity`,
+`cls_encoder_parity`, `pool_encoder_parity`, `dense_ops_parity`, `peer_tile_parity`, `qsa_two_pass_parity`, `qsa_verify_attn_parity`,
+`prefill_fused_refusal_test`, `prefill_hc_up_mix_q_test`, `qsa_seg_parity`.
+
+**Still failing (16), by what they look like:**
+- NVFP4, no RDNA3 path (gate): `qsa_dec_fused_fp4_parity`, `qsa_dec_fused_fp4_split_parity`.
+- MXFP4 mmq returns NaN (maybe a real e8m0-scale bug): `prefill_mmq_tiles_test` (mxfp4 rows), `prefill_mmq_mxfp4_test`.
+- Fused vs two-step differ bitwise (likely the matrix-core emulation's accumulation order, not bit-matchable): `prefill_hc_up_mix_test` (bf16, T >= 33),
+  `qsa_scores_parity`, `qsa_dec_fused_parity` (int8), `gqa_window_parity` (int8 vs the fp16 path), `e4m3_producers_test` (gdn yq).
+- Pageable host memory handed to a kernel (needs HMM/XNACK or a mapped pool): `kv_q4_parity`.
+- HIP graph-capture failure behaviour: `batch_graph_memory_test` (4 checks).
+- Others: `prefill_fused_iq_test` (v1 pairs refused on HIP), `exl3_gpu_parity` (grouped GEMM far off the double reference), `native_expert_parity_glm5next` (iq1_s clamp).

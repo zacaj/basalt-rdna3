@@ -33,6 +33,13 @@
 namespace K = basalt::kernels;
 
 namespace {
+// Relative error allowed between a bf16 GEMM and the same product in double, and between its whole and row-sliced forms (the library may pick another
+// reduction for a slice).  hipBLAS(Lt)'s bf16 GEMM lands at 3-4e-5 on the 512-token down projection where cuBLAS's is under 2e-5.
+#if defined(__HIP_PLATFORM_AMD__)
+constexpr double kGemmRelTol = 1e-4;
+#else
+constexpr double kGemmRelTol = 2e-5;
+#endif
 
 uint16_t bf16(float x) {
     uint32_t u;
@@ -283,13 +290,13 @@ int main(int argc, char** argv) {
         }
         // Slicing may select another cuBLAS reduction. Compare both reductions to the bf16-rounded weights in
         // double, separately from the approximation introduced by rounding the 8-bit copy to bf16.
-        const bool sliced = es.rel() < 2e-5;
+        const bool sliced = es.rel() < kGemmRelTol;
         std::printf("%s: vs bf16 max abs %.3e (rel %.3e) | vs the copy in double max abs %.3e (rel %.3e) | sliced vs whole "
                     "rel %.1e\n", s.what, eb.abs, eb.rel(), ex.abs, ex.rel(), es.rel());
         expect(ex.rel() < 5e-3, "the product against the copy in double");
         expect(eb.rel() < 5e-2, "the product against bf16");
         std::printf("  vs rounded copy in double: whole rel %.1e, sliced rel %.1e\n", exact_whole.rel(), exact_sliced.rel());
-        expect(exact_whole.rel() < 2e-5 && exact_sliced.rel() < 2e-5, "the products against the rounded copy in double");
+        expect(exact_whole.rel() < kGemmRelTol && exact_sliced.rel() < kGemmRelTol, "the products against the rounded copy in double");
         expect(sliced, "row slices");
         cudaFree(dX); cudaFree(Y0); cudaFree(Y1); cudaFree(Y2);
     }

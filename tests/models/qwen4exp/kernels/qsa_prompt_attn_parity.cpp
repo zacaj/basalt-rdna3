@@ -45,6 +45,14 @@
 namespace k = basalt::kernels;
 
 namespace {
+// A kernel that refuses the pools: on AMD the formats whose tile needs more than gfx11's 64 KiB of shared memory (cudaFuncSetAttribute fails, the
+// launcher returns false: the engine never selects them there), so that format is reported as skipped; anywhere else it is a failure.
+struct Refused {};
+#if defined(__HIP_PLATFORM_AMD__)
+#define REFUSED() throw Refused{}
+#else
+#define REFUSED() std::exit(2)
+#endif
 void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", w, cudaGetErrorString(e)); std::exit(2); }
 }
@@ -180,7 +188,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
     auto new_run = [&]() {
         if (!k::qsa_prompt_attn_batch(d_q, pl, d_ids, d_steps, cap, s, d_new, nq, nullptr)) {
             std::fprintf(stderr, "qsa_prompt_attn_batch refused the pools\n");
-            std::exit(2);
+            REFUSED();
         }
     };
     old_run();
@@ -295,7 +303,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
         auto fused_run = [&]() {
             if (!k::qsa_prompt_attn_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_a, nq, nullptr)) {
                 std::fprintf(stderr, "qsa_prompt_attn_gated refused the pools\n");
-                std::exit(2);
+            REFUSED();
             }
         };
         auto ref_run = [&]() {
@@ -303,7 +311,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
                 k::fwht256_cuda(d_q, d_qr, nq * NH, nullptr);
                 if (!k::qsa_prompt_attn_batch(d_qr, pl, d_ids, d_steps, cap, s, d_at, nq, nullptr)) {
                     std::fprintf(stderr, "qsa_prompt_attn_batch refused the pools\n");
-                    std::exit(2);
+            REFUSED();
                 }
                 k::fwht256_inplace_cuda(d_at, nq * NH, nullptr);
                 basalt::prefill::gate_attn(d_at, d_qf, d_b, nq, nullptr);
@@ -380,7 +388,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
         if (!k::qsa_prompt_attn_union(d_uq, pl, d_ids, d_steps, cap, us, d_union, nullptr, nullptr, nq, d_uscratch,
                                       uscratch, nullptr)) {
             std::fprintf(stderr, "qsa_prompt_attn_union refused the pools\n");
-            std::exit(2);
+            REFUSED();
         }
         ck(cudaDeviceSynchronize(), "union");
         std::vector<float> un((size_t) nq * us.n_head * HD);
@@ -429,13 +437,26 @@ int main(int argc, char** argv) {
     const int64_t nq = argc > 2 ? std::atoll(argv[2]) : 2048;
     const int reps = argc > 3 ? std::atoi(argv[3]) : 5;
     int fails = 0;
-    fails += run(1, ctx, nq, reps);
-    fails += run(0, ctx, nq, reps);   // FP16 KV
+    auto attempt = [&](int fmt, int64_t c, int64_t n) {
+#if defined(__HIP_PLATFORM_AMD__)
+        if (fmt == 3) {   // NVFP4 KV: its warp kernel is mma.sync / fp4-conversion code with no RDNA3 form (the kernel traps)
+            std::printf("SKIPPED format 3 (NVFP4) ctx %lld: no RDNA3 path\n", (long long) c);
+            return;
+        }
+#endif
+        try {
+            fails += run(fmt, c, n, reps);
+        } catch (const Refused&) {
+            std::printf("SKIPPED format %d ctx %lld: the device refused its pools\n", fmt, (long long) c);
+        }
+    };
+    attempt(1, ctx, nq);
+    attempt(0, ctx, nq);   // FP16 KV
     // NVFP4 KV: the v3 warp kernel, bounded by int8/fp16's thresholds.
-    fails += run(3, ctx, nq, reps);
-    fails += run(3, 1500, std::min<int64_t>(nq, 1500), reps);
-    fails += run(1, 1500, std::min<int64_t>(nq, 1500), reps);   // short context: the selection is every cell
-    fails += run(1, 2100, std::min<int64_t>(nq, 256), reps);    // the identity-to-sparse edge
+    attempt(3, ctx, nq);
+    attempt(3, 1500, std::min<int64_t>(nq, 1500));
+    attempt(1, 1500, std::min<int64_t>(nq, 1500));   // short context: the selection is every cell
+    attempt(1, 2100, std::min<int64_t>(nq, 256));    // the identity-to-sparse edge
     std::printf("FAILURES: %d\n", fails);
     return fails;
 }
