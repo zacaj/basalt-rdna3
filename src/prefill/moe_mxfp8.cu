@@ -108,13 +108,18 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
     // gfx1100 has no block-scaled FP8 MMA: both operands widen to fp16 exactly (E4M3 codes; E2M1 codes in bits 5..2), the k32 product is
     // two fp16 k16 WMMA steps (fp32 accumulation, the products exact), and the UE8M0 scales of A's row and B's column multiply the
     // k32 partial sum (powers of two, exact) before it joins c. A fragment register holds 4 consecutive k of one row/column; the fp16
-    // fragment's slots take its bytes 0, 1 and 2, 3, the same permutation of k on A and B.
+    // fragment's slots take its bytes 0, 1 and 2, 3, the same permutation of k on A and B. A's scale word is the row's 4 block
+    // scales (byte KS for this step), held by lane 4 g (row g) and 4 g + 1 (row g + 8); B's is the whole word of 4 blocks (W8: any
+    // lane of the column's quad) or, with E2M1 weights, one block's byte per lane (lane tig holds block tig: this step's is lane KS).
     const int lane = threadIdx.x & 31, tig = lane & 3;
     const unsigned q = (unsigned) lane & ~3u;
     const float sa_lo = ue8m0_scale((__shfl_sync(0xffffffffu, sfa, (int) q) >> (KS * 8)) & 0xFFu);        // row group
     const float sa_hi = ue8m0_scale((__shfl_sync(0xffffffffu, sfa, (int) (q | 1u)) >> (KS * 8)) & 0xFFu);   // row group + 8
-    const float sb0 = ue8m0_scale((__shfl_sync(0xffffffffu, sfb, (2 * tig) << 2) >> (KS * 8)) & 0xFFu);        // column 2 tig
-    const float sb1 = ue8m0_scale((__shfl_sync(0xffffffffu, sfb, (2 * tig + 1) << 2) >> (KS * 8)) & 0xFFu);    // column 2 tig + 1
+    const int n0 = 2 * tig, n1 = 2 * tig + 1;   // this lane's two columns
+    const float sb0 = BF4 ? ue8m0_scale(__shfl_sync(0xffffffffu, sfb, (n0 << 2) + KS) & 0xFFu)
+                          : ue8m0_scale((__shfl_sync(0xffffffffu, sfb, n0 << 2) >> (KS * 8)) & 0xFFu);
+    const float sb1 = BF4 ? ue8m0_scale(__shfl_sync(0xffffffffu, sfb, (n1 << 2) + KS) & 0xFFu)
+                          : ue8m0_scale((__shfl_sync(0xffffffffu, sfb, n1 << 2) >> (KS * 8)) & 0xFFu);
     float t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const unsigned a0l = e4m3x2_f16x2(a[0]), a0h = e4m3x2_f16x2(a[0] >> 16);
     const unsigned a1l = e4m3x2_f16x2(a[1]), a1h = e4m3x2_f16x2(a[1] >> 16);
@@ -487,7 +492,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
         b_base_mod16[r] = (CM || Sectors) ? 0u : (unsigned) (reinterpret_cast<uintptr_t>(base_row) & 15u);
     }
 
-    static_assert(NS == 2);
+    static_assert(NS == 1 || NS == 2);
     float acc[MT][4][4] = {};
 #pragma unroll
     for (int s0 = 0; s0 < NS - 1; ++s0) {
@@ -506,10 +511,16 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
     }
 
     for (int kt = 0; kt < nkt; ++kt) {
+        if constexpr (NS == 1) {   // one stage: its last reads are done before the copies into it
+            __syncthreads();
+            load_stage<GATHER, SWIGLU, W4>(0, kt, smem, tok_s, ntiles, brow0, cnt, first, a.a_codes, a.a_scales, a.w_cols,
+                                           w_src, row_bytes, rb, a.half);
+            cp_commit();
+        }
         // The same barrier covers the copies into this stage and the last reads from the other one.
         cp_wait<0>();
         __syncthreads();
-        if (kt + 1 < nkt) {
+        if (NS == 2 && kt + 1 < nkt) {
             load_stage<GATHER, SWIGLU, W4, CM, Sectors>((kt + 1) % NS, kt + 1, smem, tok_s, ntiles, brow0, cnt, first,
                                                         a.a_codes, a.a_scales, a.w_cols, w_src, row_bytes, rb, a.half);
             cp_commit();
