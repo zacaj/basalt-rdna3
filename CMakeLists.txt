@@ -88,9 +88,20 @@ function(basalt_gpu_test)
   endif()
 endfunction()
 
-# nvcc's --use_fast_math is clang's -ffast-math under HIP
+# A GPU test of a kernel that needs an NVIDIA-only instruction (mma.sync / TMA / clusters...): on HIP the kernel body is a __builtin_trap(), so the
+# test can only abort.  It stays registered but DISABLED there (ctest lists it as "Not Run (Disabled)"), see hip-port/KNOWN_FAILING_TESTS.md.
+function(basalt_gpu_test_nvidia_only)
+  basalt_gpu_test(${ARGN})
+  if(BASALT_BACKEND STREQUAL "HIP")
+    cmake_parse_arguments(_n "" "NAME" "" ${ARGN})
+    set_property(TEST ${_n_NAME} PROPERTY DISABLED TRUE)
+  endif()
+endfunction()
+
+# nvcc's --use_fast_math is -ftz=true -prec-div=false -prec-sqrt=false (it does NOT reassociate or drop +0.0f); clang's -ffast-math under HIP does,
+# which breaks the bitwise contracts between kernels (mmvf_multi_parity), so HIP gets the matching subset.
 if(BASALT_BACKEND STREQUAL "HIP")
-  set(BASALT_FAST_MATH_FLAG "-ffast-math")
+  set(BASALT_FAST_MATH_FLAG "-fgpu-flush-denormals-to-zero;-fno-hip-fp32-correctly-rounded-divide-sqrt")
 else()
   set(BASALT_FAST_MATH_FLAG "--use_fast_math")
 endif()

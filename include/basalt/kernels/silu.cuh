@@ -18,7 +18,7 @@ namespace basalt::kernels {
 /// tests/kernels/silu_parity.cu compares the two on all 2^32 inputs.
 __device__ __forceinline__ float silu_quotient(float g) {
 #if defined(__HIP_PLATFORM_AMD__)
-    return (g == 0.0f || g == INFINITY) ? g : g / (1.0f + expf(-g));
+    return (g == 0.0f || g == INFINITY) ? g : g / (1.0f + __expf(-g));   // the fast exp, as the reference g / (1 + __expf(-g)) it must equal
 #else
     float t = __fmul_rn(g, -1.4426950216293334961f);
     const bool low = t < -126.0f;

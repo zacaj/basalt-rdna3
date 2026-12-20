@@ -158,7 +158,7 @@ if(BUILD_TESTING)
   add_executable(qsa_prompt_union_parity tests/models/qwen4exp/kernels/qsa_prompt_union_parity.cpp)
   target_include_directories(qsa_prompt_union_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
   target_link_libraries(qsa_prompt_union_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
-  basalt_gpu_test(NAME qsa_prompt_union_parity COMMAND qsa_prompt_union_parity)
+  basalt_gpu_test_nvidia_only(NAME qsa_prompt_union_parity COMMAND qsa_prompt_union_parity)
   set_tests_properties(qsa_prompt_union_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 # the top-k's active-block bound against
