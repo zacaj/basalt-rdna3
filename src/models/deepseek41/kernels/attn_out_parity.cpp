@@ -143,16 +143,9 @@ int run(int type, int T, bool bench, dstest::Verdict& v) {
 int main() {
     dstest::check(cudaStreamCreate(&g_stream), "stream");
     dstest::Verdict v;
-#if defined(__HIP_PLATFORM_AMD__)
-    // the grouped MXFP8 kernel (mx_mmvq_grouped_kernel) has no AMD body: it faults on the unported marker
-    std::printf("mxfp8: SKIPPED (no AMD port of the grouped MXFP8 kernel)\n");
-    for (int type : {14, 13, 8})
-        for (int T : {1, 2, 3, 4, 6, 8}) run(type, T, true, v);
-#else
     for (int type : {14, 13, 8, 46})
         for (int T : {1, 2, 3, 4, 6, 8}) run(type, T, true, v);
     run(46, 16, true, v);
-#endif
     std::printf(v.failures ? "FAILED\n" : "PASS\n");
     return v.failures ? 1 : 0;
 }

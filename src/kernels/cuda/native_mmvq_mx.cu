@@ -94,12 +94,17 @@ MxDeviceInfo device_info(cudaStream_t stream) {
     return {sv > 0 ? sv : 0, iv > 0};
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800) || defined(__HIP_DEVICE_COMPILE__)
 __device__ __forceinline__ uint4 ld_cs_u4(const void* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+    const uint32_t* q = reinterpret_cast<const uint32_t*>(p);   // plain loads on this target (no cache-streaming hint)
+    return make_uint4(q[0], q[1], q[2], q[3]);
+#else
     uint4 v;
     asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
     return v;
+#endif
 }
 
 // Read-only weight load for MXFP8: wide blocks (16 or 32 warps, >= 4 superblocks per step) add a 256B L2 prefetch
@@ -107,6 +112,9 @@ __device__ __forceinline__ uint4 ld_cs_u4(const void* p) {
 // blocks keep plain __ldg to avoid L2 over-fetching across high concurrent row counts.
 template <int WPB>
 __device__ __forceinline__ uint32_t ld_mx_u32(const void* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return __ldg(reinterpret_cast<const uint32_t*>(p));   // no L2 prefetch-size hint on this target
+#else
     if constexpr (WPB >= 16) {
         uint32_t v;
         asm volatile("ld.global.nc.L2::256B.b32 %0, [%1];\n" : "=r"(v) : "l"(p));
@@ -114,6 +122,7 @@ __device__ __forceinline__ uint32_t ld_mx_u32(const void* p) {
     } else {
         return __ldg(reinterpret_cast<const uint32_t*>(p));
     }
+#endif
 }
 #endif
 
@@ -139,7 +148,7 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
                                               float* __restrict__ y_base, int n_in, int ncols, int64_t x_col_words,
                                               int64_t y_col_stride, int row0, int col0, int tid, float* s_part,
                                               const int* __restrict__ gather = nullptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800) || defined(__HIP_DEVICE_COMPILE__)
     static_assert(WPB == 8 || WPB == 16 || WPB == 32);
     static_assert(RPB == 8 || RPB == 16);
     static_assert(STAGE == 0 || (STAGE == 1 && TY == 46 && RPB == 16 && !GATHER && !PAIRS));

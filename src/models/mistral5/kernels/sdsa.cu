@@ -158,8 +158,18 @@ __global__ void idx_prepare_kernel(const float* __restrict__ q, const float* __r
 
 __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
 #if defined(__HIP_PLATFORM_AMD__)
-    (void) c; (void) a; (void) b0; (void) b1;
-    BASALT_HIP_BODY_UNPORTED();   // the block-scaled e4m3 MMA (Blackwell): gfx1100 has no FP8 matrix instruction
+    // gfx1100 has no FP8 matrix instruction: each e4m3 code widens to fp16 exactly and the k32 product is two fp16 k16 MMAs with fp32
+    // accumulation (the products are exact either way; the sums are the fp16 MMA's order, not the Blackwell tensor core's). A 8-bit
+    // fragment register holds 4 consecutive k of one row/column (tig * 4 ..); the fp16 fragment's slots tig * 2 .. and 8 + tig * 2 ..
+    // take its elements 0, 1 and 2, 3, the same permutation of k on A and B, so every product meets its partner.
+    const auto pair = [](uint32_t w, int sh) {
+        const __half2 h = __floats2half2_rn(from_e4m3((w >> sh) & 0xffu), from_e4m3((w >> (sh + 8)) & 0xffu));
+        return *reinterpret_cast<const uint32_t*>(&h);
+    };
+    ::basalt::kernels::mma_m16n8k16_f16_acc(c[0], c[1], c[2], c[3], pair(a[0], 0), pair(a[1], 0), pair(a[0], 16), pair(a[1], 16),
+                                            pair(b0, 0), pair(b0, 16));
+    ::basalt::kernels::mma_m16n8k16_f16_acc(c[0], c[1], c[2], c[3], pair(a[2], 0), pair(a[3], 0), pair(a[2], 16), pair(a[3], 16),
+                                            pair(b1, 0), pair(b1, 16));
 #else
     constexpr unsigned short z = 0;
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "

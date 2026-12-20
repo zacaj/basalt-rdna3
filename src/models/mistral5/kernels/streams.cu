@@ -139,10 +139,18 @@ __device__ __forceinline__ void step(const StepArgs& a, int r, int slice) {
     }
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+template <int Width>
+__global__ void __launch_bounds__(kThreads) step_kernel(const StepArgs a) {   // never launched on HIP (see stream_step)
+    (void) a;
+    BASALT_HIP_BODY_UNPORTED();
+}
+#else
 template <int Width>
 __global__ void __cluster_dims__(kSplit, 1, 1) __launch_bounds__(kThreads) step_kernel(const StepArgs a) {
     step<Width>(a, blockIdx.y, blockIdx.x);
 }
+#endif
 
 // step_kernel for many rows: a row a block of kSplit * kThreads threads (no cluster), slice b of it threads b * kThreads ..
 // and the sums in the same order (a slice's warps in order, then the slices in order), so the same bits.
@@ -278,10 +286,15 @@ void stream_step(float* streams, const float* update, const float* update2, cons
         throw std::runtime_error("mistral5 stream_step: width, reads or update");
     StepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, {}};
     for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
+#if defined(__HIP_PLATFORM_AMD__)
+    constexpr bool kNoClusters = true;   // gfx11 has no thread-block clusters: every row is a block of kSplit * kThreads threads (the same bits)
+#else
+    constexpr bool kNoClusters = false;
+#endif
     const bool gdp = n_reads && reads[n_reads - 1].out_bf16;
     if (!gdp && n_reads == 1 && reads[0].out_mx)
         bk::launch_pdl(step_rows_kernel<true>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
-    else if (gdp || rows >= kStepRowsFrom)   // a block a row, the same sums in the same order
+    else if (gdp || kNoClusters || rows >= kStepRowsFrom)   // a block a row, the same sums in the same order
         bk::launch_pdl(step_rows_kernel<false>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
     else {
         auto kernel = width == 3072 ? step_kernel<3072> : step_kernel<0>;

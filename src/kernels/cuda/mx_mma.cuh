@@ -10,6 +10,8 @@
 
 #include <cstdint>
 
+#include "basalt/kernels/ptx_compat.cuh"
+
 namespace basalt::kernels::mxmma {
 
 /// MXFP8's UE8M0 block scale: 2^(u - 127), 0xFF (NaN) as 0, 0 as 2^-127.
@@ -55,11 +57,12 @@ __device__ __forceinline__ uint32_t e4m3x2_half2(uint32_t w) {
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800) || defined(__HIP_DEVICE_COMPILE__)
 /// d = a b + c on mma.m16n8k16 with f16 operands and fp32 accumulation.
 __device__ __forceinline__ void mma_f16_k16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, const float (&c)[4]) {
 #if defined(__HIP_PLATFORM_AMD__)
-        BASALT_HIP_BODY_UNPORTED();   // unported PTX: mma.sync.aligned.m16n8k16.row.col.f32.f1
+    d[0] = c[0]; d[1] = c[1]; d[2] = c[2]; d[3] = c[3];
+    ::basalt::kernels::mma_m16n8k16_f16_acc(d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], b0, b1);   // the WMMA emulation
 #else
     asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
         : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
@@ -69,7 +72,8 @@ __device__ __forceinline__ void mma_f16_k16(float (&d)[4], const uint32_t (&a)[4
 /// d = a b + c on mma.m16n8k16 with bf16 operands and fp32 accumulation.
 __device__ __forceinline__ void mma_bf16_k16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, const float (&c)[4]) {
 #if defined(__HIP_PLATFORM_AMD__)
-        BASALT_HIP_BODY_UNPORTED();   // unported PTX: mma.sync.aligned.m16n8k16.row.col.f32.bf
+    d[0] = c[0]; d[1] = c[1]; d[2] = c[2]; d[3] = c[3];
+    ::basalt::kernels::mma_m16n8k16_bf16_acc(d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], b0, b1);
 #else
     asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
         : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
