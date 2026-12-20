@@ -266,3 +266,19 @@ reference, tolerance 1e-4 on AMD), `qsa_prompt_attn_parity` (formats the device 
 **Update (2026-12-20, later): known-failing / gated by decision.**  NVFP4 pair `qsa_dec_fused_fp4_parity`, `qsa_dec_fused_fp4_split_parity`: DISABLED (NVIDIA-only).
 MXFP4 and EXL3 are TODO items (`hip-port/TODO.md`, "Formats not working yet"): `prefill_mmq_mxfp4_test` and `exl3_gpu_parity` are DISABLED with the
 `known_failing` label (`basalt_gpu_test_hip_known_failing`); `prefill_mmq_tiles_test` skips its mxfp4 rows on HIP.
+
+## Status 2026-12-20 evening: 4 of 299 run tests fail (plus 14 DISABLED: 10 NVIDIA-only + the NVFP4 pair + `prefill_fused_iq_test`, `batch_graph_memory_test`, and the `known_failing` MXFP4/EXL3 tests)
+
+Fixed since the section above: `prefill_fused_iq_test` (the v1/v2 fused native kernels do not exist on AMD: DISABLED as NVIDIA-only), `batch_graph_memory_test` (HIP
+instantiates a graph without taking device memory, so the test's "no memory" injection never fails: DISABLED, driver difference), `kv_q4_parity` (the test's host
+pools were pageable `std::vector`s: now `cudaHostRegister`ed, the NVFP4 append check passes), `native_expert_parity_glm5next` (IQ1_S's old vecdot was missing
+`BASALT_FP_CONTRACT`), `qsa_scores_parity` (`idx_dot4`: one explicit fma chain for the four scorers).
+
+**Still failing (all "fused kernel vs the separate kernels, bitwise"; not yet root-caused):**
+- `qsa_dec_fused_parity` (int8): `qsa_dec_kv_post` vs separate rope/norm/quantize/pool: 1 k code and 5840 pooled values differ.  The fused body re-implements
+  `native_qsa.cu`'s norm and `native_rope.cu`'s rotation with explicit IEEE helpers.
+- `gqa_window_parity`: the int8 window attention is not bitwise the fp16 path on the decoded cache (14 of 14 windows; widths and segments are bitwise).
+- `prefill_hc_up_mix_test`: the fused bf16 gr_up_mix differs from the two steps from T = 33 (matrix-core accumulation order is the suspect).
+- `e4m3_producers_test`: only gdn_recurrence's fused int8 quantize (`yq`) differs from `i8::quantize` of its y16.
+Tried and ruled out for these four: the fast-math subset (no effect either way), and exactly-rounded division in every TU (`-fno-hip-fp32-correctly-rounded-divide-sqrt` dropped:
+same four fail), so it is not the `__fdiv_rn` shim (`(a)/(b)`).
