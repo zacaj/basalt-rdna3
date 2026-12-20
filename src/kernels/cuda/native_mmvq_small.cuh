@@ -103,6 +103,13 @@ __device__ __forceinline__ float small_q8_dot(const Q80Block* __restrict__ w,
     return d0 * d1 * float(sumi);
 }
 
+// Q8_0 accumulate with the fma pinned: every Q8_0 kernel (the one-row bodies and the generic multi kernel) must round
+// acc + (d0 * d1) * sumi the same way, and clang's fusion choice differs between template instantiations.
+__device__ __forceinline__ float q80_fma(float acc, float d0, float d1, int sumi) {
+    BASALT_FP_NOCONTRACT
+    return __fmaf_rn(d0 * d1, float(sumi), acc);
+}
+
 // Q8_0 weight words and scales, plain or (Stream) cache-streaming; the same values either way.
 template<bool Stream> __device__ __forceinline__ int q80_word(const int8_t* qs, int i32) {
     if constexpr (Stream) {
@@ -118,6 +125,18 @@ template<bool Stream> __device__ __forceinline__ float q80_scale(const Q80Block*
     BASALT_FP_NOCONTRACT
     if constexpr (Stream) return __half2float(__ldcs(&b->d));
     else return b->d;
+}
+template<bool Stream> __device__ __forceinline__ float small_q8_acc_s(float acc, const Q80Block* __restrict__ w,
+                                                                    const Q81Block* __restrict__ x, int iqs) {
+    BASALT_FP_NOCONTRACT
+    int sumi = 0;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int v = q80_word<Stream>(w->qs, iqs + i);
+        const int u = reinterpret_cast<const int*>(x->qs)[iqs + i];
+        sumi = DP4A(v, u, sumi);
+    }
+    return q80_fma(acc, q80_scale<Stream>(w), __low2float(x->ds), sumi);
 }
 template<bool Stream> __device__ __forceinline__ float small_q8_dot_s(const Q80Block* __restrict__ w,
                                                                     const Q81Block* __restrict__ x, int iqs) {
@@ -243,7 +262,7 @@ __device__ __forceinline__ void small_q80_body(const Q80Block* __restrict__ w, c
                         int sumi = 0;
                         sumi = DP4A(v0[i][p], u[kqs], sumi);
                         sumi = DP4A(v1[i][p], u[kqs + 1], sumi);
-                        tmp[j][i] += d0[i][p] * d1 * float(sumi);
+                        tmp[j][i] = q80_fma(tmp[j][i], d0[i][p], d1, sumi);
                     }
                 }
             }
@@ -255,7 +274,7 @@ __device__ __forceinline__ void small_q80_body(const Q80Block* __restrict__ w, c
             if (row0 + i < n_out) {
                 const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
                 if constexpr (NCOLS == 1) {
-                    tmp[0][i] += small_q8_dot_s<Stream>(w + block, x + kbx, kqs);
+                    tmp[0][i] = small_q8_acc_s<Stream>(tmp[0][i], w + block, x + kbx, kqs);
                 } else {
                     const int a0 = q80_word<Stream>(w[block].qs, kqs), a1 = q80_word<Stream>(w[block].qs, kqs + 1);
                     const float d = q80_scale<Stream>(w + block);
@@ -266,7 +285,7 @@ __device__ __forceinline__ void small_q80_body(const Q80Block* __restrict__ w, c
                         int sumi = 0;
                         sumi = DP4A(a0, u[kqs], sumi);
                         sumi = DP4A(a1, u[kqs + 1], sumi);
-                        tmp[j][i] += d * __low2float(xj->ds) * float(sumi);
+                        tmp[j][i] = q80_fma(tmp[j][i], d, __low2float(xj->ds), sumi);
                     }
                 }
             }

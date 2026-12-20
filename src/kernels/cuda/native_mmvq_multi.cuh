@@ -263,6 +263,10 @@ struct SmallTraits {
     struct W { const Weight* w; };
     __device__ static W load(const Block* __restrict__ w, int) { return W{w}; }
     __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int k) { return small_q8_dot(r.w, x, k); }
+    // Q8_0 accumulates with the one-row kernel's pinned fma (small_q80_body), the others as `acc + apply`
+    __device__ static float acc(float a, const W& r, const Q81Block* __restrict__ x, int k) {
+        return small_q8_acc_s<false>(a, r.w, x, k);
+    }
 };
 
 // NW warps per block and ROWS rows per block. The EXACT layout (NW = 4, ROWS = 1, or 4 for small K) is the
@@ -271,6 +275,8 @@ struct SmallTraits {
 // equal to ncols = 1 only to float rounding (the cross-warp reduction groups partial sums differently).
 bool g_multi_exact = true;   // the upstream layout is not the default
 
+template<typename F> struct HasAcc : std::false_type {};
+template<> struct HasAcc<SmallTraits<Q80Block, 8>> : std::true_type {};
 template<typename F, int NCOLS, int NW, int ROWS>
 __device__ __forceinline__ void mmvq_multi_body(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
                                                 float* __restrict__ y, int n_in, int n_out, int bx) {
@@ -291,7 +297,11 @@ __device__ __forceinline__ void mmvq_multi_body(const typename F::Block* __restr
                 const typename F::W wv = F::load(w + block, kqs);      // once per (row, block)
 #pragma unroll
                 for (int j = 0; j < NCOLS; ++j)                         // then per column
-                    tmp[j][i] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
+                {
+                    const Q81Block* xj = x + std::size_t(j) * x_stride + kby;
+                    if constexpr (HasAcc<F>::value) tmp[j][i] = F::acc(tmp[j][i], wv, xj, kqs);
+                    else tmp[j][i] += F::apply(wv, xj, kqs);   // kept inline: fusion differs across a call boundary
+                }
             }
         }
     }
