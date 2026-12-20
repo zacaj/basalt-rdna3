@@ -49,7 +49,16 @@ constexpr int kPLd = kMmaCells + 8;     // 40 halves
 constexpr int kBlockHeads = 32;         // 2 blocks of 32 heads = 64 heads total
 constexpr int kThreads = 512;           // 16 warps/block (4 warps/sub-core)
 
-constexpr size_t kSmemBytes = (size_t) (kBlockHeads * kLd + kMmaCells * kLd + kBlockHeads * kPLd) * 2 +
+// AMD (64 KiB of LDS a workgroup): Q does not stay in shared memory. It is staged in the K tile's buffer, read into registers
+// once (a warp's slice of Q is the same for every tile) and the buffer then takes the K tiles.
+#if defined(__HIP_PLATFORM_AMD__)
+constexpr int kQSmemRows = 0;
+#else
+constexpr int kQSmemRows = kBlockHeads;
+#endif
+static_assert(kBlockHeads == kMmaCells, "the AMD path stages Q in the K tile buffer");
+
+constexpr size_t kSmemBytes = (size_t) (kQSmemRows * kLd + kMmaCells * kLd + kBlockHeads * kPLd) * 2 +
                               (2 * (size_t) kBlockHeads * kMmaCells + 2 * kBlockHeads) * sizeof(float) +
                               kMmaCells * sizeof(int);
 
@@ -75,8 +84,13 @@ template <bool kPacked>
 __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bool sparse) {
     extern __shared__ __align__(128) unsigned char smraw[];
     constexpr int M = kBlockHeads;
+#if defined(__HIP_PLATFORM_AMD__)
+    uint16_t* ks = reinterpret_cast<uint16_t*>(smraw);
+    uint16_t* qh = ks;   // staging only: see kQSmemRows
+#else
     uint16_t* qh = reinterpret_cast<uint16_t*>(smraw);
     uint16_t* ks = qh + M * kLd;
+#endif
     uint16_t* ph = ks + kMmaCells * kLd;
     float* sp = reinterpret_cast<float*>(ph + M * kPLd);   // [2][M][32]
     float* alpha_s = sp + 2 * M * kMmaCells;
@@ -105,6 +119,19 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
             make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
     }
 
+#if defined(__HIP_PLATFORM_AMD__)
+    // This warp's Q fragments for the whole QK^T (kk = 0..7: 32-dim pairs of its half of the dims), kept for every tile.
+    uint32_t qf0[8][4], qf1[8][4];
+    __syncthreads();
+#pragma unroll
+    for (int kk = 0; kk < 8; ++kk) {
+        const int kb = (kh * 16 + kk * 2) * 16;
+        ldsm4(qf0[kk], qh + (rg * 16 + (id & 1) * 8 + r8) * kLd + kb + (id >> 1) * 8);
+        ldsm4(qf1[kk], qh + (rg * 16 + (id & 1) * 8 + r8) * kLd + kb + 16 + (id >> 1) * 8);
+    }
+    // the first tile's loop starts with a __syncthreads (the K tiles overwrite the staging)
+#endif
+
     float m[2], l[2];
     m[0] = a.sinks[h0 + w * 2];
     m[1] = a.sinks[h0 + w * 2 + 1];
@@ -132,10 +159,16 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
 #pragma unroll
             for (int kk = 0; kk < 8; ++kk) {
                 const int kb = (kh * 16 + kk * 2) * 16;
-                uint32_t b[4], ah0[4], ah1[4];
+                uint32_t b[4];
                 ldsm4(b, ks + (cp * 8 + r8) * kLd + kb + id * 8);
+#if defined(__HIP_PLATFORM_AMD__)
+                const uint32_t(&ah0)[4] = qf0[kk];
+                const uint32_t(&ah1)[4] = qf1[kk];
+#else
+                uint32_t ah0[4], ah1[4];
                 ldsm4(ah0, qh + (rg * 16 + (id & 1) * 8 + r8) * kLd + kb + (id >> 1) * 8);
                 ldsm4(ah1, qh + (rg * 16 + (id & 1) * 8 + r8) * kLd + kb + 16 + (id >> 1) * 8);
+#endif
                 uint32_t ch[2] = {0u, 0u};
                 mma16816_hacc(ch, ah0, b[0], b[1]);
                 mma16816_hacc(ch, ah1, b[2], b[3]);

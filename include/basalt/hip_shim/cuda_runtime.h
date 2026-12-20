@@ -67,6 +67,7 @@ using cudaFunction_t = hipFunction_t;
 #define cudaMemcpyDefault hipMemcpyDefault
 
 // Stream / event / allocation / capture / pointer flags
+#define cudaStreamDefault hipStreamDefault
 #define cudaStreamNonBlocking hipStreamNonBlocking
 #define cudaEventDisableTiming hipEventDisableTiming
 #define cudaHostAllocDefault hipHostMallocDefault

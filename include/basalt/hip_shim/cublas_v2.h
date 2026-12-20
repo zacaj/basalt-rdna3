@@ -13,6 +13,7 @@ typedef hipblasOperation_t cublasOperation_t;
 #define CUBLAS_OP_T HIPBLAS_OP_T
 #define CUBLAS_COMPUTE_32F HIPBLAS_COMPUTE_32F
 #define CUBLAS_GEMM_DEFAULT HIPBLAS_GEMM_DEFAULT
+#define CUBLAS_GEMM_DEFAULT_TENSOR_OP HIPBLAS_GEMM_DEFAULT   // hipBLAS has no separate tensor-op flag: the default may use WMMA
 #define CUBLAS_DEFAULT_MATH 0
 #define cublasCreate hipblasCreate
 #define cublasDestroy hipblasDestroy
