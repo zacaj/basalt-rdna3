@@ -94,9 +94,8 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
 namespace {
 // The shared expert's per-token gate as its own kernel applied it: a separate IEEE product, never fused into the sum.
 __device__ __forceinline__ float sh_mul(float a, float b) {
-    float d;
-    d = ::basalt::kernels::mul_ftz(a, b);
-    return d;
+    // mul.rn.f32 as before: __fmul_rn is the IEEE product (never fused) and keeps denormals, which mul_ftz would flush
+    return __fmul_rn(a, b);
 }
 __global__ void dm_combine_kernel(const float* __restrict__ parts, const float* peer_rows, const float* cpu_rows,
                                   const DmPlan* __restrict__ plan, const float* __restrict__ weights,
