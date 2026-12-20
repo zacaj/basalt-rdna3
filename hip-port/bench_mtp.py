@@ -23,7 +23,7 @@ from tokenizer import Tokenizer  # noqa: E402
 
 PROMPTS = Path("/var/home/zacaj/bin/model-configs/bench/prompts")
 GGUF = "/mnt/S980-A/export/models/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf"
-PACK = "/mnt/S980-A/export/models/Qwen4-35B-A3B-IQ3_XXS-mtp.basalt"
+PACK = "/mnt/S980-A/export/models/Qwen4-35B-A3B-IQ3_XXS-mtp-thin.basalt"
 PLAIN = "/mnt/S980-A/export/models/Qwen4-35B-A3B-IQ3_XXS.basalt"   # no drafter in it: the "off" rows (it is faster than the MTP pack with spec 0)
 BENCH = "/var/home/zacaj/bin/model-configs/bench/bench.py"
 SERVE_PORT = 3013
