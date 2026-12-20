@@ -24,8 +24,16 @@ __device__ __forceinline__ void q8_1_put(float xi, Q81* y, int64_t i) {
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
         sum += __shfl_xor_sync(0xffffffffu, sum, o);
     }
+#if defined(__HIP_PLATFORM_AMD__)
+    // native_quantize_q8_1 is built with the approximate divide (BASALT_FAST_MATH_FLAG: x * rcp(d)); this TU is not,
+    // and a value near a rounding tie goes the other way with the exact quotient, so the product is written out
+    const float d = basalt::kernels::q8_1_finite(amax / 127.0f);
+    const float q = roundf(xi * __builtin_amdgcn_rcpf(d));
+    y[i / 32].qs[i % 32] = amax == 0.0f ? (int8_t) 0 : (int8_t) (q > 127.0f ? 127.0f : q < -127.0f ? -127.0f : q);
+#else
     const float d = basalt::kernels::q8_1_finite(amax / 127.0f);
     y[i / 32].qs[i % 32] = basalt::kernels::q8_1_quant(xi, d, amax);
+#endif
     if (i % 32 == 0) y[i / 32].ds = basalt::kernels::q8_1_ds(d, sum);
 }
 

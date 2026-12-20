@@ -694,13 +694,14 @@ gdp_scan_prompt_kernel(const float* __restrict__ conv, int64_t ld, const float* 
 #pragma unroll
                 for (int j = 0; j < N; ++j) {
                     float sk = decay * x[j];
+                    if (j > 0) sk = __fmaf_rn(decay, x[j], __fmul_rn(d[0], sc[1 + N + (j - 1)]));   // the contraction the CUDA build makes: the first product is the fma's multiplicand pair
 #pragma unroll
-                    for (int q = 0; q < j; ++q) sk += d[q] * sc[1 + N + q * (2 * N - q - 1) / 2 + (j - q - 1)];
+                    for (int q = 1; q < j; ++q) sk = __fmaf_rn(d[q], sc[1 + N + q * (2 * N - q - 1) / 2 + (j - q - 1)], sk);
                     d[j] = sc[1 + j] * (row[VOFF + j * kScanBlkRows + vl] - sk);
                 }
-                float o = decay * x[N];
+                float o = __fmaf_rn(decay, x[N], __fmul_rn(d[0], sc[1 + N + N * (N - 1) / 2]));
 #pragma unroll
-                for (int j = 0; j < N; ++j) o += d[j] * sc[1 + N + N * (N - 1) / 2 + j];
+                for (int j = 1; j < N; ++j) o = __fmaf_rn(d[j], sc[1 + N + N * (N - 1) / 2 + j], o);
                 if (part == 0 && out) out[((size_t) r * heads + h) * kGdpV + v] = o * qscale;
 #pragma unroll
                 for (int c = 0; c < 4; ++c) {

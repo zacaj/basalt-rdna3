@@ -82,7 +82,7 @@ __device__ __forceinline__ void step(const StepArgs& a, int r, int slice) {
         for (int s = 0; s < kStreams; ++s) {
             float xs = x[(size_t) s * W + i];
             if (a.write) {
-                xs = xs * ret[s] + u * wr[s];
+                xs = __fmaf_rn(xs, ret[s], __fmul_rn(u, wr[s]));
                 x[(size_t) s * W + i] = xs;
             }
             v[s][k] = xs;
@@ -99,9 +99,9 @@ __device__ __forceinline__ void step(const StepArgs& a, int r, int slice) {
             float t = 0.f;
             if (in)
 #pragma unroll
-                for (int s = 0; s < kStreams; ++s) t += f[j][s] * v[s][k];
+                for (int s = 0; s < kStreams; ++s) t = __fmaf_rn(f[j][s], v[s][k], t);
             o[j][k] = t;
-            ss[j] += t * t;
+            ss[j] = __fmaf_rn(t, t, ss[j]);
         }
     }
     // the row's sums: each block's in warp order, then the cluster's in block order
@@ -184,7 +184,7 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
         for (int s = 0; s < kStreams; ++s) {
             float xs = x[(size_t) s * W + i];
             if (a.write) {
-                xs = xs * ret[s] + u * wr[s];
+                xs = __fmaf_rn(xs, ret[s], __fmul_rn(u, wr[s]));
                 x[(size_t) s * W + i] = xs;
             }
             v[s][k] = xs;
@@ -206,9 +206,9 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
             float t = 0.f;
             if (in)
 #pragma unroll
-                for (int s = 0; s < kStreams; ++s) t += f[j][s] * v[s][k];
+                for (int s = 0; s < kStreams; ++s) t = __fmaf_rn(f[j][s], v[s][k], t);
             o[j][k] = t;
-            ss[j] += t * t;
+            ss[j] = __fmaf_rn(t, t, ss[j]);
         }
     }
 #pragma unroll
