@@ -47,8 +47,8 @@ __device__ __forceinline__ void rope_row(float* row, int pos, int d, const RopeA
             rope_scaled_angle(theta_extrap, ra.freq_scale, ra.corr_low, ra.corr_high, ra.ext_factor, ra.mscale, pair, c, s);
         }
         const float a = row[pair], b = row[pair + ROT / 2];
-        r0 = a * c - b * s;
-        r1 = a * s + b * c;
+        r0 = __fsub_rn(__fmul_rn(a, c), __fmul_rn(b, s));
+        r1 = __fadd_rn(__fmul_rn(a, s), __fmul_rn(b, c));
     }
     __syncthreads();
     if (pair < ROT / 2) {
@@ -151,7 +151,7 @@ __device__ __forceinline__ void indexer_append_row(const float* raw, int pos, co
         if (d < ROT) {
             const int pair = d % (ROT / 2);
             const float a = values[pair], z = values[pair + ROT / 2];
-            y = d < ROT / 2 ? a * c - z * sn : a * sn + z * c;
+            y = d < ROT / 2 ? __fsub_rn(__fmul_rn(a, c), __fmul_rn(z, sn)) : __fadd_rn(__fmul_rn(a, sn), __fmul_rn(z, c));
         }
         pooled[std::size_t(b) * ps + d] = y;
         if (pos == 0) dead[d] = y;
@@ -216,7 +216,7 @@ __device__ __forceinline__ void indexer_append_reg(float incoming, int pos, floa
         if (d < ROT) {
             const int pair = d % (ROT / 2);
             const float a = values[pair], z = values[pair + ROT / 2];
-            y = d < ROT / 2 ? a * c - z * sn : a * sn + z * c;
+            y = d < ROT / 2 ? __fsub_rn(__fmul_rn(a, c), __fmul_rn(z, sn)) : __fadd_rn(__fmul_rn(a, sn), __fmul_rn(z, c));
         }
         pooled[std::size_t(b) * ps + d] = y;
         if (pos == 0) {

@@ -61,7 +61,7 @@ __device__ __forceinline__ float div_approx_ftz(float a, float b) {
 }
 __device__ __forceinline__ float div_rn(float a, float b) {
 #if defined(__HIP_PLATFORM_AMD__)
-    return a / b;
+    return __fdiv_rn(a, b);   // the shim's correctly rounded divide (a plain / is approximate in a fast-math TU)
 #else
     float r;
     asm("div.rn.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));

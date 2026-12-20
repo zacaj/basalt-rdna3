@@ -292,3 +292,8 @@ unchanged afterwards (same 4 failures), `hip_unported_fault_test` passes, iq3 sm
 ## e4m3_producers_test: fixed
 
 `gdn_out_norm_token_kernel`'s I8 instantiation differed from the Half one by 1 f16 ulp on ~1 element in 10^6 (sigmoid gate only): clang regrouped the inlined sigmoid divide with the multiply chain per instantiation. Fix: the value is computed by one `__noinline__` `gate_norm_val` (HIP only) with explicit `__fmul_rn`. Same trick may help the other 3 fused-vs-separate failures.
+
+
+## qsa_dec_fused_parity: fixed
+
+Two causes: (1) rope `a*c - z*s` fused to fma differently in the fused and separate kernels, now explicit `__fmul_rn`/`__fsub_rn`/`__fadd_rn` in `native_qsa_indexer_body.inc`, `qsa_dec_fused_body.inc`, `native_rope.cu`; (2) `__fdiv_rn`/`div_rn` on HIP was a plain `/`, which is approximate in the fast-math TUs, so the fused k quantize diverged from `kv_q8.cu`. The shim's `__fdiv_rn` is now rcp + one fma correction (exact for normal operands). Remaining failures: `gqa_window_parity`, `prefill_hc_up_mix_test`.

@@ -67,7 +67,7 @@ __device__ __forceinline__ void append_one(const float* __restrict__ raw, const 
             rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
         }
         const float a = values[pair], z = values[pair + ROT / 2];
-        y = d < ROT / 2 ? a * c - z * s : a * s + z * c;
+        y = d < ROT / 2 ? __fsub_rn(__fmul_rn(a, c), __fmul_rn(z, s)) : __fadd_rn(__fmul_rn(a, s), __fmul_rn(z, c));
     }
     pooled[std::size_t(b) * ps + d] = y;
     if (pos == 0) dead[d] = y;
@@ -145,7 +145,7 @@ __device__ __forceinline__ float pooled_value(const float* values, int d, int ro
             rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
         }
         const float a = values[pair], z = values[pair + ROT / 2];
-        y = d < ROT / 2 ? a * c - z * s : a * s + z * c;
+        y = d < ROT / 2 ? __fsub_rn(__fmul_rn(a, c), __fmul_rn(z, s)) : __fadd_rn(__fmul_rn(a, s), __fmul_rn(z, c));
     }
     return y;
 }

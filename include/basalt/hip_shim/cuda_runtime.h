@@ -366,7 +366,22 @@ __device__ __forceinline__ unsigned long long _basalt_match_any_sync(MaskT mask,
 
 // The correctly rounded divide, reciprocal and square root: plain IEEE operations under HIP's default correctly-rounded
 // divide/sqrt, since HIP's own __fdiv_rn and friends call an ocml routine that this ROCm's device library does not export.
-#define __fdiv_rn(a, b) ((a) / (b))
+// In a TU built with -fno-hip-fp32-correctly-rounded-divide-sqrt (the fast-math list) a plain `/` is approximate, so __fdiv_rn
+// is a reciprocal plus one fma correction step, which is the correctly rounded quotient for normal operands; anything
+// else (zero/inf/nan, subnormal operands or results) takes the plain divide.
+__device__ __forceinline__ float basalt_fdiv_rn(float a, float b) {
+    const float ab = __builtin_fabsf(a), bb = __builtin_fabsf(b);
+    if (!(bb >= 1.1754944e-38f && bb <= 1.0e38f && ab >= 1.1754944e-30f && ab <= 1.0e38f)) return a / b;
+#if defined(__HIP_DEVICE_COMPILE__)
+    const float r = __builtin_amdgcn_rcpf(b);
+#else
+    const float r = 1.0f / b;
+#endif
+    const float q = a * r;
+    const float e = __builtin_fmaf(-q, b, a);
+    return __builtin_fmaf(e, r, q);
+}
+#define __fdiv_rn(a, b) basalt_fdiv_rn((a), (b))
 #define __frcp_rn(x) (1.0f / (x))
 #define __fsqrt_rn(x) __builtin_sqrtf(x)
 

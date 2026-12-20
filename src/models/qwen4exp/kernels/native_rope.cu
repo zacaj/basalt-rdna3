@@ -62,8 +62,8 @@ __global__ void apply(const float* x, float* out, int rows, int width,
         rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
     }
     const float a = x[start + pair], b = x[start + pair + n_rot / 2];
-    out[start + pair] = a * c - b * s;
-    out[start + pair + n_rot / 2] = a * s + b * c;
+    out[start + pair] = __fsub_rn(__fmul_rn(a, c), __fmul_rn(b, s));
+    out[start + pair + n_rot / 2] = __fadd_rn(__fmul_rn(a, s), __fmul_rn(b, c));
 }
 }
 // one table per device (a layer split runs the rope kernels on several): set and read for the current device
