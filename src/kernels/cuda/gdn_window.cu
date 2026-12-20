@@ -40,7 +40,13 @@ struct Q81 {
 
 __device__ __forceinline__ float div_approx_ftz(float a, float b) {
     float r;
-    r = ::basalt::kernels::div_approx_ftz(a, b);
+    // mid_chain.cu includes this file with `#define div_approx_ftz div_approx_ftz_rec`: that rename would turn a call to
+    // ::basalt::kernels::div_approx_ftz here into a call to this function itself, so the instruction is written out
+#if defined(__HIP_PLATFORM_AMD__)
+    r = __fdividef(a, b);
+#else
+    asm("div.approx.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+#endif
     return r;
 }
 
