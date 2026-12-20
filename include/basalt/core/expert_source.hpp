@@ -16,6 +16,7 @@
 #pragma once
 
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/expert_gather.hpp"
 #include "basalt/core/hit_hook.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/ram_load.hpp"
@@ -136,9 +137,12 @@ bool home_region_used(const HomeRegion& r, const std::vector<uint64_t>& offsets)
 /// were converted with.
 struct ExpertFiles {
     FileRange experts, index, layout;
+    /// A thin pack's experts (no `experts` section): where the source GGUF holds them.  The arena fills by gathering.
+    ExpertGather gather;
     static ExpertFiles from(const ModelSources& s) {
         ExpertFiles f;
         f.experts = s.experts;
+        f.gather = s.experts_gather;
         f.index = s.dense_index;
         f.layout = s.experts_layout;
         return f;

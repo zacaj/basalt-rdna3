@@ -43,6 +43,9 @@ struct Options : CommonOptions {
     bool graph_only = false;
     bool gpu_only_full = false;   ///< pre + post + head, the true per-token GPU floor
     bool mmap_experts = false;    ///< opt OUT of the resident arena, back to a file mapping
+    /// A thin pack (meta.external): its experts lie in the source GGUF, so they load into the arena and into nothing else;
+    /// set by the start, which also refuses the flags that read them from a file section (--mmap-experts and the resident modes).
+    bool experts_external = false;
     std::string shared_expert_arena; ///< optional file backing for the resident arena shared by processes
     bool resident_cpu_experts = false; ///< mmap-backed static-cache misses copied into ordinary RAM
     /// `--resident-experts` (the low-RAM resident mode): `--resident-cpu-experts` with the copy

@@ -188,6 +188,15 @@ class SourceModel:
         return p, g.data_start + t.offset, self.size_of(name, t)
 
 
+def fnv1a64(data: bytes) -> int:
+    """FNV-1a 64 as the engine computes it (core::fnv1a64) over a thin pack's source-GGUF headers.  The seed is the engine's,
+    which is not the standard offset basis."""
+    h = 1469598103934665603
+    for b in data:
+        h = ((h ^ b) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
 def is_expert(name: str) -> bool:
     return bool(EXPERT_RE.match(name))
 

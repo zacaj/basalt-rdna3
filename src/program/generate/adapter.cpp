@@ -454,7 +454,7 @@ std::string memory_plan_json(basalt::program::CommonOptions& o, const basalt::mo
     std::string err;
     if (!file.open(o.model, err, true) || !file.load_meta(err) || !file.register_gguf_view(err))
         return basalt::model::memory_null_json("--model: " + err);
-    o.native_shards = {o.model};
+    o.native_shards = file.gguf_paths();
     basalt::model::MemoryAsk ask;
     ask.o = &o;
     ask.file = &file;
@@ -488,7 +488,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         if (!model_file.open(o.model, merr, true) || !model_file.load_meta(merr) || !model_file.register_gguf_view(merr))
             return fatal_start_error("--model: " + merr);
     }
-    o.native_shards = {o.model};
+    o.native_shards = model_file.gguf_paths();
     g_diag_serial_prompt = o.diag_serial_prompt;
     struct DiagLogitsGuard {
         ~DiagLogitsGuard() {

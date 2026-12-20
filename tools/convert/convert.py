@@ -170,6 +170,7 @@ import gc
 import hashlib
 import json
 import math
+import os
 import re
 import sys
 import tempfile
@@ -181,6 +182,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))   # for model_file, gguf_reader, tokenizer
 import arch as A  # noqa: E402
 import model_sections as S  # noqa: E402
+from model_sections import fnv1a64  # noqa: E402
 import qwen4moe_spec as Q4  # noqa: E402
 import tiktoken_tokenizer as TT  # noqa: E402
 from model_file import TENSOR_ALIGN, ModelFile, ModelWriter  # noqa: E402
@@ -236,6 +238,28 @@ def source_tensors(model: S.SourceModel, own_sections=()):
     return kv, tensors
 
 
+def thin_external(model: S.SourceModel, experts, out: Path, relative: bool) -> dict:
+    """`meta.external` of a thin pack (format 1; basalt/core/model_file.hpp): the source shards with a fingerprint of each
+    one's header (the GGUF header and tensor directory), and where each layer of the experts layout has its gate, up and
+    down tensors (by layout row; absolute offsets in the shard)."""
+    shards = []
+    for p, g in zip(model.paths, model.files):
+        with open(p, "rb") as f:
+            head = f.read(g.data_start)
+        given = os.path.relpath(os.path.abspath(p), os.path.abspath(out.parent)) if relative else os.path.abspath(p)
+        shards.append({"path": given, "bytes": Path(p).stat().st_size, "header_bytes": g.data_start,
+                       "header_fnv1a64": fnv1a64(head)})
+    index = {os.fspath(p): i for i, p in enumerate(model.paths)}
+    layers = {}
+    for row, (l, gt, dt, off, blob, names, ut) in enumerate(experts.layout):
+        roles = []
+        for n in names:
+            g, t, p = model.where[n]
+            roles.append([index[os.fspath(p)], g.data_start + t.offset, t.expected_bytes(), t.type_id])
+        layers[str(row)] = roles
+    return {"kind": "gguf", "format": 1, "shards": shards, "experts": {"n_expert": experts.n_expert, "layers": layers}}
+
+
 def source_paths(given) -> list[Path]:
     paths = [Path(p) for p in given]
     for p in paths:
@@ -263,6 +287,9 @@ def convert(a) -> None:
     except S.ConvertError as e:
         die(str(e))
     arch = A.for_architecture(source_architecture(paths[0]))
+    thin = getattr(a, "thin", False)
+    if thin and (arch.name != "qwen4exp" or arch.own_sections):
+        die(f"--thin is built for qwen4exp GGUFs only (this is {arch.name})")
     if not arch.side_sections:
         given = [o for o, v in (("--mmproj", a.mmproj and not arch.mmproj_only), ("--mtp-source", a.mtp_source), ("--mtp-dense", a.mtp_dense),
                                 ("--draft-vocab", a.draft_vocab))
@@ -333,6 +360,8 @@ def convert(a) -> None:
             dense = S.Dense(model, a.compat_bf16, arch)
             # a dense model (no routed experts, qwen4exp's n_expert 0) has no experts section
             experts = S.Experts(model) if any(n.endswith("_exps.weight") for n in model.where) else None
+        if thin and (experts is None or mtp_gguf is not None):
+            raise S.ConvertError("--thin needs a GGUF with routed experts and no draft layer of its own to convert")
         mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else None
         n_vocab = len(kv.get("tokenizer.ggml.tokens") or []) or None
         draft_vocab = S.draft_vocab_bytes(a.draft_vocab, n_vocab) if a.draft_vocab else None
@@ -373,12 +402,19 @@ def convert(a) -> None:
             job.chunks("dense", dense.chunks())
             job.bytes("dense.index", dense.index_text())
             if experts is not None:
-                job.chunks("experts", experts.chunks(), experts.total)
+                if not thin:
+                    job.chunks("experts", experts.chunks(), experts.total)
                 job.bytes("experts.layout", experts.layout_text())
-            t = time.time()
-            offs = w.add_parts("gguf", [(src, off, size) for _, src, off, size, _ in tensors], TENSOR_ALIGN)
-            job._report("gguf", w.entries[-1][2], time.time() - t)
-            tensor_offsets = dict(zip((x[0] for x in tensors), offs))
+            if thin:
+                # no gguf and no experts section: the pack reads the source GGUF in place; a tensor's offset is its
+                # absolute offset in its shard
+                tensor_offsets = {n: off for n, _, off, _, _ in tensors}
+                shard_of = {os.fspath(p): i for i, p in enumerate(model.paths)}
+            else:
+                t = time.time()
+                offs = w.add_parts("gguf", [(src, off, size) for _, src, off, size, _ in tensors], TENSOR_ALIGN)
+                job._report("gguf", w.entries[-1][2], time.time() - t)
+                tensor_offsets = dict(zip((x[0] for x in tensors), offs))
             own_entries = {}
             copied = []
             for name, section in arch.own_sections.items():
@@ -485,8 +521,9 @@ def convert(a) -> None:
                 "sources": sources,
                 "gguf_kv": kv,
                 "tensors": {**{n: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
-                                   "bytes": nb, "offset": tensor_offsets[n]}
-                               for n, _, _, nb, t in tensors}, **own_entries},
+                                   "bytes": nb, "offset": tensor_offsets[n],
+                                   **({"shard": shard_of[os.fspath(src)]} if thin else {})}
+                               for n, src, _, nb, t in tensors}, **own_entries},
                 "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records},
                 "license": arch.license(kv),
                 **arch.meta_extra(kv, {n: t for n, _, _, _, t in tensors}, own),
@@ -501,6 +538,8 @@ def convert(a) -> None:
                 **({"dfly2": base_meta["dfly2"]} if base is not None and "dfly2" in base_meta else {}),
                 **({"dflash2": base_meta["dflash2"]} if base is not None and "dflash2" in base_meta else {}),
             }
+            if thin:
+                meta["external"] = thin_external(model, experts, out, a.external_path == "relative")
             if mtp_lost:
                 meta["mtp"] = None   # the MTP layer was left out
             if mtp_gguf is not None:
@@ -579,6 +618,13 @@ def main():
                          "else from the checkpoint or the GGUF")
     ap.add_argument("--gguf", action="append", metavar="FILE",
                     help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
+    ap.add_argument("--thin", action="store_true",
+                    help="with --gguf (qwen4exp): a thin pack that READS the source GGUF in place instead of copying its "
+                         "quantized tensors and experts (about 1.5 GiB instead of the model's size); the GGUF must stay where "
+                         "it is, unchanged (its size and header are checked at every start). --mmap-experts and the resident "
+                         "modes are refused on it")
+    ap.add_argument("--external-path", choices=("abs", "relative"), default="abs",
+                    help="with --thin: how the pack names the GGUF files: absolute paths (default) or relative to the pack")
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
     ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
@@ -688,6 +734,8 @@ def main():
     a = ap.parse_args()
     if a.max_part_gb <= 0:
         ap.error("--max-part-gb must be above 0")
+    if a.thin and not (a.gguf and a.out):
+        ap.error("--thin goes with --gguf and --out")
     global _PART_CUT
     _PART_CUT = (a.out, int(a.max_part_gb * 1e9)) if a.out and not (a.into or a.dry_run or a.verify) else None
     ModelWriter.section_limit = int(a.max_part_gb * 1e9)

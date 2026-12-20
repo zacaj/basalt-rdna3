@@ -56,6 +56,31 @@ writes it: a model whose encoder reads its matrices as BF16 or F32 (qwen4exp) ge
 
 Each pack's sections, inputs and converter command are on the page for its model.
 
+### Thin packs: read the GGUF in place
+
+```sh
+python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --thin --sections-from FULL.basalt --out THIN.basalt \
+    [--compat-bf16] [--external-path abs|relative]
+```
+
+A thin pack (qwen4exp GGUFs only) has no `gguf` and no `experts` section: the engine reads the quantized tensors from the
+source GGUF where it lies, and at load gathers the routed experts from it into RAM. The pack is a few GiB at most instead
+of the model's size. The GGUF stays usable by other engines.
+
+- **The GGUF must stay put and unchanged.** `meta.external` names each shard (absolute by default, or relative to the
+  pack) with its size and a hash of its header; a missing or different file ends the start with an error naming it. There
+  is no search.
+- **All experts are held in RAM.** `--mmap-experts`, `--resident-experts`, `--resident-cpu-experts` and
+  `--resident-budget-gib` are refused: they read an `experts` section. The RAM needed is the experts' whole size.
+- **The other flags are as for a full pack**, and `--sections-from` takes the drafters from a full pack of the same model;
+  `--mtp-source` works too. A GGUF whose own next-n layers would have to be converted into the drafter is refused.
+- **Format.** `meta.tensors` is the converter's view of the GGUF (next-n blocks left out, merged tensors split into two
+  views of the same bytes), each with its `shard` and absolute `offset`. `meta.external` is `{"kind": "gguf", "format": 1,
+  "shards": [{"path", "bytes", "header_bytes", "header_fnv1a64"}], "experts": {"n_expert", "layers": {"<layout row>":
+  [[shard, offset, bytes, ggml type] for gate, up, down]}}}`.
+- **`--verify PACK --gguf ...`** checks the shard hashes and every place against the GGUF, and compares the bytes the pack
+  does hold.
+
 ## DeepSeek pack
 
 Sections, the DSpark drafter and how to attach it: [DeepSeek packs](model-file/deepseek.md#deepseek-pack).

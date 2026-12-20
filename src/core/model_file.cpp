@@ -479,7 +479,172 @@ MetaValue meta_value(const Json& j) {
 
 }  // namespace
 
+namespace {
+
+/// FNV-1a 64 over `n` bytes: core::fnv1a64's function (core/pinned.hpp), repeated here so this file needs no GPU runtime.
+uint64_t fnv1a_64(const uint8_t* p, uint64_t n) {
+    uint64_t h = 1469598103934665603ull;
+    for (uint64_t i = 0; i < n; ++i) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+
+bool is_absolute_path(const std::string& p) {
+    return !p.empty() && (p[0] == '/' || p[0] == '\\' || (p.size() > 1 && p[1] == ':'));
+}
+
+/// A thin pack's external shard path: absolute as given, else beside the pack.  Never searched for, never canonicalised
+/// (a shard may be a symlink on purpose).
+std::string external_path(const std::string& pack, const std::string& given) {
+    if (is_absolute_path(given)) return given;
+    const size_t at = pack.find_last_of("/\\");
+    return at == std::string::npos ? given : pack.substr(0, at + 1) + given;
+}
+
+/// A thin pack's `meta.external`: resolves and checks the source GGUF shards, registers one view per shard under the shard's
+/// own path (the tensors of `meta.tensors` that name it, offsets absolute in that file; shard 0 also holds the metadata),
+/// and reads the experts' places.  `paths` gets the resolved shard paths in order.
+bool register_external_view(const std::string& pack, const Json& meta, const Json& ext, std::vector<std::string>& paths,
+                            ExpertGather& gather, std::string& err) {
+    const auto bad = [&](const std::string& why) { err = pack + ": meta.external " + why; return false; };
+    const auto is_uint = [](const Json* j) { return j != nullptr && j->type == Json::Type::Int && !j->neg; };
+    const Json* kind = ext.get("kind");
+    const Json* format = ext.get("format");
+    const Json* shards = ext.get("shards");
+    if (!ext.is_object() || kind == nullptr || !kind->is_string() || kind->s != "gguf")
+        return bad("is not {\"kind\": \"gguf\", ...}");
+    if (!is_uint(format) || format->u64() != 1)
+        return bad("has format " + (is_uint(format) ? std::to_string(format->u64()) : std::string("?")) +
+                   ", this build reads format 1");
+    if (shards == nullptr || !shards->is_array() || shards->items.empty() || shards->count != shards->items.size())
+        return bad("has no shards");
+    const Json* kv = meta.get("gguf_kv");
+    const Json* tensors = meta.get("tensors");
+    if (kv == nullptr || !kv->is_object() || tensors == nullptr || !tensors->is_object())
+        return bad("needs meta.gguf_kv and meta.tensors (the view of the source GGUF)");
+
+    std::vector<uint64_t> shard_bytes;
+    paths.clear();
+    for (size_t i = 0; i < shards->items.size(); ++i) {
+        const Json& s = shards->items[i];
+        const Json* given = s.get("path");
+        const Json* bytes = s.get("bytes");
+        const Json* head_bytes = s.get("header_bytes");
+        const Json* head_fnv = s.get("header_fnv1a64");
+        if (given == nullptr || !given->is_string() || !is_uint(bytes) || !is_uint(head_bytes) || !is_uint(head_fnv) ||
+            head_bytes->u64() == 0 || head_bytes->u64() > bytes->u64())
+            return bad("shard " + std::to_string(i) + " is malformed (path, bytes, header_bytes, header_fnv1a64)");
+        const std::string path = external_path(pack, given->s);
+        uint64_t have = 0;
+        if (!platform::file_size(path, have))
+            return bad("shard " + std::to_string(i) + ": the source GGUF " + path + " cannot be opened (given as '" + given->s +
+                       "'; a relative path is read beside the pack)");
+        if (have != bytes->u64())
+            return bad("shard " + std::to_string(i) + ": " + path + " is " + std::to_string((unsigned long long) have) +
+                       " B, the pack was made from a file of " + std::to_string((unsigned long long) bytes->u64()) +
+                       " B (not the same GGUF)");
+        std::vector<uint8_t> head((size_t) head_bytes->u64());
+        std::string rerr;
+        if (!read_range_at(FileRange(path), 0, head.data(), head.size(), rerr))
+            return bad("shard " + std::to_string(i) + ": " + rerr);
+        if (fnv1a_64(head.data(), head.size()) != head_fnv->u64())
+            return bad("shard " + std::to_string(i) + ": the header of " + path +
+                       " differs from the one the pack was made from (a different quant or an edited file)");
+        paths.push_back(path);
+        shard_bytes.push_back(bytes->u64());
+    }
+
+    std::vector<std::shared_ptr<VirtualGguf>> views;
+    for (size_t i = 0; i < paths.size(); ++i) views.push_back(std::make_shared<VirtualGguf>());
+    for (const auto& [k, v] : kv->members) views[0]->meta.emplace(k, meta_value(v));
+    for (const auto& [name, t] : tensors->members) {
+        const Json* type_id = t.get("type_id");
+        const Json* shape = t.get("shape");
+        const Json* off = t.get("offset");
+        const Json* nb = t.get("bytes");
+        const Json* sh = t.get("shard");
+        if (!is_uint(type_id) || type_id->u64() > std::numeric_limits<uint32_t>::max() || shape == nullptr || !shape->is_array() ||
+            shape->items.empty() || shape->items.size() > 4 || shape->count != shape->items.size() || !is_uint(off) ||
+            !is_uint(nb) || !is_uint(sh) || sh->u64() >= paths.size())
+            return bad("tensor " + name + " is malformed (type_id, shape, offset, bytes, shard are all needed)");
+        if (off->u64() > shard_bytes[sh->u64()] || nb->u64() > shard_bytes[sh->u64()] - off->u64())
+            return bad("tensor " + name + " runs past the end of shard " + std::to_string(sh->u64()));
+        TensorInfo ti;
+        ti.name = name;
+        for (const Json& d : shape->items) {
+            if (!is_uint(&d)) return bad("tensor " + name + " has a non-integer or negative dimension");
+            ti.shape.push_back(d.u64());
+        }
+        ti.type = (uint32_t) type_id->u64();
+        ti.offset = off->u64();
+        views[sh->u64()]->tensors.push_back(std::move(ti));
+    }
+
+    gather = ExpertGather{};
+    if (const Json* ex = ext.get("experts")) {
+        const Json* n_expert = ex->get("n_expert");
+        const Json* layers = ex->get("layers");
+        if (!ex->is_object() || !is_uint(n_expert) || layers == nullptr || !layers->is_object())
+            return bad("experts is malformed (n_expert, layers)");
+        gather.n_expert = (int64_t) n_expert->u64();
+        gather.layers.resize(layers->members.size());
+        std::vector<bool> seen(layers->members.size(), false);
+        for (const auto& [key, roles] : layers->members) {
+            char* end = nullptr;
+            const unsigned long long row = std::strtoull(key.c_str(), &end, 10);
+            if (key.empty() || *end != 0 || row >= gather.layers.size() || seen[row] || !roles.is_array() ||
+                roles.items.size() != 3 || roles.count != 3)
+                return bad("experts.layers['" + key + "'] is malformed (the rows 0..n-1, each [gate, up, down])");
+            seen[row] = true;
+            for (size_t r = 0; r < 3; ++r) {
+                const Json& e = roles.items[r];
+                if (!e.is_array() || e.items.size() != 4 || e.count != 4 || !is_uint(&e.items[0]) || e.items[0].u64() >= paths.size() ||
+                    !is_uint(&e.items[1]) || !is_uint(&e.items[2]) || !is_uint(&e.items[3]) ||
+                    e.items[3].u64() > std::numeric_limits<uint32_t>::max())
+                    return bad("experts.layers['" + key + "'] role " + std::to_string(r) + " is not [shard, offset, bytes, type]");
+                const uint64_t sh = e.items[0].u64(), eo = e.items[1].u64(), eb = e.items[2].u64();
+                if (eo > shard_bytes[sh] || eb > shard_bytes[sh] - eo)
+                    return bad("experts.layers['" + key + "'] runs past the end of shard " + std::to_string(sh));
+                gather.layers[row][r] = ExpertGatherRole{paths[sh], eo, eb, (uint32_t) e.items[3].u64()};
+            }
+        }
+    }
+
+    // the split metadata of the views, as a split GGUF declares it (the native loaders check it shard by shard): each
+    // view says which shard it is, and the tensor count is the views' own (not the files' whole directories)
+    for (const char* key : {"split.count", "split.no", "split.tensors.count"}) views[0]->meta.erase(key);
+    if (views.size() > 1) {
+        uint64_t total = 0;
+        for (const auto& v : views) total += v->tensors.size();
+        const auto u64 = [](uint64_t n) {
+            MetaValue v;
+            v.type = MetaType::U64;
+            v.u = n;
+            return v;
+        };
+        for (size_t i = 0; i < views.size(); ++i) {
+            views[i]->meta.emplace("split.count", u64(views.size()));
+            views[i]->meta.emplace("split.no", u64(i));
+            views[i]->meta.emplace("split.tensors.count", u64(total));
+        }
+    }
+
+    for (size_t i = 0; i < paths.size(); ++i) gguf_register_virtual(paths[i], std::move(views[i]));
+    return true;
+}
+
+}  // namespace
+
+bool ModelFile::is_thin() const { return meta_.get("external") != nullptr; }
+
 bool ModelFile::register_gguf_view(std::string& err) const {
+    if (const Json* ext = meta_.get("external")) {
+        gguf_paths_.clear();
+        if (find("gguf") != nullptr || find("experts") != nullptr) {
+            err = path_ + ": has meta.external and also a gguf or experts section";
+            return false;
+        }
+        return register_external_view(path_, meta_, *ext, gguf_paths_, gather_, err);
+    }
     const Json* kv = meta_.get("gguf_kv");
     const Json* tensors = meta_.get("tensors");
     const Section* gg = find("gguf");
@@ -547,6 +712,7 @@ void model_sources(const ModelFile& m, ModelSources& s) {
     s.dense = m.range("dense");
     s.dense_index = m.range("dense.index");
     s.experts = m.range("experts");
+    s.experts_gather = m.expert_gather();
     s.experts_layout = m.range("experts.layout");
     s.hc8 = m.range("hc8");
     s.mtp_dense = m.range("mtp/dense");

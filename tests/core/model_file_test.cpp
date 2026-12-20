@@ -421,6 +421,140 @@ int main() {
               "a one-file pack is a one-part pack: " + e2);
     }
 
+    std::printf("7. a thin pack: the source GGUF read in place\n");
+    {
+        const fs::path td = d.path / "thin";
+        fs::create_directories(td);
+        // two stand-in shards (the views are virtual: nothing parses them as GGUF), 64 B of "header" then data
+        const auto make_shard = [&](const char* name, size_t bytes, uint8_t seed) {
+            std::string s(bytes, '\0');
+            for (size_t i = 0; i < s.size(); ++i) s[i] = (char) (seed + i * 13);
+            std::ofstream(td / name, std::ios::binary).write(s.data(), (std::streamsize) s.size());
+            return s;
+        };
+        const auto fnv = [](const std::string& s, size_t n) {
+            uint64_t h = 1469598103934665603ull;
+            for (size_t i = 0; i < n; ++i) h = (h ^ (uint8_t) s[i]) * 1099511628211ull;
+            return h;
+        };
+        // the converter's vector (tools/convert/test_convert_qwen4exp_gguf.py): both sides must hash a header alike
+        check(fnv("a", 1) == 4953267810257967366ull, "the header hash matches the converter's");
+        const std::string s0 = make_shard("s0.gguf", 4096, 1), s1 = make_shard("s1.gguf", 8192, 77);
+        const auto meta_for = [&](const std::string& shard0_path, uint64_t s0_bytes, uint64_t s0_fnv) {
+            return std::string(R"({"format":"basalt","gguf_kv":{"general.architecture":"qwen4exp","qwen4exp.block_count":2},)") +
+                   R"("tensors":{"a.weight":{"type_id":0,"shape":[25],"bytes":100,"offset":128,"shard":1},)" +
+                   R"("b.weight":{"type_id":8,"shape":[32,2],"bytes":68,"offset":256,"shard":0}},)" +
+                   R"("external":{"kind":"gguf","format":1,"shards":[{"path":")" + shard0_path + R"(","bytes":)" +
+                   std::to_string(s0_bytes) + R"(,"header_bytes":64,"header_fnv1a64":)" + std::to_string(s0_fnv) +
+                   R"(},{"path":"s1.gguf","bytes":8192,"header_bytes":64,"header_fnv1a64":)" + std::to_string(fnv(s1, 64)) + R"(}],)" +
+                   // one layer, gate/up/down of 2 experts, 3 equal slices of 68 B each
+                   R"("experts":{"n_expert":2,"layers":{"0":[[0,1024,136,8],[1,2048,136,8],[1,4096,136,8]]}}}})";
+        };
+        const std::string good_meta = meta_for("s0.gguf", 4096, fnv(s0, 64));
+        const auto try_open = [&](const std::string& meta_text, const char* file, ModelFile& out, bool with_gguf = false) {
+            std::string e;
+            std::vector<Sec> secs{{"meta", meta_text}};
+            if (with_gguf) secs.push_back({"gguf", std::string(16, 'x')});
+            const std::string p = write_model(td / file, secs);
+            if (!out.open(p, e) || !out.load_meta(e)) return "open: " + e;
+            return out.register_gguf_view(e) ? std::string() : e;
+        };
+        ModelFile tm;
+        const std::string why = try_open(good_meta, "thin.basalt", tm);
+        check(why.empty(), "a thin pack registers: " + why);
+        check(tm.is_thin() && !m.is_thin(), "is_thin tells a thin pack from one with a gguf section");
+        const std::vector<std::string> paths = tm.gguf_paths();
+        check(paths.size() == 2 && paths[0] == (td / "s0.gguf").string() && paths[1] == (td / "s1.gguf").string(),
+              "the shards resolve beside the pack, in order");
+        check(m.gguf_paths() == std::vector<std::string>{path}, "a pack with its own gguf section reads itself");
+        {
+            const basalt::GgufModel g(paths);
+            size_t shard = 9;
+            const basalt::TensorInfo* a = g.find("a.weight", &shard);
+            check(a && shard == 1 && g.shard(1).data_start() + a->offset == 128 && g.shard(1).tensor_data(*a)[0] == (uint8_t) s1[128],
+                  "a tensor is at its absolute offset of its own shard, and its bytes are that file's");
+            const basalt::TensorInfo* b = g.find("b.weight", &shard);
+            check(b && shard == 0 && b->type == 8 && g.shard(0).tensor_data(*b)[0] == (uint8_t) s0[256], "a tensor of shard 0");
+            const basalt::MetaValue* bc = g.meta().get("qwen4exp.block_count");
+            check(bc && bc->u == 2, "the metadata is the pack's (shard 0's view)");
+            const basalt::MetaValue *no = g.shard(1).get("split.no"), *count = g.shard(1).get("split.count"),
+                                    *total = g.shard(0).get("split.tensors.count");
+            check(no && no->u == 1 && count && count->u == 2 && total && total->u == 2 &&
+                      g.shard(1).get("general.architecture") == nullptr,
+                  "each view declares its place in the split, as the native loaders check it");
+            check(g.find("blk.1.nextn.eh_proj.weight") == nullptr, "a tensor the converter left out is not in the view");
+        }
+        const ExpertGather& eg = tm.expert_gather();
+        check(eg.n_expert == 2 && eg.layers.size() == 1 && eg.layers[0][1].path == paths[1] && eg.layers[0][1].off == 2048 &&
+                  eg.layers[0][2].bytes == 136 && eg.layers[0][0].type == 8,
+              "the experts' places are read");
+        ModelSources ts;
+        model_sources(tm, ts);
+        check(ts.experts.empty() && !ts.experts_gather.empty(), "model_sources: no experts section, a gather");
+
+        // the gather's reads against a layout: [gate | up | down] of an expert at the layout's own offsets
+        {
+            basalt::kernels::cpu::ExpertLayout lay;
+            lay.n_layers = 1;
+            lay.n_expert = 2;
+            lay.fmt.resize(1);
+            lay.fmt[0].gu_type = lay.fmt[0].up_type = lay.fmt[0].d_type = 8;
+            lay.offset = {0};
+            lay.bytes = {204};
+            lay.max_blob = 204;
+            lay.total = 408;
+            std::vector<ExpertGatherCopy> c;
+            std::string ge;
+            check(plan_expert_gather(eg, lay, c, ge) && c.size() == 6, "plan_expert_gather: 2 experts x 3 roles: " + ge);
+            check(c.size() == 6 && *c[0].path == paths[0] && c[0].src == 1024 && c[0].dst == 0 && c[0].bytes == 68 &&
+                      *c[1].path == paths[1] && c[1].src == 2048 && c[1].dst == 68 &&
+                      c[2].src == 4096 && c[2].dst == 136 && c[3].src == 1024 + 68 && c[3].dst == 204 &&
+                      c[5].src == 4096 + 68 && c[5].dst == 204 + 136 && c[5].path == &eg.layers[0][2].path,
+                  "each expert's slices land in gate, up, down order at blob_offset, from expert e's slice of each tensor");
+            ExpertGather wrong = eg;
+            wrong.layers[0][1].type = 12;
+            check(!plan_expert_gather(wrong, lay, c, ge) && ge.find("layer 0") != std::string::npos && ge.find("type") != std::string::npos,
+                  "a tensor of another type than the layout's is refused: " + ge);
+            wrong = eg;
+            wrong.layers[0][2].bytes = 137;
+            check(!plan_expert_gather(wrong, lay, c, ge) && ge.find("equal slices") != std::string::npos,
+                  "a tensor that is not n_expert equal slices is refused: " + ge);
+            wrong = eg;
+            wrong.layers[0][0].bytes = 142;
+            check(!plan_expert_gather(wrong, lay, c, ge) && ge.find("blob") != std::string::npos,
+                  "slices that do not add up to the layout's blob are refused: " + ge);
+            lay.n_expert = 4;
+            check(!plan_expert_gather(eg, lay, c, ge), "a gather for another expert count is refused: " + ge);
+            lay.n_expert = 2;
+            lay.expert_bytes = {{102, 102}};
+            check(!plan_expert_gather(eg, lay, c, ge) && ge.find("per-expert") != std::string::npos,
+                  "a layout with per-expert sizes (v8) is refused: " + ge);
+        }
+
+        // refusals name the file and the numbers
+        {
+            ModelFile r1;
+            const std::string e1 = try_open(meta_for("s0.gguf", 4095, fnv(s0, 64)), "r1.basalt", r1);
+            check(e1.find("is 4096 B") != std::string::npos && e1.find("4095") != std::string::npos && e1.find("s0.gguf") != std::string::npos,
+                  "a shard of another size is refused with both sizes: " + e1);
+            ModelFile r2;
+            const std::string e2 = try_open(meta_for("s0.gguf", 4096, fnv(s0, 64) + 1), "r2.basalt", r2);
+            check(e2.find("header") != std::string::npos && e2.find("s0.gguf") != std::string::npos,
+                  "a shard whose header differs is refused: " + e2);
+            ModelFile r3;
+            const std::string e3 = try_open(meta_for("gone.gguf", 4096, fnv(s0, 64)), "r3.basalt", r3);
+            check(e3.find("gone.gguf") != std::string::npos && e3.find("cannot be opened") != std::string::npos,
+                  "a missing shard is refused, not searched for: " + e3);
+            ModelFile r4;
+            const std::string e4 = try_open(good_meta, "r4.basalt", r4, true);
+            check(e4.find("also a gguf or experts section") != std::string::npos, "meta.external with a gguf section is refused: " + e4);
+            // an absolute path is taken as given
+            ModelFile r5;
+            const std::string e5 = try_open(meta_for((td / "s0.gguf").string(), 4096, fnv(s0, 64)), "r5.basalt", r5);
+            check(e5.empty() && r5.gguf_paths()[0] == (td / "s0.gguf").string(), "an absolute shard path is used as given: " + e5);
+        }
+    }
+
     std::printf("%s\n", g_fail ? "FAILED" : "all passed");
     return g_fail ? 1 : 0;
 }

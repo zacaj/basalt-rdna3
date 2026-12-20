@@ -329,7 +329,8 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     // then fit inside the file at its own offset; alone in its shard (the original's shard 2) it fills it exactly.
     const uint64_t need = impl_->n_rows * (uint64_t) impl_->rb;
     const uint64_t have = impl_->file->file_size() - impl_->file->data_start();
-    const bool alone = impl_->file->tensors().size() == 1;
+    // (a view, as of a .basalt or a thin pack's shard, has data_start 0 and absolute offsets: only the bounds apply)
+    const bool alone = !impl_->file->is_virtual() && impl_->file->tensors().size() == 1;
     if (alone ? need != have : t->offset + need > have) {
         char buf[256];
         std::snprintf(buf, sizeof buf,
