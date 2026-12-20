@@ -420,6 +420,9 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
         case GGML_TYPE_IQ4_NL:
             return ggml_cuda_mmq_make_q8_0_funcs<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>(
                 ggml_cuda_mmq_load_tiles_iq4_nl<type, J, fallback>);
+        case GGML_TYPE_MXFP4:   // the IQ4_NL tile layout and dot, the E8M0 scale
+            return ggml_cuda_mmq_make_q8_0_funcs<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>(
+                ggml_cuda_mmq_load_tiles_mxfp4<type, J, fallback>);
         case GGML_TYPE_NVFP4:
             return ggml_cuda_mmq_make_q8_0_16_funcs<type, J, fallback>(
                 ggml_cuda_mmq_load_tiles_nvfp4<type, J, fallback>);
