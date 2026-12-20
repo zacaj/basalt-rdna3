@@ -1,0 +1,42 @@
+# Muse Glimmer 1.5 on HIP via the Q4_K GGUF (plan)
+
+Goal: run `Muse-Glimmer-1.5-30B-INT4-Q4_K-meta-models.gguf` (`/var/mnt/3TB-D/models/`) on the 7900 XT through basalt, text only.
+Packs for Glimmer today are NVFP4-only (see `docs/model-file/museglimmer.md`); this adds a Q4_K weight route and ports the rest to HIP.
+
+## What the GGUF is
+`general.architecture = muse-glimmer`, 52 layers, n_embd 6656, ff 19968, 32 q heads / 2 kv heads, head dim 128, window 2048 with a per-layer pattern
+(`sliding_window_pattern`), rope base 5e5 (rotary on window layers only, per the pack docs), `final_logit_softcapping` 20, `logit_scale` 0.196.
+Tensors: 418 Q4_K (type 12: attn q/k/v/gate/output, ffn gate/up/down, token_embd, output head), 313 F32 (norms: attn_norm, ffn_norm,
+post_attention_norm, post_ffw_norm, attn_q_norm, attn_k_norm, output_norm). No vision tower, no drafter. ~17 GB.
+
+## Steps
+1. **Reference.** Check whether `~/bin/llama.cpp` runs `muse-glimmer` (arch name present?). If so it is the parity reference (logits / greedy tokens). If not, the reference is the
+   existing NVFP4 path's math described in `docs/precision/museglimmer.md`, and verification is weaker (sanity text + a PyTorch/numpy layer check from the GGUF).
+2. **Converter.** `convert.py --gguf FILE --out X.basalt` for arch `muse-glimmer` (thin or fat pack): copy GGUF kv into `meta.gguf_kv` under the names `pack.cpp` reads, tokenizer from the GGUF,
+   tensors kept as Q4_K / F32 (no padding of the 202,048 rows needed for Q4_K). Look at how the qwen35/qwen4 GGUF route does it and at `pack.cpp` to see which names/shapes it requires.
+3. **Pack loader (`pack.cpp`, `pack.hpp`).** Accept Q4_K projection tensors (`attn_q/k/v/gate` as separate tensors, not the fused `attn_qgkv`), norms in F32 (NVFP4 pack: BF16 with `1 + w`; check whether the GGUF
+   norms already include the +1), and a plain Q4_K embedding/head.
+4. **Session weights.** New `Format::Q4K` path in `session_forward.cpp` / `session_prompt.cpp` / `prompt.cpp`: decode products via the existing native Q4_K mmvq kernels (`native_mmvq*.cu`),
+   prompt products via the existing Q4_K MMQ prefill; attention, glue and norms unchanged. Keep NVFP4/STQ branches under `#if !HIP`.
+5. **Port the shared GPU code to HIP.** `attn.cu`, `attn_mma.cu`, `attn_prompt.cu` (inline PTX mma/ldmatrix/cp.async via `ptx_compat.cuh` or WMMA fp16/bf16), `glue.cu` (`__float2bfloat16_rn`),
+   `kv_fp4.cuh` (only for `--kv nvfp4`: stub), cuBLAS pointer-mode calls in `prompt.cpp`/`split_blas.cpp` (hipblas names / shim). STQ and mxfp8 kernels get marker stubs on HIP.
+   Vision and drafter targets stay out of the HIP build (or stubbed) since the pack has neither.
+6. **Build/CMake.** `museglimmer.cmake`: on HIP skip `museglimmer_stq_mxfp8` and the vision/split pieces that don't compile; add `museglimmer` to the opt-in `MODELS` list.
+7. **Tests.** adapter/pack CPU tests on the new pack; `museglimmer_forward_test` (greedy tokens) against the reference from step 1; short chat via `basalt serve`; A/B speed (decode tok/s, prompt tok/s, VRAM at 4K / 32K ctx).
+8. **Docs.** `hip-port/TODO.md`, `docs/model-file/museglimmer.md` (Q4_K pack section), this plan's results.
+
+## Risks / open questions
+- 17 GB of Q4_K weights + 1.4 GB embedding/head already counted + KV on a 20 GB card: expect a small context; the int8 KV default helps. Check headroom early.
+- Sandwich norms, gated attention, q/k norms and the softcap/logit scale conventions must match the GGUF's (e.g. whether norm weights already hold `1 + w`).
+- If llama.cpp lacks `muse-glimmer`, the correctness bar is weaker; ask before relying on a hand-written reference.
+- Q4_K here is "INT4 QAT stored losslessly": dequant must be exact, which the existing Q4_K kernels already are.
+
+## Progress
+- Step 1 done: `~/bin/llama.cpp` (branch zac-stock) has `muse-glimmer` (`src/models/muse-glimmer.cpp`). Its old `build-rocm` binaries segfaulted (mixed library versions); `./build.sh rocm` fixed it.
+  Reference run: `build-rocm/bin/llama-completion -m GGUF -ngl 99 -no-cnv --jinja --temp 0 -p ...` (the default template path aborts), ~36 tok/s decode, sensible output.
+  Graph conventions to match: GGUF norm weights have +1 folded in (basalt's NVFP4 pack stores w and applies 1 + w); q-norm weights absorb the QK scale (k-norm is ones);
+  an unweighted RMS norm follows the embedding; post-attn / post-FFN norms use eps 1e-8; gate = sigmoid(attn_gate @ pre-attn x) multiplies the attention output before `attn_output`;
+  `logit_scale` 0.196 and softcap 20 on the logits.
+- Step 2 mostly done: `convert.py --gguf GGUF --no-vision --out ~/models/Muse-Glimmer-1.5-30B-Q4K.basalt` already works (14.6 GiB, 12.9 s; Q4_K stays in the `gguf` section).
+  But its meta arch is `muse-glimmer` with `muse-glimmer.*` kv keys; `pack.cpp` wants arch `museglimmer`, `museglimmer.*` keys and extra keys
+  (`attention.post_norm_epsilon`, `attention.q_scale`, `output_multiplier`) that the NVFP4 converter synthesizes. Next: decide the arch/key mapping (a Q4_K mode flag in meta) and write those keys.
