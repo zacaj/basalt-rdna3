@@ -3,6 +3,15 @@
 Profile basis: 2048-token prefill of Qwen4-35B-A3B-IQ3_XXS, `--spec 2 --prefill 512 --kv int8`, `rocprofv3 --kernel-trace --stats`
 (now ~927 ms GPU, ~1885 tok/s; was 5.3 s / 360 tok/s).  Rule of thumb agreed: do everything worth 5%+ of prefill, then decode.
 
+## Startup
+
+- [ ] qwen4 iq3 reports this warning on boot:
+    [server] warning: mid_chain: device not covered (42 SMs, 65536 B optin smem; need 16, 101376): the unfused kernels run
+    [server] warning: mid_chain: device not covered (42 SMs, 65536 B optin smem; need 16, 101376): the unfused kernels run
+- [ ] qwen4 iq3 reports this warning on boot:
+    [server] warning: fallback: dense_tc projection on native_mmvq (types 2 / 14)
+    [server] warning: fallback: dense_tc projection on native_mmvq (types 32 / 8)
+
 ## Prefill
 
 - [x] `union_attn_kernel_wmma` (qsa_prompt_union_tile.cuh, int8 pool, GATE/BF variants): 127 -> 37 ms (3172 -> 918 us a call), prefill
@@ -33,6 +42,14 @@ Profile basis: 2048-token prefill of Qwen4-35B-A3B-IQ3_XXS, `--spec 2 --prefill 
       12-17 00:51:38 basalt serve: warning: conversation cache: restoring a parked conversation failed (mtp: swapping the K/V failed); reading the prompt from the start
       12-17 00:51:38 basalt serve: error: mtp: swapping the K/V failed
       12-17 00:51:40 basalt crash: error: SIGSEGV at 0x1 in idle
+- [ ] crash after running prose x5 and code-25k x5 on qwen4-iq3:
+      [server] error: engine reported mtp: spilling the working K/V failed
+      [server] s1 done  pp=55/0c  tg=0  end=error
+      12-18 17:27:26 basalt serve: error: mtp: spilling the working K/V failed
+      12-18 17:27:26 basalt crash: error: SIGSEGV at 0x1 in idle
+- [ ] warning encounted while running swift iq3 qfn after 5x code and then starting to prefill code-25k
+      12-18 17:35:21 basalt: warning: qsa_prompt_attn_union declined (24 query heads over 2 KV heads, the kernel is built for 8 per KV head): slower path runs
+
 - [ ] the engine's `--serve` mode aborts on the first prompt read with speculation on, dflash2 packs:
       `tools/greedy_identity.py` (its BASE is `--spec 7`) - both Qwen4-35B-A3B-IQ3_XXS-mtp-dflash2 and
       Swift-Qwen3.8-Flash-Next-IQ3_XXS-mtp-dflash2: "warning: a CUDA error was pending before slot 0's read:
