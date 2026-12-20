@@ -284,7 +284,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32, 2) block_scores_rg_kernel(co
 #pragma unroll
             for (int h = 0; h < IDX_HEADS; ++h) {
                 const float4 q4 = qr[qi][h];
-                x[qi * IDX_HEADS + h] = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+                x[qi * IDX_HEADS + h] = idx_dot4(k4, q4);
             }
         }
         XorTree<V, 16>::run(x, lane);

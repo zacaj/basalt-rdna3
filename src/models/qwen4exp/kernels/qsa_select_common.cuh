@@ -22,5 +22,12 @@ __device__ __forceinline__ uint32_t order_key(float s) {
     return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
 }
 
+
+// k.x*q.x + k.y*q.y + k.z*q.z + k.w*q.w with the fusion written out: nvcc contracts the left-to-right sum into this chain, but clang's choice
+// differs between kernels (unrolled head loop vs segment loop), and the reference, tail, segment and decode scorers must agree bitwise.
+__device__ __forceinline__ float idx_dot4(float4 k, float4 q) {
+    return __fmaf_rn(k.w, q.w, __fmaf_rn(k.z, q.z, __fmaf_rn(k.y, q.y, __fmul_rn(k.x, q.x))));
+}
+
 }  // namespace
 }  // namespace basalt::kernels
