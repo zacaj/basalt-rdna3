@@ -7,6 +7,10 @@ The version is the `u32` after the magic in the file's header. The engine reads 
 
 The current version, written for every pack, in one file or in parts. Its sections are version 2's.
 
+- **Thin packs, no version change:** `convert.py --thin` writes a pack with `meta.external` and no `gguf` or `experts`
+  section; the engine reads the source GGUF in place ([thin packs](model-file.md#thin-packs-read-the-gguf-in-place)). An
+  engine from before them refuses one while reading `meta.tensors` ("there is no gguf section").
+
 - **Parts:** a pack may come in files `NAME-01.basalt`, `NAME-02.basalt`, ...; the header's reserved bytes hold the file's
   part number, the number of later parts and the pack id, a section entry names the part that holds it, and part 1's index
   lists the later parts' sizes. Zero in those fields is a one-file pack. Version 2 packs are always one file; parts under

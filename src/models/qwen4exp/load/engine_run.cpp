@@ -42,7 +42,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         }
         basalt::core::model_sources(model_file, srcs);
         // the source tensors (embedding, PLE table, native projections, head) are served through the GGUF view of the file
-        o.native_shards = {o.model};
+        o.native_shards = model_file.gguf_paths();
         // a dense model (no qwen4exp.expert_count) has no experts section; the pack's metadata says which it is
         {
             basalt::core::ModelGeometry gm;
@@ -81,13 +81,26 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // 8-bit copies (hc8)
         if (!basalt::core::hc_fp8_read(model_file, merr)) return fatal_start_error(o.model + ": " + merr);
         const bool hc_fp8 = basalt::core::hc_fp8_loaded();
+        // a thin pack holds no experts section: its experts are gathered from the source GGUF (meta.external.experts)
+        const bool thin = model_file.is_thin();
+        const bool has_experts = thin ? !srcs.experts_gather.empty() : !srcs.experts.empty();
         if (srcs.dense.empty() || srcs.dense_index.empty() || (!hc_fp8 && srcs.hc8.empty()) ||
-            (!dense_pack && (srcs.experts.empty() || srcs.experts_layout.empty()))) {
+            (!dense_pack && (!has_experts || srcs.experts_layout.empty()))) {
             return fatal_start_error(o.model + (dense_pack ? " lacks the dense, dense.index or hc8 section"
-                                                           : " lacks the dense, dense.index, experts, experts.layout or hc8 section"));
+                                                           : thin ? " lacks the dense, dense.index, experts.layout or hc8 section, or meta.external.experts"
+                                                                  : " lacks the dense, dense.index, experts, experts.layout or hc8 section"));
         }
-        if (dense_pack && !srcs.experts.empty())
-            return fatal_start_error(o.model + " is a dense model (no expert_count) and has an experts section");
+        if (dense_pack && (!srcs.experts.empty() || thin))
+            return fatal_start_error(o.model + " is a dense model (no expert_count) and has an experts section" + (thin ? " (a thin pack)" : ""));
+        if (thin) {
+            // The experts are read from the source GGUF into the arena at load, and nowhere else: the file-backed modes
+            // (a mapping of the experts section, and the resident modes built on it) have no section to read.
+            if (o.mmap_experts || o.resident_cpu_experts || o.resident_budget_given)
+                return fatal_start_error(o.model + " is a thin pack (its experts are read from the source GGUF into the arena): "
+                                                   "--mmap-experts, --resident-experts, --resident-cpu-experts and --resident-budget-gib "
+                                                   "need a pack with an experts section");
+            o.experts_external = true;
+        }
         const bool has_mtp = !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty();
         // the DMTP drafter: the MTP proposes T1 and the pack's dmtp section drafts T2..T7 behind it; it takes precedence
         // over the plain block drafter's auto-pick (the taps are read on the card that runs the whole stack, so no split/tensor)

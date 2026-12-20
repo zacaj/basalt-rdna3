@@ -66,6 +66,33 @@ bool shared_arena_range_hash(const ExpertFiles& files, const basalt::kernels::cp
         hash_u64(h, 1);
         h = fnv1a64(raw.data(), (uint64_t) raw.size(), h);
     }
+    if (!files.gather.empty()) {
+        // a thin pack: the places of the experts in the source GGUF and a sample of each end of the first and the last
+        // layer's tensors, read through the gather
+        hash_text(h, "gather");
+        for (const auto& roles : files.gather.layers)
+            for (const ExpertGatherRole& t : roles) {
+                hash_text(h, t.path);
+                hash_u64(h, t.off);
+                hash_u64(h, t.bytes);
+                hash_u64(h, t.type);
+            }
+        constexpr uint64_t sample = 64u << 10;
+        for (const ExpertGatherRole* t : {&files.gather.layers.front()[0], &files.gather.layers.back()[2]}) {
+            std::vector<uint8_t> buf((size_t) std::min<uint64_t>(sample, t->bytes));
+            const uint64_t starts[2] = {0, t->bytes - buf.size()};
+            for (uint64_t at : starts) {
+                if (!read_range_at(FileRange(t->path), t->off + at, buf.data(), buf.size(), err)) {
+                    err = "ArenaExpertSource: cannot sample the experts: " + err;
+                    return false;
+                }
+                hash_u64(h, at);
+                h = fnv1a64(buf.data(), (uint64_t) buf.size(), h);
+            }
+        }
+        out = h == 0 ? 1 : h;
+        return true;
+    }
     const uint64_t bytes = files.experts.size();
     hash_text(h, "experts");
     hash_u64(h, bytes);
@@ -94,7 +121,8 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
                              std::string& err,
                              const std::string& shared_arena_file) {
     close();
-    const std::string& path = files_in.experts.path;
+    const bool thin = !files_in.gather.empty();
+    const std::string path = thin ? std::string("the source GGUF (thin pack)") : files_in.experts.path;
     // the layout (the per-layer blobs) was loaded by the driver
     const basalt::kernels::cpu::ExpertLayout& lay = basalt::kernels::cpu::expert_layout();
     if (lay.n_layers != n_layers || lay.n_expert != n_expert) {
@@ -106,7 +134,11 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
 
     // SIZE CHECK BEFORE THE ALLOCATION, not after.  A wrong file should name the two numbers rather than spend a
     // minute of loading first.
-    {
+    std::vector<ExpertGatherCopy> gather_copies;
+    if (thin) {
+        // the gather is checked against the layout: types, slice sizes and blob size must be exactly what the layout holds
+        if (!plan_expert_gather(files_in.gather, lay, gather_copies, err)) return false;
+    } else {
         if (!files_in.experts.exists()) { err = "ArenaExpertSource: cannot open " + path; return false; }
         const uint64_t got = files_in.experts.size();
         if (got != want && got != want + (uint64_t) blob) {   // + one blob: a file padded for whole-slot copies
@@ -210,28 +242,60 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
     double arena_s = 0.0;
     if (!filled) {
         // read through the file cache, which a warm restart serves from
-        const int fd = basalt::platform::open_fd_utf8(path);
-        if (fd < 0) {
-            delete a;
-            err = "ArenaExpertSource: cannot open " + path;
-            return false;
-        }
+        std::map<std::string, int> fds;   // the open source files (one for an experts section, the shards for a gather)
+        const auto close_all = [&fds] { for (const auto& kv : fds) basalt::platform::close_fd(kv.second); };
+        const auto open_source = [&](const std::string& file) {
+            const auto found = fds.find(file);
+            if (found != fds.end()) return found->second;
+            const int opened = basalt::platform::open_fd_utf8(file);
+            if (opened >= 0) fds.emplace(file, opened);
+            return opened;
+        };
         LoadPlan arena_plan;
-        const int arena_file = arena_plan.file_fd(fd);
-        for (size_t l = 0; l < (size_t) n_layers; ++l) {
-            LoadItem it;
-            it.file = arena_file;
-            it.off = files_in.experts.offset + loff[l];
-            it.bytes = lbytes[l];
-            it.host = a->data() + (size_t) loff[l];
-            arena_plan.add(it);
+        if (thin) {
+            std::map<const std::string*, int> plan_file;
+            for (const ExpertGatherCopy& c : gather_copies) {
+                auto at = plan_file.find(c.path);
+                if (at == plan_file.end()) {
+                    const int fd = open_source(*c.path);
+                    if (fd < 0) {
+                        close_all();
+                        delete a;
+                        err = "ArenaExpertSource: cannot open " + *c.path + " (a source GGUF of the thin pack)";
+                        return false;
+                    }
+                    at = plan_file.emplace(c.path, arena_plan.file_fd(fd)).first;
+                }
+                LoadItem it;
+                it.file = at->second;
+                it.off = c.src;
+                it.bytes = c.bytes;
+                it.host = a->data() + (size_t) c.dst;
+                arena_plan.add(it);
+            }
+        } else {
+            const int fd = open_source(path);
+            if (fd < 0) {
+                delete a;
+                err = "ArenaExpertSource: cannot open " + path;
+                return false;
+            }
+            const int arena_file = arena_plan.file_fd(fd);
+            for (size_t l = 0; l < (size_t) n_layers; ++l) {
+                LoadItem it;
+                it.file = arena_file;
+                it.off = files_in.experts.offset + loff[l];
+                it.bytes = lbytes[l];
+                it.host = a->data() + (size_t) loff[l];
+                arena_plan.add(it);
+            }
         }
         Loader arena_loader(std::max(threads, 1));
         const auto arena_t0 = std::chrono::steady_clock::now();
         std::string read_err;
         const bool read_ok = arena_loader.run(arena_plan, read_err);
         arena_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - arena_t0).count();
-        basalt::platform::close_fd(fd);
+        close_all();
         if (!read_ok) {
             delete a;
             err = "ArenaExpertSource: the expert load was refused: " + read_err;

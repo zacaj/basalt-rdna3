@@ -17,6 +17,7 @@
 // The names are the weight table's tensor names (e.g. blk.0.hc_attn_down.weight); the draft layer's matrices are
 // prefixed "mtp." and use the drafter's own tensor names.  tools/convert/hc8.py computes them from the file's bf16
 // matrices, bit for bit as the kernels' quantizer (hc8_adopt) does.
+#include "basalt/core/expert_gather.hpp"
 #include "basalt/core/model_format.hpp"
 
 #include <cstdint>
@@ -113,9 +114,26 @@ public:
 
     /// After load_meta: makes `GgufFile(path())` serve meta.gguf_kv and the tensors of the `gguf` section (read from the
     /// part that holds it).
+    ///
+    /// A THIN pack (meta.external; no `gguf` and no `experts` section) reads the source GGUF in place instead: the shards
+    /// named by meta.external are resolved and checked (present, size, header fingerprint: any mismatch is an error naming
+    /// the file), and one view per shard is registered under that shard's own path, so every reader that opens a shard
+    /// path and reads at the tensors' offsets reads the real file.  The tensor list is the pack's (meta.tensors: the
+    /// view of the GGUF the converter made, without the draft blocks and with merged tensors split), not the file's own.
+    /// The expert tensors' places (meta.external.experts) are read into expert_gather().
     bool register_gguf_view(std::string& err) const;
 
+    /// Whether the pack reads its source GGUF in place (meta.external) instead of holding the tensors.
+    bool is_thin() const;
+    /// After register_gguf_view: the paths `GgufModel` opens for the source tensors and metadata: the shards of a thin
+    /// pack as given by meta.external (relative ones resolved beside the pack), else the pack itself.
+    std::vector<std::string> gguf_paths() const { return gguf_paths_.empty() ? std::vector<std::string>{path_} : gguf_paths_; }
+    /// After register_gguf_view: where a thin pack's experts lie (empty for a pack with an `experts` section).
+    const ExpertGather& expert_gather() const { return gather_; }
+
 private:
+    mutable std::vector<std::string> gguf_paths_;
+    mutable ExpertGather gather_;
     std::string path_;
     uint64_t file_bytes_ = 0, pack_bytes_ = 0;
     std::vector<std::string> part_paths_;
@@ -127,6 +145,8 @@ private:
 /// Where each loader reads from: the sections of the .basalt.
 struct ModelSources {
     FileRange dense, dense_index, experts, experts_layout, hc8;
+    /// A thin pack's experts: where the source GGUF holds them (`experts` is empty then).
+    ExpertGather experts_gather;
     FileRange mtp_dense, mtp_dense_index, mtp_experts, mtp_draft_vocab;
     FileRange dflash2;   ///< a block drafter's safetensors, stored whole (meta.dflash2 maps it)
     FileRange dmtp;      ///< the DMTP block drafter's safetensors, stored whole (meta.dmtp maps it)

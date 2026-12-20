@@ -246,7 +246,7 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
     const int64_t floor = elastic_base(o, want);
     const int64_t cells = floor > 0 ? floor : want;
     const core::PackFiles pack = core::PackFiles::from(srcs);
-    const std::vector<std::string> shards = {ask.req.paths.front()};
+    const std::vector<std::string>& shards = ask.req.paths;
     const std::set<std::string> skip;
     LayerSplit split;
     LayerSplit::Open in;
@@ -350,14 +350,15 @@ struct PlanPack {
 };
 
 void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPack& k) {
-    const std::string& path = ask.req.paths.front();
+    const std::string& path = o.model;   // the pack (ask.req.paths: the files its source tensors are read from)
     std::string err;
     const auto refuse = [&k](const std::string& why) { k.reason = "qwen4exp: " + why; };
     if (!k.mf.open(path, err) || !k.mf.load_meta(err) || !k.mf.register_gguf_view(err)) return refuse(err);
     core::model_sources(k.mf, k.srcs);
+    const std::vector<std::string> source_paths = k.mf.gguf_paths();
     core::ModelGeometry& g = k.g;
     try {
-        const GgufFile meta(path);
+        const GgufFile meta(source_paths.front());
         if (const std::string refused = geometry_from_meta(meta, g); !refused.empty()) return refuse(refused);
         select_shape(g);
     } catch (const std::exception& e) {
@@ -383,7 +384,7 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
     // native projections, the int8 projections, the hyper-connection copies, the embedding's hot rows, the head, the
     // block drafter less the codebooks it keeps in host memory
     const core::PackFiles pack = core::PackFiles::from(k.srcs);
-    const std::vector<std::string> shards = {path};
+    const std::vector<std::string>& shards = source_paths;
     std::set<std::string> skip;
     generate::for_each_index_name(pack.index, [&](const std::string& n) { k.names.insert(n); });
     // the hyper-connection matrices: a pack's FP8 copies are their only form (read at load); without them one card holds
@@ -404,7 +405,7 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
     const core::Json* es = et ? et->get("shape") : nullptr;
     if (!es || es->items.size() != 2) return refuse("token_embd.weight has no shape");
     k.n_vocab = (int64_t) es->items[1].u64();
-    if (!core::NativeHead::plan_form({path}, k.mf, k.head_form, err)) return refuse(err);
+    if (!core::NativeHead::plan_form(shards, k.mf, k.head_form, err)) return refuse(err);
     const uint64_t head = k.head_form.bytes();
     const int sessions = std::max(o.batch, 1);
     k.dflash2 = !k.srcs.dflash2.empty() && (o.drafter.empty() || o.drafter == "dflash2") && (!o.spec_given || o.spec >= 2);

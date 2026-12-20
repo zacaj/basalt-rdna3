@@ -170,6 +170,47 @@ class TinyGgufTest(unittest.TestCase):
         self.assertEqual(meta["gguf_kv"]["qwen4exp.feed_forward_length"], 384)
 
 
+class ThinExternalTest(unittest.TestCase):
+    """--thin: meta.external names the source shards (size, header fingerprint) and where each layer's expert tensors lie."""
+
+    def test_shards_and_expert_places(self):
+        class G:
+            def __init__(self, data_start):
+                self.data_start = data_start
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            s0, s1 = d / "m-00001.gguf", d / "m-00002.gguf"
+            s0.write_bytes(bytes(range(256)) * 4)
+            s1.write_bytes(bytes(range(255, -1, -1)) * 8)
+            g0, g1 = G(64), G(32)
+            model = type("M", (), {})()
+            model.paths, model.files = [s0, s1], [g0, g1]
+            names = [f"blk.0.ffn_{r}_exps.weight" for r in S.ROLES]
+            tensors = [TensorInfo(names[0], [64, 16, 2], 8, "Q8_0", 100), TensorInfo(names[1], [64, 16, 2], 8, "Q8_0", 400),
+                       TensorInfo(names[2], [16, 64, 2], 8, "Q8_0", 100)]
+            model.where = {names[0]: (g0, tensors[0], s0), names[1]: (g0, tensors[1], s0), names[2]: (g1, tensors[2], s1)}
+            experts = type("E", (), {})()
+            experts.n_expert = 2
+            experts.layout = [(0, 8, 8, 0, 204, names, 8)]
+            ext = convert.thin_external(model, experts, d / "out.basalt", relative=False)
+            self.assertEqual((ext["kind"], ext["format"]), ("gguf", 1))
+            self.assertEqual([x["path"] for x in ext["shards"]], [os.path.abspath(s0), os.path.abspath(s1)])
+            self.assertEqual([x["bytes"] for x in ext["shards"]], [1024, 2048])
+            self.assertEqual([x["header_bytes"] for x in ext["shards"]], [64, 32])
+            self.assertEqual(ext["shards"][0]["header_fnv1a64"], convert.fnv1a64(s0.read_bytes()[:64]))
+            row = ext["experts"]["layers"]["0"]
+            self.assertEqual([r[:2] for r in row], [[0, 164], [0, 464], [1, 132]])   # shard, data_start + tensor offset
+            self.assertTrue(all(r[3] == 8 and r[2] == tensors[0].expected_bytes() for r in row))
+            rel = convert.thin_external(model, experts, d / "out.basalt", relative=True)
+            self.assertEqual([x["path"] for x in rel["shards"]], ["m-00001.gguf", "m-00002.gguf"])
+
+    def test_fnv1a64_matches_the_engines(self):
+        # the same vectors as tests/core/model_file_test.cpp
+        self.assertEqual(convert.fnv1a64(b""), 1469598103934665603)
+        self.assertEqual(convert.fnv1a64(b"a"), 4953267810257967366)
+
+
 class SameTokensTest(unittest.TestCase):
     """--sections-from: the base pack's token list against the GGUF's."""
 
