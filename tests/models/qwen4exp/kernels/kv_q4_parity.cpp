@@ -405,6 +405,7 @@ int main() {
         ck(cudaMemcpy(h_kh_new.data(), d_kh_new, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
         ck(cudaMemcpy(h_vh_new.data(), d_vh_new, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
 
+        for (std::vector<uint8_t>* v : {&h_kh_ref, &h_vh_ref, &h_kh_new, &h_vh_new}) cudaHostUnregister(v->data());
         const bool eq_vram = vram_k_ref == vram_k_new && vram_v_ref == vram_v_new;
         const bool eq_host = h_kh_ref == h_kh_new && h_vh_ref == h_vh_new;
         const bool eq_stg = stg_k_ref == stg_k_new && stg_v_ref == stg_v_new;

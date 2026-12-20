@@ -303,6 +303,7 @@ __device__ __forceinline__ float vec_dot_iq1_m_q8_1(const void* __restrict__ vbq
 // activation's integer sum (as IQ1_M above), so it is exact.
 __device__ __forceinline__ float vec_dot_iq1_s_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                     const int& kbx, const int& iqs) {
+    BASALT_FP_CONTRACT  // old per-column path must fuse d*sumi into the accumulate like split_acc
     const block_iq1_s* bq1 = (const block_iq1_s*) vbq + kbx;
     const int qs_packed = get_int_b2(bq1->qs, iqs);
     const int qh = bq1->qh[iqs];
