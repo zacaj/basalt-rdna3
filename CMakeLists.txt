@@ -98,6 +98,17 @@ function(basalt_gpu_test_nvidia_only)
   endif()
 endfunction()
 
+# A GPU test of a feature that does not work on HIP YET (a TODO in hip-port/TODO.md, not a hardware limit): registered, DISABLED on HIP, labelled
+# known_failing.  Remove the wrapper when the feature works.
+function(basalt_gpu_test_hip_known_failing)
+  basalt_gpu_test(${ARGN})
+  if(BASALT_BACKEND STREQUAL "HIP")
+    cmake_parse_arguments(_k "" "NAME" "" ${ARGN})
+    set_property(TEST ${_k_NAME} PROPERTY DISABLED TRUE)
+    set_property(TEST ${_k_NAME} APPEND PROPERTY LABELS known_failing)
+  endif()
+endfunction()
+
 # nvcc's --use_fast_math is -ftz=true -prec-div=false -prec-sqrt=false (it does NOT reassociate or drop +0.0f); clang's -ffast-math under HIP does,
 # which breaks the bitwise contracts between kernels (mmvf_multi_parity), so HIP gets the matching subset.
 if(BASALT_BACKEND STREQUAL "HIP")

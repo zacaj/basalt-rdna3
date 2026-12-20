@@ -327,3 +327,12 @@ ssm state 128 / group 16 / time_step_rank 48.
 - [ ] bit-level compare against CUDA is not possible (different kernels); per-layer residual dumps would localize sub-noise bugs.
 - [ ] fp16-KV attention needs > 64 KiB LDS: only `--kv int8` runs.
 - [ ] review the ~150 asm trap sites.
+
+## Formats not working yet / never tested on AMD
+
+- [ ] MXFP4: the MXFP4 mmq products return NaN on HIP (`prefill_mmq_tiles_test` skips its mxfp4 rows, `prefill_mmq_mxfp4_test` is registered but DISABLED,
+  label `known_failing`; the NVFP4 rows of the tiles test pass).  Check the E8M0 scale decode first, then the block-scaled tile path; MXFP4 expert weights
+  (GPT-OSS style) do not run on AMD until this works.
+- [ ] EXL3: nothing about EXL3 has been tested on the AMD port.  `exl3_gpu_parity` fails (its grouped GPU product is far off the double reference, rel ~35,
+  with bit-exact pair/width checks passing) and is registered DISABLED, label `known_failing`.  Needs its own pass: load a real EXL3 model, then decide
+  whether the grouped kernels need a port or only a fix.

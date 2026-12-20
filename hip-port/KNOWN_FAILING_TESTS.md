@@ -262,3 +262,7 @@ reference, tolerance 1e-4 on AMD), `qsa_prompt_attn_parity` (formats the device 
 - Pageable host memory handed to a kernel (needs HMM/XNACK or a mapped pool): `kv_q4_parity`.
 - HIP graph-capture failure behaviour: `batch_graph_memory_test` (4 checks).
 - Others: `prefill_fused_iq_test` (v1 pairs refused on HIP), `exl3_gpu_parity` (grouped GEMM far off the double reference), `native_expert_parity_glm5next` (iq1_s clamp).
+
+**Update (2026-12-20, later): known-failing / gated by decision.**  NVFP4 pair `qsa_dec_fused_fp4_parity`, `qsa_dec_fused_fp4_split_parity`: DISABLED (NVIDIA-only).
+MXFP4 and EXL3 are TODO items (`hip-port/TODO.md`, "Formats not working yet"): `prefill_mmq_mxfp4_test` and `exl3_gpu_parity` are DISABLED with the
+`known_failing` label (`basalt_gpu_test_hip_known_failing`); `prefill_mmq_tiles_test` skips its mxfp4 rows on HIP.
