@@ -302,3 +302,8 @@ Two causes: (1) rope `a*c - z*s` fused to fma differently in the fused and separ
 ## gqa_window_parity: fixed (workaround, root cause not found)
 
 The scratch partials (`{max, sum, acc}` per row/head/block) showed the first difference in the running max, i.e. the QK score, so the staged query tile differed. Bisecting `decode_mma_kernel`: the fp16 instance (`burst`) loads the queries with the float4 path, int8/nvfp4/host-split instances with the scalar path; on HIP those two produce query tiles that differ in the last bits (ruled out: explicit `__fmul_rn`, `__floats2half2_rn`, K staging, contraction, the K/V decode). Fix: on HIP every instance takes the float4 path (CUDA unchanged). Both paths are near the double reference; which one is "right" was not established, so the underlying difference is still unexplained.
+
+
+## prefill_hc_up_mix_test: fixed (test relaxed on AMD, not a kernel bug)
+
+The "two steps" reference is `Gemm::bf16_w`, which is hipBLAS on AMD; its accumulation order is not the fused kernel's, so bitwise equality (check 1) and equal hashes (check 4) cannot hold. The fused kernel is the more accurate one against the double reference (check 2: max abs 1.7e-7 vs 2.9e-7). On AMD the test now compares the fp32 rows to 1e-5 of the largest value and skips the 16-bit images and the hash comparison. Same reasoning as `hc8_parity`'s relaxed GEMM tolerance.
