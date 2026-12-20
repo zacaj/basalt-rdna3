@@ -21,7 +21,11 @@ constexpr int kBT = kBlockTiles * kTileTokens;   // 128 tokens per CTA
 constexpr int kBR = 128;                         // 128 weight rows per CTA (64 gate + 64 up for SWIGLU)
 constexpr int kBK = 128;                         // 128 K per stage (= 1 block_mxfp8 = 4 x k32 MMA)
 constexpr int kThreads = 256;                    // 8 warps: 2 (tokens) x 4 (weight rows)
+#if defined(__HIP_PLATFORM_AMD__)
+constexpr int kNS = 1;                           // gfx11 has 64 KiB of LDS: one 35 KB stage (the copies are plain loads there)
+#else
 constexpr int kNS = 2;                           // double-buffered cp.async stages
+#endif
 constexpr int kBlockBytes = 132;                 // sizeof(block_mxfp8): 4 UE8M0 + 128 E4M3
 constexpr int kBRowStride = 144;                 // 16B-aligned staging per weight row (covers pad <= 12 + 132)
 constexpr int kACodeBytes = kBT * kBK;           // 16384 B
@@ -71,6 +75,29 @@ __device__ __forceinline__ void cp_commit() { ::basalt::kernels::cp_async_commit
 template <int N> __device__ __forceinline__ void cp_wait() { ::basalt::kernels::cp_async_wait<N>(); }
 __device__ __forceinline__ int swa(int rr, int lb) { return rr * kBK + (lb ^ ((rr & 7) << 4)); }
 
+#if defined(__HIP_PLATFORM_AMD__)
+// UE8M0 as a float (0 is 2^-127; the NaN byte 0xFF reads as 0).
+__device__ __forceinline__ float ue8m0_scale(unsigned u) {
+    return __uint_as_float(u == 0xFFu ? 0u : (u == 0u ? 0x00400000u : (u << 23)));
+}
+// E4M3 byte -> fp16 bits, exact.
+__device__ __forceinline__ unsigned e4m3_f16bits(unsigned b) {
+    const unsigned sg = (b & 0x80u) << 8, e = (b >> 3) & 15u, m = b & 7u;
+    unsigned v = ((e + 8u) << 10) | (m << 7);
+    if (e == 0u) v = (unsigned) __half_as_ushort(__float2half((float) m * (1.0f / 512.0f)));
+    return sg | v;
+}
+// the two low bytes of w as two fp16
+__device__ __forceinline__ unsigned e4m3x2_f16x2(unsigned w) { return e4m3_f16bits(w & 0xFFu) | (e4m3_f16bits((w >> 8) & 0xFFu) << 16); }
+// E2M1 code (bits 5..2 of the byte) -> fp16 bits: sign, then {0, .5, 1, 1.5, 2, 3, 4, 6}
+__device__ __forceinline__ unsigned e2m1_f16bits(unsigned b) {
+    const unsigned c = (b >> 2) & 15u, mag = c & 7u;
+    const unsigned v = mag < 2u ? (mag ? 0x3800u : 0u) : ((((mag >> 1) + 14u) << 10) | ((mag & 1u) << 9));
+    return ((c >> 3) << 15) | v;
+}
+__device__ __forceinline__ unsigned e2m1x2_f16x2(unsigned w) { return e2m1_f16bits(w & 0xFFu) | (e2m1_f16bits((w >> 8) & 0xFFu) << 16); }
+#endif
+
 // B's type: E4M3, or E2M1 (a code in bits 5..2 of each byte, the rest zero).
 template <int KS, bool BF4 = false>
 __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
@@ -78,7 +105,29 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
     constexpr unsigned short kBid = (unsigned short) KS;
     constexpr unsigned short kTid = 0;
 #if defined(__HIP_PLATFORM_AMD__)
-        BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: mma.sync.aligned.kind::mxf8f6f4.block_scale (e4m3 x e4m3 / e4m3 x e2m1)
+    // gfx1100 has no block-scaled FP8 MMA: both operands widen to fp16 exactly (E4M3 codes; E2M1 codes in bits 5..2), the k32 product is
+    // two fp16 k16 WMMA steps (fp32 accumulation, the products exact), and the UE8M0 scales of A's row and B's column multiply the
+    // k32 partial sum (powers of two, exact) before it joins c. A fragment register holds 4 consecutive k of one row/column; the fp16
+    // fragment's slots take its bytes 0, 1 and 2, 3, the same permutation of k on A and B.
+    const int lane = threadIdx.x & 31, tig = lane & 3;
+    const unsigned q = (unsigned) lane & ~3u;
+    const float sa_lo = ue8m0_scale((__shfl_sync(0xffffffffu, sfa, (int) q) >> (KS * 8)) & 0xFFu);        // row group
+    const float sa_hi = ue8m0_scale((__shfl_sync(0xffffffffu, sfa, (int) (q | 1u)) >> (KS * 8)) & 0xFFu);   // row group + 8
+    const float sb0 = ue8m0_scale((__shfl_sync(0xffffffffu, sfb, (2 * tig) << 2) >> (KS * 8)) & 0xFFu);        // column 2 tig
+    const float sb1 = ue8m0_scale((__shfl_sync(0xffffffffu, sfb, (2 * tig + 1) << 2) >> (KS * 8)) & 0xFFu);    // column 2 tig + 1
+    float t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const unsigned a0l = e4m3x2_f16x2(a[0]), a0h = e4m3x2_f16x2(a[0] >> 16);
+    const unsigned a1l = e4m3x2_f16x2(a[1]), a1h = e4m3x2_f16x2(a[1] >> 16);
+    const unsigned a2l = e4m3x2_f16x2(a[2]), a2h = e4m3x2_f16x2(a[2] >> 16);
+    const unsigned a3l = e4m3x2_f16x2(a[3]), a3h = e4m3x2_f16x2(a[3] >> 16);
+    const unsigned b0l = BF4 ? e2m1x2_f16x2(b0) : e4m3x2_f16x2(b0), b0h = BF4 ? e2m1x2_f16x2(b0 >> 16) : e4m3x2_f16x2(b0 >> 16);
+    const unsigned b1l = BF4 ? e2m1x2_f16x2(b1) : e4m3x2_f16x2(b1), b1h = BF4 ? e2m1x2_f16x2(b1 >> 16) : e4m3x2_f16x2(b1 >> 16);
+    ::basalt::kernels::mma_m16n8k16_f16_acc(t[0], t[1], t[2], t[3], a0l, a1l, a0h, a1h, b0l, b0h);
+    ::basalt::kernels::mma_m16n8k16_f16_acc(t[0], t[1], t[2], t[3], a2l, a3l, a2h, a3h, b1l, b1h);
+    c[0] = fmaf(t[0] * sa_lo, sb0, c[0]);
+    c[1] = fmaf(t[1] * sa_lo, sb1, c[1]);
+    c[2] = fmaf(t[2] * sa_hi, sb0, c[2]);
+    c[3] = fmaf(t[3] * sa_hi, sb1, c[3]);
 #else
     if constexpr (BF4) {
         // Each lane supplies one scale in its low byte. The K step selects the lane within the group.

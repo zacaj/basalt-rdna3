@@ -7,7 +7,21 @@
 #include "basalt/ggml/ggml_common.h"
 
 #include <cuda_fp16.h>
-#if !defined(BASALT_HIP)
+#if defined(BASALT_HIP)
+#include <cmath>
+#include <cstdint>
+// the host compiler cannot parse hip_fp8.h: E4M3 round to nearest even, saturating, by search over the finite codes
+static uint8_t hostE4m3(float x) {
+    const auto dec = [](int c) { const int e = c >> 3, m = c & 7; return e == 0 ? (float) m / 512.0f : (1.0f + (float) m / 8.0f) * std::ldexp(1.0f, e - 7); };
+    const float a = std::fabs(x);
+    int best = 0;
+    for (int c = 1; c <= 0x7E; ++c) {
+        const float db = std::fabs(dec(best) - a), dc = std::fabs(dec(c) - a);
+        if (dc < db || (dc == db && !(c & 1))) best = c;
+    }
+    return (uint8_t) (best | (std::signbit(x) ? 0x80 : 0));
+}
+#else
 #include <cuda_fp8.h>
 #endif
 #include <cuda_runtime.h>
@@ -20,6 +34,11 @@
 #include <random>
 #include <vector>
 
+#if defined(BASALT_HIP)
+#define BASALT_E4M3(x) hostE4m3(x)
+#else
+#define BASALT_E4M3(x) ((uint8_t) __nv_cvt_float_to_fp8((x), __NV_SATFINITE, __NV_E4M3))
+#endif
 namespace mx = basalt::prefill::mxfp8;
 
 namespace {
@@ -209,7 +228,7 @@ int mxfp4_section(int C) {
                 continue;
             }
             for (int k = 0; k < 32; ++k) {
-                const uint8_t want = (uint8_t) __nv_cvt_float_to_fp8(v[k] * inv, __NV_SATFINITE, __NV_E4M3);
+                const uint8_t want = BASALT_E4M3(v[k] * inv);
                 const uint8_t got = hh[(size_t) i * R + b * 32 + k];
                 if (got != want) (std::abs((int) got - (int) want) == 1 ? code_off : code_far)++;
             }

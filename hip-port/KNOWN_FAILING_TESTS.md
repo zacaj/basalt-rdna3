@@ -342,3 +342,13 @@ Build with `MODELS="qwen4exp;deepseek41;mistral5" ./build.sh` (mistral5 is not i
 - `sdsa.cu`'s block-scaled e4m3 MMA (Blackwell): two fp16 k16 WMMA steps on exactly widened e4m3 operands (same products, the sums in fp16-MMA order).
 - The MXFP8 dense/grouped mmvq (`native_mmvq_mx.cu`, which the Mistral head screen and DeepSeek's MXFP8 `wo_a` use): bodies enabled on HIP via `mx_mma.cuh`'s fp16/bf16 k16 products on the WMMA emulation; loads without the cache-streaming / L2-size hints. `ds41_attn_out_parity` now runs its MXFP8 cases again and passes.
 Still on the unported marker: `nvfp4_grouped_mma.cuh` / `expert_tile.cuh` / `expert_tma.cuh` (the NVFP4 and MXFP8 expert tiles). `mistral5_vision_parity` needs a model and has not been run.
+
+## MXFP8 prefill product (`prefill::mxfp8`) on gfx1100: `moe_mxfp8_test` passes
+
+`src/prefill/moe_mxfp8.cu` now runs on HIP (it was a Blackwell `mxf8f6f4` MMA, trapped): `mma_mxfp8` widens E4M3 (and, for the W4A8
+product, E2M1 codes in bits 5..2) to fp16 exactly, does the k32 step as two fp16 WMMA k16 steps with fp32 accumulation, and applies the
+UE8M0 row/column scales (shuffled from the lanes that hold them) to the k32 partial sum. gfx11 has 64 KiB of LDS, so the W8 kernels use
+one 35 KB stage (`kNS = 1`) instead of two; W4 keeps two. Covers dense, gathered, fused (softcapped) SwiGLU, GELU, W4A8, and the
+squared-ReLU planes. Mistral 5's `prompt.cpp` calls go through this. Slow v1 (the MXFP4 products run at ~1 TOP/s): the per-MMA scale
+shuffles and single buffering are the obvious costs. `moe_mxfp8_test` now registered on HIP (its host side uses a local E4M3 encoder:
+the host compiler cannot parse `hip_fp8.h`). `qwen4_mx8_prefill_parity` stays gated (needs a model/other shared memory).
