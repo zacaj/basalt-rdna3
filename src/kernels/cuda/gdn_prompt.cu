@@ -65,7 +65,7 @@ __device__ __forceinline__ float ex2(float x) {
 }
 __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
     uint32_t out;
-    out = ::basalt::kernels::cvt_bf16x2(__float_as_uint(hi), __float_as_uint(lo));
+    out = ::basalt::kernels::cvt_bf16x2(hi, lo);   // the helper takes the floats; their bit patterns would be converted as integers
     return out;
 }
 __device__ __forceinline__ void ldsm_x2(unsigned& r0, unsigned& r1, unsigned a) {
