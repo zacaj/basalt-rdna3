@@ -33,7 +33,11 @@
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#if defined(__HIP_PLATFORM_AMD__)
+#include <rocwmma/rocwmma.hpp>   // same fragment API as nvcuda::wmma (below: `namespace wmma = rocwmma`)
+#else
 #include <mma.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -46,7 +50,17 @@ namespace {
 
 // ---- batched prompt entry points: kernels ---------------------------------------------------------------------
 
+#if defined(__HIP_PLATFORM_AMD__)
+namespace wmma = rocwmma;
+using wmma_bf16 = rocwmma::bfloat16_t;   // rocWMMA's own bf16 (the shim's __nv_bfloat16 has the same 16 bits, but no PackTraits)
+template <class T>
+__device__ __forceinline__ const wmma_bf16* wmma_ptr(const T* p) { return reinterpret_cast<const wmma_bf16*>(p); }
+#else
 namespace wmma = nvcuda::wmma;
+using wmma_bf16 = __nv_bfloat16;
+template <class T>
+__device__ __forceinline__ const wmma_bf16* wmma_ptr(const T* p) { return p; }
+#endif
 
 constexpr int kGemmM = 64, kGemmN = 64, kGemmK = 32, kGemmLd = kGemmK + 8, kGemmCLd = kGemmN + 4;
 
@@ -94,14 +108,14 @@ __global__ void __launch_bounds__(128) gemm_bf16_kernel(const uint16_t* __restri
         __syncthreads();
 #pragma unroll
         for (int kk = 0; kk < kGemmK; kk += 16) {
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> fh, fm, fl;
-            wmma::load_matrix_sync(fh, xh + 16 * warp * kGemmLd + kk, kGemmLd);
-            wmma::load_matrix_sync(fm, xm + 16 * warp * kGemmLd + kk, kGemmLd);
-            wmma::load_matrix_sync(fl, xl + 16 * warp * kGemmLd + kk, kGemmLd);
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, wmma_bf16, wmma::row_major> fh, fm, fl;
+            wmma::load_matrix_sync(fh, wmma_ptr(xh + 16 * warp * kGemmLd + kk), kGemmLd);
+            wmma::load_matrix_sync(fm, wmma_ptr(xm + 16 * warp * kGemmLd + kk), kGemmLd);
+            wmma::load_matrix_sync(fl, wmma_ptr(xl + 16 * warp * kGemmLd + kk), kGemmLd);
 #pragma unroll
             for (int u = 0; u < 4; ++u) {
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> fw;
-                wmma::load_matrix_sync(fw, ws + 16 * u * kGemmLd + kk, kGemmLd);
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, wmma_bf16, wmma::col_major> fw;
+                wmma::load_matrix_sync(fw, wmma_ptr(ws + 16 * u * kGemmLd + kk), kGemmLd);
                 // a fresh accumulator per k16 step, added in fp32, keeps the long sums at fp32 accuracy
                 wmma::fragment<wmma::accumulator, 16, 16, 16, float> part;
                 wmma::fill_fragment(part, 0.f);
@@ -239,9 +253,14 @@ int device_sms() {
 template <int kTok>
 void launch_idx_score_tc(dim3 g, cudaStream_t s, const float* iq, const float* iw, const int32_t* pos, int n_tokens,
                          const uint8_t* ik, int n_comp, int ratio, float w_scale, float* scores) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // one block a token (not kTok): `g.x` blocks walk the rows
+    idx_score_fp4_kernel<<<dim3(g.x, n_tokens), 128, 0, s>>>(iq, iw, pos, n_tokens, ik, n_comp, ratio, w_scale, scores);
+#else
     constexpr size_t kSmem = tc_smem_bytes<kTok>();
     static_assert(kSmem <= 49152, "MXFP4 indexer smem fits in default 48 KB dynamic shared memory");
     idx_score_tc_kernel<kTok><<<g, kTok * 64, kSmem, s>>>(iq, iw, pos, n_tokens, ik, n_comp, ratio, w_scale, scores);
+#endif
 }
 
 void run_level2_tc(const IndexerArgs& a, const float* iq, const float* iw, const int32_t* pos, int n_tokens,

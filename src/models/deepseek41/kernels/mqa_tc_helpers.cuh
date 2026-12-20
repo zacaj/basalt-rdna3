@@ -27,24 +27,41 @@
 
 #include <cstdint>
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include "basalt/kernels/hip_wmma.cuh"
+#endif
+
 namespace basalt::models::deepseek41::mqa_tc {
 
+// AMD: hip_wmma's shuffle ldmatrix and its f16-accumulate mma (accumulated in f32 and rounded to f16 per call).
 __device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+    basalt::kernels::hip_wmma::ldsm_x4(r[0], r[1], r[2], r[3], p);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"((uint32_t) __cvta_generic_to_shared(p)));
+#endif
 }
 
 __device__ __forceinline__ void ldsm4t(uint32_t (&r)[4], const void* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+    basalt::kernels::hip_wmma::ldsm_x4_t(r[0], r[1], r[2], r[3], p);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"((uint32_t) __cvta_generic_to_shared(p)));
+#endif
 }
 
 __device__ __forceinline__ void mma16816_hacc(uint32_t (&c)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__HIP_PLATFORM_AMD__)
+    basalt::kernels::hip_wmma::mma_m16n8k16_f16_h(c, a[0], a[1], a[2], a[3], b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
                  : "+r"(c[0]), "+r"(c[1])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 __device__ __forceinline__ uint32_t e4m3x2_to_h2(uint32_t codes, __half2 scale) {

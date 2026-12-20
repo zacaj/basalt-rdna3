@@ -29,7 +29,6 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#include <mma.h>
 
 #include <cfloat>
 #include <cmath>
@@ -125,6 +124,82 @@ constexpr int kIdxRowChunks = kIdxRowBytes / 16; // 5 x 16 B aligned chunks per 
 constexpr int kBsStages = 2;
 static_assert(kIdxRowBytes == 80 && kIdxRowBytes % 16 == 0, "index key row is 80 B (5 x 16 B)");
 static_assert(kIdxDim == 128, "MXFP4 indexer assumes kIdxDim == 128 (two m16n8k64 steps)");
+
+#if defined(__HIP_PLATFORM_AMD__)
+// AMD has no FP4 block-scaled mma and no cp.async: the Fp8 cache's FP4 key rows are scored by plain FMAs. A thread scores one
+// key row against all 32 query heads (the queries are already E2M1 values times a power of two, so each product is exact; only
+// the order of the f32 sum differs from the MMA's). Same outputs as the tensor-core kernels below: -inf past a token's last
+// visible row, scores of the call's visible rows otherwise.
+constexpr int kL2Threads = 128;
+constexpr size_t kL2Smem = 0;
+constexpr int kL2Blocks = 64;
+
+// One key row's score: sum over heads of relu(q_h . k) * (w_h * w_scale); `q` (32 x 128 floats) and `w` are in shared memory.
+__device__ __forceinline__ float idx_score_fp4_row(const float* q, const float* w, const uint8_t* __restrict__ row, float w_scale) {
+    float acc[kIdxHeads];
+#pragma unroll
+    for (int h = 0; h < kIdxHeads; ++h) acc[h] = 0.f;
+    for (int c = 0; c < kIdxDim / 8; ++c) {   // 8 values: one u32 of codes, scale byte per 32 values after the 64 code bytes
+        float k[8];
+        rows::fp4p_values<8>(reinterpret_cast<const uint32_t*>(row)[c], row[kIdxDim / 2 + c / 4], k);
+#pragma unroll
+        for (int h = 0; h < kIdxHeads; ++h) {
+            const float4 a = *reinterpret_cast<const float4*>(&q[h * kIdxDim + c * 8]);
+            const float4 b = *reinterpret_cast<const float4*>(&q[h * kIdxDim + c * 8 + 4]);
+            acc[h] += k[0] * a.x + k[1] * a.y + k[2] * a.z + k[3] * a.w + k[4] * b.x + k[5] * b.y + k[6] * b.z + k[7] * b.w;
+        }
+    }
+    float s = 0.f;
+#pragma unroll
+    for (int h = 0; h < kIdxHeads; ++h) s += fmaxf(acc[h], 0.f) * (w[h] * w_scale);
+    return s;
+}
+
+// Token blockIdx.y's scores over the call's visible rows (idx_score_tc_kernel's output, one token a block).
+__global__ void __launch_bounds__(128) idx_score_fp4_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
+                                                            const int32_t* __restrict__ pos, int n_tokens,
+                                                            const uint8_t* __restrict__ ik, int n_comp, int ratio,
+                                                            float w_scale, float* __restrict__ scores) {
+    __shared__ __align__(16) float q[kIdxHeads * kIdxDim];
+    __shared__ float w[kIdxHeads];
+    const int t = blockIdx.y;
+    const int n_eff = eff_rows(pos, n_tokens, ratio, n_comp);
+    if (blockIdx.x * blockDim.x >= n_eff) return;
+    for (int i = threadIdx.x; i < kIdxHeads * kIdxDim; i += blockDim.x) q[i] = iq[(size_t) t * kIdxHeads * kIdxDim + i];
+    if (threadIdx.x < kIdxHeads) w[threadIdx.x] = iw[t * kIdxHeads + threadIdx.x];
+    __syncthreads();
+    const int nv = (pos[t] + 1) / ratio;
+    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < n_eff; j += gridDim.x * blockDim.x)
+        scores[(size_t) t * n_comp + j] = j < nv ? idx_score_fp4_row(q, w, ik + (size_t) j * kIdxRowBytes, w_scale) : -INFINITY;
+}
+
+// Level 2 (or, with cand_ids == nullptr, every visible row): token blockIdx.y's candidate rows' scores, compacted into
+// scores[t * n_comp + 0..n_cand) as idx_score_l2_tc_kernel writes them.
+__global__ void __launch_bounds__(kL2Threads) idx_score_l2_tc_kernel(
+    const float* __restrict__ iq, const float* __restrict__ iw, const int32_t* __restrict__ pos,
+    const uint8_t* __restrict__ ik, int n_comp, int ratio, int block_size,
+    const int32_t* __restrict__ cand_ids, const int32_t* __restrict__ cand_n, float w_scale, float* __restrict__ scores) {
+    __shared__ __align__(16) float q[kIdxHeads * kIdxDim];
+    __shared__ float w[kIdxHeads];
+    const int t = blockIdx.y;
+    const int nv = min(n_comp, (pos[t] + 1) / ratio);
+    const int n_blk = (n_comp + block_size - 1) / block_size;
+    const int cn = cand_ids ? cand_n[t] : n_blk;
+    const bool all_blks = !cand_ids || cn >= n_blk;
+    const int n_cand = all_blks ? nv : (cn * block_size);
+    if (blockIdx.x * blockDim.x >= n_cand) return;
+    for (int i = threadIdx.x; i < kIdxHeads * kIdxDim; i += blockDim.x) q[i] = iq[(size_t) t * kIdxHeads * kIdxDim + i];
+    if (threadIdx.x < kIdxHeads) w[threadIdx.x] = iw[t * kIdxHeads + threadIdx.x];
+    __syncthreads();
+    const int32_t* cids = cand_ids ? cand_ids + (size_t) t * kMaxCandBlocks : nullptr;
+    float* out_row = scores + (size_t) t * n_comp;
+    for (int ci = blockIdx.x * blockDim.x + threadIdx.x; ci < n_cand; ci += gridDim.x * blockDim.x) {
+        const int j = all_blks ? ci : (cids[ci / block_size] * block_size + (ci % block_size));
+        out_row[ci] = (j >= 0 && j < nv) ? idx_score_fp4_row(q, w, ik + (size_t) j * kIdxRowBytes, w_scale) : -INFINITY;
+    }
+}
+
+#else   // NVIDIA: the block-scaled tensor-core kernels
 
 template <int kTok>
 constexpr size_t tc_smem_bytes() {
@@ -476,6 +551,7 @@ __global__ void __launch_bounds__(kL2Threads, 6) idx_score_l2_tc_kernel(
     }
     cp_wait<0>();
 }
+#endif  // __HIP_PLATFORM_AMD__
 
 // Best score per block, plus 1e30 on the block holding the newest visible row.
 __global__ void block_max_kernel(const float* __restrict__ scores, const int32_t* __restrict__ pos, int n_comp,

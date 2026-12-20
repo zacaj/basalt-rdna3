@@ -4,7 +4,11 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/log.hpp"
 #include <cuda_fp16.h>
+// HIP: these tests are host (g++) sources and ROCm's hip_fp8.h does not parse under g++ (3-component vector types), so the
+// two E4M3 conversions below are written out for that case.
+#if !defined(BASALT_HIP) || defined(__HIP__)
 #include <cuda_fp8.h>
+#endif
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -33,7 +37,11 @@ struct Dev {
     T* p = nullptr;
     size_t n = 0;
     Dev() = default;
-    explicit Dev(size_t count) : n(count) { check(cudaMalloc(&p, count * sizeof(T)), "cudaMalloc"); }
+    // zero-filled: tests compare whole buffers after writing part of them, and fresh VRAM is not guaranteed to be zero
+    explicit Dev(size_t count) : n(count) {
+        check(cudaMalloc(&p, count * sizeof(T)), "cudaMalloc");
+        check(cudaMemset(p, 0, count * sizeof(T)), "cudaMemset");
+    }
     Dev(const std::vector<T>& h) : Dev(h.size()) { up(h); }
     Dev(const Dev&) = delete;
     Dev& operator=(const Dev&) = delete;
@@ -104,8 +112,32 @@ inline float pow2_ceil(float x) {
     const float m = std::frexp(x, &e);   // x = m 2^e, m in [0.5, 1)
     return m == 0.5f ? x : std::ldexp(1.0f, e);
 }
+#if defined(BASALT_HIP) && !defined(__HIP__)
+// OCP E4M3 (bias 7, no infinities, 0x7f / 0xff are NaN, largest finite 448): round to nearest even, saturating.
+inline uint8_t e4m3_code(float v) {
+    if (std::isnan(v)) return 0x7f;
+    const uint8_t sign = std::signbit(v) ? 0x80 : 0;
+    const float a = std::fabs(v);
+    if (a >= 448.0f) return sign | 0x7e;
+    if (a < 0x1p-6f) return sign | (uint8_t) std::nearbyint(a * 0x1p9f);   // subnormals; 8 is the smallest normal's code
+    int ex;
+    std::frexp(a, &ex);
+    int e = ex - 1;                                                          // a = 1.m * 2^e
+    int q = (int) std::nearbyint(std::ldexp(a, 3 - e));                      // 8..16
+    if (q == 16) { q = 8; ++e; }
+    const int code = ((e + 7) << 3) | (q - 8);
+    return sign | (uint8_t) std::min(code, 0x7e);
+}
+inline float e4m3_value(uint8_t q) {
+    const int e = (q >> 3) & 15, m = q & 7;
+    if (e == 15 && m == 7) return std::nanf("");
+    const float mag = e == 0 ? std::ldexp((float) m, -9) : std::ldexp(1.0f + m / 8.0f, e - 7);
+    return (q & 0x80) ? -mag : mag;
+}
+#else
 inline uint8_t e4m3_code(float v) { return (uint8_t) __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3); }
 inline float e4m3_value(uint8_t q) { return __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) q, __NV_E4M3))); }
+#endif
 inline float e4m3_round(float v) { return e4m3_value(e4m3_code(v)); }
 inline const float* e2m1_table() {
     static const float t[16] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
