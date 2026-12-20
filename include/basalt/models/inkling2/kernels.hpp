@@ -115,7 +115,8 @@ struct AttnPrep {
     void* k_cache = nullptr;           ///< [cap][kKvHeads][kHeadDim], position p in cell p % cap; fp16 or E4M3 (fp8 set)
     void* v_cache = nullptr;
     int64_t cap = 0;
-    bool fp8 = false;                  ///< unit-scale E4M3 codes (keys are clipped and values normed, so they fit)
+    int kv_heads = kKvHeads;           ///< key/value heads of this card's shard: 8 on one GPU, 4 under TP2
+    bool fp8 = false;                ///< unit-scale E4M3 codes (keys are clipped and values normed, so they fit)
     bool int8 = false;                 ///< symmetric INT8 codes with two per-row FP16 scales
     bool nvfp4 = false;                ///< E2M1 codes with an E4M3 scale per 16 channels; keys (and queries) Hadamard-rotated
     float* q = nullptr;                ///< out: the clipped (and scaled) queries [rows][kHeads][kHeadDim]
