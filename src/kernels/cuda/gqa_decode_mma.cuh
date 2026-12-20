@@ -279,7 +279,15 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
     // Two tiles of INT8-cache queries benefit from wide loads too. The
     // cache itself keeps the original one-at-a-time staging above.
     const bool vector_q = burst || (kDyn && I8 && !F4);
-    if (!vector_q || reinterpret_cast<uintptr_t>(q) % 16 != 0) {
+    // HIP: every instantiation loads the queries with the float4 path. The scalar path (int8, nvfp4, host-split caches) gave a
+    // query tile that differs from it in the last bits (an ulp of a score on ~1% of the rows), so an int8 cache was not bitwise
+    // its decoded fp16 cache; cause not found (the products and conversions are the same operations).
+#if defined(__HIP_PLATFORM_AMD__)
+    constexpr bool kScalarQ = false;
+#else
+    const bool kScalarQ = !vector_q;
+#endif
+    if (kScalarQ || reinterpret_cast<uintptr_t>(q) % 16 != 0) {
         for (int idx = tid; idx < R * HD; idx += 128) {
             const int i = idx / HD, d = idx - i * HD, m = m0 + i;
             const float v = m < M ? q[((int64_t) (m / G) * n_head + kvh * G + m % G) * HD + d] * scale : 0.0f;
