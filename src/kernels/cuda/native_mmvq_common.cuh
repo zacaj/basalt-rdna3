@@ -36,6 +36,12 @@
 #include <cstddef>
 #include <cstdint>
 
+// The HIP shim defines BASALT_FP_NOCONTRACT as clang's per-function contraction pragma (clang fuses multiply-adds per
+// instantiation). nvcc has no such pragma and does not fuse per instantiation this way, so on CUDA it is empty.
+#ifndef BASALT_FP_NOCONTRACT
+#define BASALT_FP_NOCONTRACT
+#endif
+
 namespace basalt::kernels {
 namespace {
 

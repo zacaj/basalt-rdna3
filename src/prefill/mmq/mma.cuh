@@ -9,6 +9,7 @@
 #pragma once
 
 #include "mmq_common.cuh"
+#include "basalt/kernels/ptx_compat.cuh"
 #if defined(__HIP_PLATFORM_AMD__)
 #include "basalt/kernels/hip_wmma.cuh"
 #endif

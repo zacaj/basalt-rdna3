@@ -3,6 +3,7 @@
 #pragma once
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/ptx_compat.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
