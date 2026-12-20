@@ -1,6 +1,7 @@
 // src/models/mistral5/kernels/sdsa.cu - the sparse MQA (basalt/models/mistral5/kernels.hpp): cache rows, the FP8
 // indexer's scores and top-k, and the attention over the chosen keys. A row's work is split by its own key count only, so
 // its bits do not depend on the rows beside it.
+#include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "sdsa_attend.cuh"
@@ -156,12 +157,17 @@ __global__ void idx_prepare_kernel(const float* __restrict__ q, const float* __r
 }
 
 __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__HIP_PLATFORM_AMD__)
+    (void) c; (void) a; (void) b0; (void) b1;
+    BASALT_HIP_BODY_UNPORTED();   // the block-scaled e4m3 MMA (Blackwell): gfx1100 has no FP8 matrix instruction
+#else
     constexpr unsigned short z = 0;
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0x7Fu), "h"(z), "h"(z), "r"(0x7Fu), "h"(z),
                    "h"(z));
+#endif
 }
 
 // ---- indexer scores ---------------------------------------------------------------------------------------------------

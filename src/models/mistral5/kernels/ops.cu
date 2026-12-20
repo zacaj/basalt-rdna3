@@ -572,27 +572,49 @@ constexpr int kScanRec = 16;    // a row's decay, betas and inner products
 constexpr int kScanRowsWarp = 4;
 
 __device__ __forceinline__ uint32_t su32(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
+// The producer/consumer scan below stages rows with TMA bulk copies and mbarriers (Hopper+): no AMD body, so on HIP these fault on
+// the unported marker (gdp_scan_prompt_kernel); the host must not launch it there.
 __device__ __forceinline__ void mbar_init(uint64_t* b, int n) {
+#if defined(__HIP_PLATFORM_AMD__)
+    (void) b; (void) n; BASALT_HIP_BODY_UNPORTED();
+#else
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su32(b)), "r"(n) : "memory");
+#endif
 }
 __device__ __forceinline__ void mbar_expect(uint64_t* b, uint32_t bytes) {
+#if defined(__HIP_PLATFORM_AMD__)
+    (void) b; (void) bytes; BASALT_HIP_BODY_UNPORTED();
+#else
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su32(b)), "r"(bytes) : "memory");
+#endif
 }
 __device__ __forceinline__ void mbar_arrive(uint64_t* b) {
+#if defined(__HIP_PLATFORM_AMD__)
+    (void) b; BASALT_HIP_BODY_UNPORTED();
+#else
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(su32(b)) : "memory");
+#endif
 }
 __device__ __forceinline__ void mbar_wait(uint64_t* b, uint32_t parity) {
+#if defined(__HIP_PLATFORM_AMD__)
+    (void) b; (void) parity; BASALT_HIP_BODY_UNPORTED();
+#else
     uint32_t done = 0;
     while (!done)
         asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }"
                      : "=r"(done)
                      : "r"(su32(b)), "r"(parity)
                      : "memory");
+#endif
 }
 __device__ __forceinline__ void bulk_copy(void* dst, const void* src, uint32_t bytes, uint64_t* b) {
+#if defined(__HIP_PLATFORM_AMD__)
+    (void) dst; (void) src; (void) bytes; (void) b; BASALT_HIP_BODY_UNPORTED();
+#else
     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(su32(dst)), "l"(src),
                  "r"(bytes), "r"(su32(b))
                  : "memory");
+#endif
 }
 
 template <int N, int kScanBlkWarps>
@@ -616,7 +638,9 @@ gdp_scan_prompt_kernel(const float* __restrict__ conv, int64_t ld, const float* 
             mbar_init(full + i, N + 3);
             mbar_init(empty + i, kScanBlkWarps * 32);
         }
+#if !defined(__HIP_PLATFORM_AMD__)
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
     }
     __syncthreads();
     if (wl == kScanBlkWarps) {

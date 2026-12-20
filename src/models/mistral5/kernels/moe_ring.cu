@@ -1,5 +1,6 @@
 // src/models/mistral5/kernels/moe_ring.cu - the experts off the card: the ring that hands a window's rows to the host and the merge
 // that takes the host's rows back (basalt/models/mistral5/kernels.hpp).
+#include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/models/mistral5/kernels.hpp"
 
 #include "basalt/kernels/doorbell.cuh"
@@ -250,7 +251,7 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
         if (!__syncthreads_or(off)) return;
         const size_t lines = warm_bytes / 128, per = (lines + gridDim.x - n - 1) / (gridDim.x - n);
         const size_t l0 = (size_t) (p - n) * per, l1 = l0 + per < lines ? l0 + per : lines;
-        for (size_t l = l0 + threadIdx.x; l < l1; l += kRingThreads) asm volatile("prefetch.global.L2 [%0];" ::"l"(warm + l * 128));
+        for (size_t l = l0 + threadIdx.x; l < l1; l += kRingThreads) bk::prefetch_l2(warm + l * 128);
         return;
     }
     const int e = ids[p];

@@ -332,3 +332,12 @@ Both were NVIDIA-only because they drive FP8/NVFP4/MXFP8 tensor-core paths gfx11
 - `ds41_router_parity`, `ds41_attn_index_parity`: only their "frozen hash" checks (the bits of the CUDA kernels they replaced) failed; skipped on HIP, every reference-based check passes.
 - `ds41_attn_out_parity`: the grouped `wo_a` kernel (`attn_out_grouped.cu`) was not bitwise the native mmvq for Q5_K/Q6_K. Same FP-contraction class as before: the file is now `BASALT_FP_NOCONTRACT` with explicit accumulation (`F::acc`: `__fadd_rn` for Q5_K/Q6_K, one explicit fma for Q8_0, as `native_small_q80_kernel` does). The MXFP8 cases (type 46) are skipped on HIP: `mx_mmvq_grouped_kernel` has no AMD body (its tensor-core body is `__CUDA_ARCH__ >= 800` only), so a real MXFP8 `wo_a` does not run on AMD yet.
 - Missed raw `__trap();` calls (my earlier conversion matched only `__builtin_trap();`): the `#else` ones now use the faulting marker on HIP (`native_mmvq_mx.cu`, `expert_tile.cuh`, `expert_tma.cuh`, `sampler_greedy.cuh`, `nvfp4_grouped_mma.cuh`, `hc8_gr.cu`, `qsa_select_cluster.cuh`). The `#elif __CUDA_ARCH__` ones already had a HIP marker branch after them; `sampler_split.cuh`'s `k > kSelMax` is a genuine runtime assert and stays.
+
+## Mistral 5 (mistral5) on HIP: compiles, `mistral5_kernels_parity` does not pass yet
+
+Build (`MODELS="qwen4exp;deepseek41;mistral5" ./build.sh`; not in `build.sh`'s default list): needed shim additions (`cudaStreamCaptureStatusActive`, `cudaEventRecordDefault`, `cublasGemmStridedBatchedEx`, an empty `cuda_pipeline.h`), `moe_ring.cu`'s L2 prefetch and `sdsa.cu`'s ldmatrix / bf16 MMA through `ptx_compat.cuh`, and the block-scaled e4m3 MMA (`mma_e4m3`, Blackwell only) and ops.cu's mbarrier / `cp.async.bulk` helpers (the `gdp_scan_prompt_kernel` TMA producer/consumer pipeline) on the unported marker. `mistral5_vision_test` passes.
+
+`mistral5_kernels_parity` (sections run in order, output unbuffered with `stdbuf -o0`):
+1. `test_residual`: `stream_step` (a cluster-of-8-blocks-per-row kernel, `__cluster_dims__` + `cg::this_cluster()`: no clusters on gfx11) fails its reads and its bitwise-vs-cluster-kernel check. The many-row path (a row a block, "no cluster") exists in `streams.cu`; the single-row path needs the same on AMD.
+2. `test_gdp`: faults on the unported marker in the `gdp_scan_prompt_kernel` (mbarrier + bulk-copy producer/consumer). Needs a plain staged version on AMD.
+3. `test_sdsa` (FP8/INT8 KV), `test_topk_split`, `test_vision`, `test_head_screen`: not reached yet; `sdsa` uses an e4m3 block-scaled MMA in one place.
