@@ -37,7 +37,11 @@ constexpr int THREADS = 512;
 constexpr int WLD = 80;                 // bytes per decoded weight row of a stage: 64 int8 + 16 (no bank conflicts)
 __host__ __device__ constexpr int tile_rows(int ww) { return 256 / ww; }
 __host__ __device__ constexpr int weight_rows(int ww) { return 64 * ww; }
-constexpr int ASTAGES = 4;              // cp.async depth of the activations (64 values of K a stage)
+#if defined(__HIP_PLATFORM_AMD__)
+constexpr int ASTAGES = 2;   // RDNA3's 64 KiB of LDS a block: a 2-deep ring
+#else
+constexpr int ASTAGES = 4;
+#endif              // cp.async depth of the activations (64 values of K a stage)
 constexpr int GU_ROWS_K = 2560, D_ROWS_K = 640;   // K of gate/up (n_embd) and of down (n_ff) for v1
 
 // the formats (ggml type ids)

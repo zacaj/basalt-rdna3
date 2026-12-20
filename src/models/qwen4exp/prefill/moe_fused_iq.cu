@@ -84,7 +84,10 @@ DevInfo g_dev[32];
 
 template <int T, bool GU, int WW, int TU = T> bool setup_ww(int& occ) {
     cudaFuncAttributes fa{};
-    if (cudaFuncGetAttributes(&fa, native_kernel<T, GU, WW, TU>) != cudaSuccess || fa.ptxVersion < 80) return false;
+    if (cudaFuncGetAttributes(&fa, native_kernel<T, GU, WW, TU>) != cudaSuccess) return false;
+#if !defined(__HIP_PLATFORM_AMD__)
+    if (fa.ptxVersion < 80) return false;   // device code for the tensor-core instructions was built
+#endif
     if (cudaFuncSetAttribute(native_kernel<T, GU, WW, TU>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              (int) smem_bytes(T, WW, TU)) != cudaSuccess)
         return false;
@@ -96,7 +99,11 @@ template <int T, bool GU, int WW, int TU = T> bool setup_ww(int& occ) {
     return true;
 }
 template <int T, bool GU, int TU = T> bool setup_one(int& occ) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return setup_ww<T, GU, 2, TU>(occ);   // the 256-weight-row item does not fit RDNA3's 64 KiB of LDS with IQ2_S's codebook
+#else
     return setup_ww<T, GU, 4, TU>(occ) && setup_ww<T, GU, 2, TU>(occ);
+#endif
 }
 template <int WT, bool GU> bool setup_v2(int& occ) {
     cudaFuncAttributes fa{};
@@ -218,13 +225,25 @@ bool shape_supported(int n_embd, int n_ff) {
 // about one such tile (56 to 112 rows on average), else 64.
 int pick_ww(int64_t n, int n_expert) {
     const double avg = (double) n / std::max(n_expert, 1);
+#if defined(__HIP_PLATFORM_AMD__)
+    return 2;   // the only item shape that fits RDNA3's LDS (see setup_one)
+#else
     return avg > 56.0 && avg <= 112.0 ? 2 : 4;
+#endif
 }
 
 }  // namespace
 
 bool native_supported(int gu_type, int d_type, int up_type, int n_embd, int n_ff) {
     if (!requested() || !shape_supported(n_embd, n_ff)) return false;
+#if defined(__HIP_PLATFORM_AMD__)
+    // On RDNA3 the v1 kernels are correct (parity tests pass) but 3-6x slower than the MMQ path (prefill_fused_iq_test timing),
+    // so they are off unless asked for: BASALT_FUSED_IQ_HIP=1 (the test sets it).
+    {
+        const char* e = std::getenv("BASALT_FUSED_IQ_HIP");
+        if (!e || e[0] != '1') return false;
+    }
+#endif
     const int ut = up_type < 0 ? gu_type : up_type;
     if (!d_covered(d_type) || n_embd % block_qk(gu_type) != 0 || n_embd % block_qk(ut) != 0 ||
         n_ff % block_qk(d_type) != 0)

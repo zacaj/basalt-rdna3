@@ -628,6 +628,9 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#if defined(__HIP_PLATFORM_AMD__)
+    setenv("BASALT_FUSED_IQ_HIP", "1", 1);   // the fused kernels are opt-in on AMD (slower than MMQ there): this test is what checks them
+#endif
     try {
         int n = 0;
         if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
@@ -701,8 +704,14 @@ int main(int argc, char** argv) {
         ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
         for (const Pair& p : pairs) {
             if (only && std::string(p.name).find(only) == std::string::npos) continue;
-            if (!fused::native_supported((int) p.gu, (int) p.d, (int) p.up(), p.n_embd, p.n_ff))
+            if (!fused::native_supported((int) p.gu, (int) p.d, (int) p.up(), p.n_embd, p.n_ff)) {
+#if defined(__HIP_PLATFORM_AMD__)
+                // only the v1 kernels run on AMD (the v2 ones need 99 KiB of shared memory): a pair that needs v2 is not covered there
+                std::printf("%s: SKIPPED (needs the v2 kernels, which do not run on this device)\n", p.name);
+                continue;
+#endif
                 throw std::runtime_error(std::string(p.name) + ": not covered by the native kernels");
+            }
             if (ref) reference_part(p, s);
         }
         if (timing) {

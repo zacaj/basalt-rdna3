@@ -45,7 +45,7 @@ __global__ void quant_act_nat_kernel(const float* __restrict__ x, int64_t nblk, 
     if (lane == 0) *(float4*) (out + 64) = make_float4(d0, d1, d0 * (float) s0, d1 * (float) s1);
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800) || defined(__HIP_DEVICE_COMPILE__)
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
     ::basalt::kernels::cp_async<16, true>((unsigned) __cvta_generic_to_shared(dst), src);
 }
