@@ -52,7 +52,10 @@ __device__ __forceinline__ void cp_async8(void* smem, const void* gmem) {
     const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
     ::basalt::kernels::cp_async<8, false>(s, gmem);
 }
-__device__ __forceinline__ void cp_async_wait_all() { ::basalt::kernels::cp_async_commit(); }
+__device__ __forceinline__ void cp_async_wait_all() {
+    ::basalt::kernels::cp_async_commit();
+    ::basalt::kernels::cp_async_wait<0>();   // commit then wait for every group: the rewrite had kept only the commit
+}
 
 // Shared chunk rows hold the pool's fp16, int8 or packed Q4_0 data. Only int8 stages separate scales.
 template <int KV_MODE> struct ChunkSmem {
