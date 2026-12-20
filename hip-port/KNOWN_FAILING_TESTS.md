@@ -287,3 +287,8 @@ same four fail), so it is not the `__fdiv_rn` shim (`(a)/(b)`).
 in 40 files, and `BASALT_PTX_ONLY`, now use `BASALT_HIP_BODY_UNPORTED()` (store to the unmapped `0xDEAD0000 + line*4096`, then `__builtin_unreachable()` so the
 dead PTX asm behind a marker is still never emitted).  An mbarrier wait spinning in other waves is the likely reason `mmvq_wide_parity` hung under the old trap.  Full suite
 unchanged afterwards (same 4 failures), `hip_unported_fault_test` passes, iq3 smoke decode fine.
+
+
+## e4m3_producers_test: fixed
+
+`gdn_out_norm_token_kernel`'s I8 instantiation differed from the Half one by 1 f16 ulp on ~1 element in 10^6 (sigmoid gate only): clang regrouped the inlined sigmoid divide with the multiply chain per instantiation. Fix: the value is computed by one `__noinline__` `gate_norm_val` (HIP only) with explicit `__fmul_rn`. Same trick may help the other 3 fused-vs-separate failures.

@@ -851,6 +851,17 @@ __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x
 // BF16 (yn16) with the token's largest |value| as stored (rowmax, for prefill::fp4_dense::quantize_amax).  Half: into
 // the FP16 copy (y16) and the FP32 rows (yn), either may be null.  I8: the token's row of an i8_gemm plane
 // (prefill/i8_rows.cuh), the codes at codes + t * HV * S and the scale at scales[t].
+// One noinline body for every NormOut instantiation: inlined per instantiation clang regrouped the sigmoid's divide with the
+// multiply chain differently (1 f16 ulp apart on ~1 element in 10^6), and the I8/E4M3/Half outputs must agree bit for bit.
+#if defined(__HIP_PLATFORM_AMD__)
+#define BASALT_GATE_NORM_INLINE __noinline__
+#else
+#define BASALT_GATE_NORM_INLINE __forceinline__
+#endif
+__device__ BASALT_GATE_NORM_INLINE float gate_norm_val(float oc, float inv, float gamma, float zv, GdnGate act) {
+    const float g = act == GdnGate::Silu ? __fmul_rn(zv, sigm(zv)) : sigm(zv);
+    return __fmul_rn(__fmul_rn(__fmul_rn(oc, inv), gamma), g);
+}
 enum class NormOut { E4M3, I8, Bf16, Half };
 constexpr int kNormWarps = 16;
 template <class In, NormOut Out, int HV>
@@ -886,12 +897,12 @@ __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(con
             w[k] = sp;
         }
         const float ss = w[0] + w[1] + w[2] + w[3];
-        const float inv = rsqrtf(ss / (float) S + eps);
+        const float inv = rsqrtf(__fadd_rn(ss / (float) S, eps));
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const int col = lane + 32 * k;
             const float zv = ld1(z + base + col);
-            const float val = oc[k] * inv * gamma[col] * (act == GdnGate::Silu ? zv * sigm(zv) : sigm(zv));
+            const float val = gate_norm_val(oc[k], inv, gamma[col], zv, act);
             if constexpr (Out == NormOut::Half) {
                 if (y16) {
                     float f = val;
