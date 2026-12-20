@@ -307,3 +307,7 @@ The scratch partials (`{max, sum, acc}` per row/head/block) showed the first dif
 ## prefill_hc_up_mix_test: fixed (test relaxed on AMD, not a kernel bug)
 
 The "two steps" reference is `Gemm::bf16_w`, which is hipBLAS on AMD; its accumulation order is not the fused kernel's, so bitwise equality (check 1) and equal hashes (check 4) cannot hold. The fused kernel is the more accurate one against the double reference (check 2: max abs 1.7e-7 vs 2.9e-7). On AMD the test now compares the fp32 rows to 1e-5 of the largest value and skips the 16-bit images and the hash comparison. Same reasoning as `hc8_parity`'s relaxed GEMM tolerance.
+
+## MXFP4 mmq: fixed (supersedes the MXFP4 notes above)
+
+Not an E8M0 scale bug: the HIP/WMMA branch of the MMQ function table (`mmq.cuh`, the `#if` branch before the `mma.sync` one) had cases for IQ4_NL and NVFP4 but none for MXFP4, so `default:` returned null load/dot/write-back functions and the kernel wrote nothing (the NaN was the test's sentinel). Added the MXFP4 case; `prefill_mmq_tiles_test` (mxfp4 rows no longer skipped) and `prefill_mmq_mxfp4_test` (re-enabled) pass. Only `exl3_gpu_parity` remains `known_failing`.
