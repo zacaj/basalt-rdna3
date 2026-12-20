@@ -393,6 +393,12 @@ set_tests_properties(mmvq_mx_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 # native_mmvq wide exact MMA path (ncols > 8) for Q8_0, Q6_K, Q5_K, Q4_K: bitwise vs T single-column calls,
 # position/width invariance, CUDA Graph capture, and L2-cold microbench (--bench)
+if(BASALT_BACKEND STREQUAL "HIP")   # BASALT_HIP_BODY_UNPORTED() must fail loudly and cleanly (page-fault abort), not hang the card
+add_executable(hip_unported_fault_test tests/kernels/hip_unported_fault_test.cu)
+target_include_directories(hip_unported_fault_test PRIVATE ${_gpu_include_directories})
+target_link_libraries(hip_unported_fault_test PRIVATE ${_gpu_runtime_target})
+basalt_gpu_test(NAME hip_unported_fault_test COMMAND hip_unported_fault_test)
+endif()
 add_executable(mmvq_wide_parity tests/kernels/mmvq_wide_parity.cpp)
 target_include_directories(mmvq_wide_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(mmvq_wide_parity PRIVATE kernels ${_gpu_runtime_target})

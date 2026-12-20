@@ -20,8 +20,16 @@
 // Device code behind `#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= N` compiles to NOTHING under HIP (clang defines no __CUDA_ARCH__), so a
 // kernel whose whole body is guarded that way launches, does nothing and leaves its outputs untouched without any error.  Such guards get an
 // `#elif defined(__HIP_DEVICE_COMPILE__)` branch with this: the kernel traps (the GPU fault report names it) instead of silently being empty.
-// If a body is ported to AMD, replace the trap by the port (or add `|| defined(__HIP_DEVICE_COMPILE__)` to the guard).
-#define BASALT_HIP_BODY_UNPORTED() __builtin_trap()
+// If a body is ported to AMD, replace the marker by the port (or add `|| defined(__HIP_DEVICE_COMPILE__)` to the guard).
+//
+// The marker is a store to an unmapped address, NOT `__builtin_trap()`: on gfx1100 a trap (s_trap) leaves the wave hanging, `mmvq_wide_parity` ran
+// 30+ minutes and killing it ended in a compute-ring timeout and a full GPU reset that took the desktop down (2026-12-19).  A page fault is the clean
+// path: the HSA runtime prints
+//     Memory access fault by GPU node-1 (Agent handle: ...) on address 0x<DEAD0000 + line*4096>. Reason: Page not present or supervisor privilege.
+// and aborts the process (exit 134), and the kernel log gets a `[gfxhub] page fault` entry naming the process.  The address is
+// 0xDEAD0000 + (source line << 12) (faults report whole pages), so `grep -n "BASALT_HIP_BODY_UNPORTED()"` finds the site: line = (address - 0xDEAD0000) >> 12.
+// tests/kernels/hip_unported_fault_test.cu checks this still ends in a clean abort.
+#define BASALT_HIP_BODY_UNPORTED() (*(volatile int*) (0xDEAD0000ull + (unsigned long long) (__LINE__) * 4096ull) = 1)
 
 // Types
 using cudaError_t = hipError_t;

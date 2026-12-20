@@ -234,5 +234,9 @@ timeout (`ring comp_1.0.1 timeout`, victim `squint`) and, with the second, a MOD
 desktop down.  They run the wide-MMA kernels whose bodies are `__CUDA_ARCH__ >= N`-guarded (now `BASALT_HIP_BODY_UNPORTED()` = `__builtin_trap()`), and a trap
 there evidently hangs instead of faulting on gfx1100.  **Gated on HIP** (`cmake/tests_runs_kernels.cmake`): `mmvq_wide_parity`, `q80_screen_parity`,
 `q6k_vhead_parity`, `q5k_head_parity`, `q80_proxy_parity`, `q6k_head_parity`.  Every HIP GPU test now also gets a 300 s `TIMEOUT` (`basalt_gpu_test` in `CMakeLists.txt`).
-Open: a real model reaching one of those unported kernels would hang the card rather than error: the ~19 trapped bodies need a host-side refusal or a port.
+**Unported bodies now fail cleanly (2026-12-20).**  `BASALT_HIP_BODY_UNPORTED()` is no longer `__builtin_trap()` (which hangs gfx1100) but a store to the unmapped address
+`0xDEAD0000 + (line << 12)`: the HSA runtime prints `Memory access fault by GPU ... on address 0x...` and aborts (exit 134), the kernel log gets a `[gfxhub] page fault`
+for the process, and nothing hangs.  The address encodes the source line of the marker (`grep -n "BASALT_HIP_BODY_UNPORTED()"`).  `hip_unported_fault_test` (HIP only,
+forks a child that launches a marked kernel) checks the abort and the message.  Still open: ~19 bodies need a port, and a real model that reaches one now dies at it
+instead of producing silently wrong output or hanging; only the iq3 MTP and Q5_K_M configs have been smoke-tested.
 `dec_moe_parity --kq` is NOT implicated (no kernel-log entry at its run times).
