@@ -216,3 +216,23 @@ add: pinning only that add with `__fadd_rn` made `mmvq_multi_parity` worse (55 F
 `mmvq_multi_parity` are now bitwise equal to the one-column call.  Still failing there: Q8_0 at T>=4 and its MMA edge cases, Q6_K "short" (n_in not a multiple of 256),
 IQ4_XS at T>=2; these take other kernels (tiled/wide/MMA).  Speed on `basalt-qwen4-35b-a3b-heretic-q5_k_m.json` (Q4_K/Q5_K/Q6_K, serve path, 4 alternating rounds, the first
 round dropped as a cold start): code 153.8 -> 156.7 tok/s, prose 113.1 -> 113.8: no cost.  (The whole-TU `-ffp-contract=off` earlier cost 1-2.5 % on the iq3 config.)
+
+## Group 1 follow-up (2026-12-19): `iq_multi_parity`, `mmvq_multi_parity`, `shared_expert_parity` now pass; six tests gated because they hang the GPU
+
+**Fixes (all the same class: clang fused `a + b * c` differently between template instantiations / kernels that must agree bitwise).**  Pragmas were not
+always honoured (the backend can still fuse across inlined code), so the fixes that stuck use explicit `__fmaf_rn` / `__fmul_rn` / `__fadd_rn`:
+- `iq_multi_parity`: the old per-column `vec_dot_*_q8_1` path (split-format types) now fuses `d*sumi` into the accumulate like the new kernels' `split_acc`
+  (`BASALT_FP_CONTRACT` in `iq_kernels_vecdot.cuh`; the macros moved to `include/basalt/kernels/fp_contract.hpp` so CUDA builds define them too).
+- Q8_0 at T>=4 (`mmvq_multi_parity`): `q80_fma` (one explicit fma) in `small_q80_body` and, through `SmallTraits<Q80Block,8>::acc`, in the generic multi kernel.
+- IQ4_XS at T>=2: `__fmul_rn`/`__fadd_rn` through the whole dot + accumulate in `iq4_xs_q8_dot` and `IQ4XSTraits` (`acc`).
+- Q6_K "short" (`native_mmvq_staged.cuh`): the staged kernel keeps the four per-warp partial sums in registers, so the compiler fused a dot's multiply into the fold
+  `t += acc[v]`; the one-column kernel goes through shared memory and cannot.  The fold now uses `__fadd_rn`.  (Found by disabling the staged kernel: all T passed.)
+- `shared_expert_parity` passes as a side effect.  Still failing in group 1: `mmvf_multi_parity`, `native_expert_parity_glm5next`, and the head/proxy tests below.
+
+**GPU hangs, not just failures.**  `mmvq_wide_parity` hung for 30+ minutes and `q6k_vhead_parity` for minutes when run; killing them produced a compute-ring
+timeout (`ring comp_1.0.1 timeout`, victim `squint`) and, with the second, a MODE1 GPU reset with VRAM lost (`Failed to evict process queues`) that took the
+desktop down.  They run the wide-MMA kernels whose bodies are `__CUDA_ARCH__ >= N`-guarded (now `BASALT_HIP_BODY_UNPORTED()` = `__builtin_trap()`), and a trap
+there evidently hangs instead of faulting on gfx1100.  **Gated on HIP** (`cmake/tests_runs_kernels.cmake`): `mmvq_wide_parity`, `q80_screen_parity`,
+`q6k_vhead_parity`, `q5k_head_parity`, `q80_proxy_parity`, `q6k_head_parity`.  Every HIP GPU test now also gets a 300 s `TIMEOUT` (`basalt_gpu_test` in `CMakeLists.txt`).
+Open: a real model reaching one of those unported kernels would hang the card rather than error: the ~19 trapped bodies need a host-side refusal or a port.
+`dec_moe_parity --kq` is NOT implicated (no kernel-log entry at its run times).

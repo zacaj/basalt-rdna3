@@ -80,6 +80,12 @@ function(basalt_cpu_test)
 endfunction()
 function(basalt_gpu_test)
   _basalt_labelled_test(gpu ${ARGN})
+  if(BASALT_BACKEND STREQUAL "HIP")
+    # a wedged kernel on AMD stalls the card until the driver resets it (and takes the desktop with it): bound every test.
+    # A later set_tests_properties(... TIMEOUT n) replaces this.
+    cmake_parse_arguments(_g "" "NAME" "" ${ARGN})
+    set_property(TEST ${_g_NAME} PROPERTY TIMEOUT 300)
+  endif()
 endfunction()
 
 # nvcc's --use_fast_math is clang's -ffast-math under HIP
