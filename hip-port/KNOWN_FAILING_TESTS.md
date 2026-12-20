@@ -282,3 +282,8 @@ pools were pageable `std::vector`s: now `cudaHostRegister`ed, the NVFP4 append c
 - `e4m3_producers_test`: only gdn_recurrence's fused int8 quantize (`yq`) differs from `i8::quantize` of its y16.
 Tried and ruled out for these four: the fast-math subset (no effect either way), and exactly-rounded division in every TU (`-fno-hip-fp32-correctly-rounded-divide-sqrt` dropped:
 same four fail), so it is not the `__fdiv_rn` shim (`(a)/(b)`).
+
+**All raw `__builtin_trap()` sites converted (2026-12-20).**  The ~230 `__builtin_trap();` replacements of NVIDIA-only PTX (mbarrier, cp.async.bulk, fences, mma.sync, ...)
+in 40 files, and `BASALT_PTX_ONLY`, now use `BASALT_HIP_BODY_UNPORTED()` (store to the unmapped `0xDEAD0000 + line*4096`, then `__builtin_unreachable()` so the
+dead PTX asm behind a marker is still never emitted).  An mbarrier wait spinning in other waves is the likely reason `mmvq_wide_parity` hung under the old trap.  Full suite
+unchanged afterwards (same 4 failures), `hip_unported_fault_test` passes, iq3 smoke decode fine.

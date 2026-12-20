@@ -72,14 +72,14 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_wide_nb_kernel(PairMat m0, P
         const uint32_t sb = (uint32_t) __cvta_generic_to_shared(slots + (size_t) (i % nslot) * tb);
         const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i % nslot));
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // unported PTX: mbarrier.arrive.expect_tx.shared::cta.b6
+            BASALT_HIP_BODY_UNPORTED();   // unported PTX: mbarrier.arrive.expect_tx.shared::cta.b6
 #else
         asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bb), "r"((uint32_t) (nr * row_bytes)) : "memory");
 #endif
         // a row each into a padded stride: the eight rows a fragment read takes sit in different banks
         for (int r = 0; r < nr; ++r)
 #if defined(__HIP_PLATFORM_AMD__)
-                __builtin_trap();   // unported PTX: cp.async.bulk.shared::cta.global.mbarrie
+                BASALT_HIP_BODY_UNPORTED();   // unported PTX: cp.async.bulk.shared::cta.global.mbarrie
 #else
             asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                          ::"r"(sb + (uint32_t) (r * stride)), "l"(m.w + (size_t) (lt * 16 + r) * row_bytes), "r"((uint32_t) row_bytes), "r"(bb) : "memory");
@@ -88,12 +88,12 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_wide_nb_kernel(PairMat m0, P
     if (tid == 0) {
         for (int q = 0; q < nslot; ++q)
 #if defined(__HIP_PLATFORM_AMD__)
-                __builtin_trap();   // unported PTX: mbarrier.init.shared::cta.b64
+                BASALT_HIP_BODY_UNPORTED();   // unported PTX: mbarrier.init.shared::cta.b64
 #else
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"((uint32_t) __cvta_generic_to_shared(bar + q)));
 #endif
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // unported PTX: fence.mbarrier_init.release.cluster;
+            BASALT_HIP_BODY_UNPORTED();   // unported PTX: fence.mbarrier_init.release.cluster;
 #else
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
 #endif
@@ -111,7 +111,7 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_wide_nb_kernel(PairMat m0, P
             const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i % nslot)), par = (uint32_t) (i / nslot) & 1u;
             do {
 #if defined(__HIP_PLATFORM_AMD__)
-                    __builtin_trap();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
+                    BASALT_HIP_BODY_UNPORTED();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
 #else
                 asm volatile("{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n"
                              " selp.u32 %0, 1, 0, p;\n}" : "=r"(done) : "r"(bb), "r"(par) : "memory");
@@ -178,7 +178,7 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_wide_nb_kernel(PairMat m0, P
         __syncthreads();   // every warp is done with the slot
         if (tid == 0 && i + nslot < mine) {
 #if defined(__HIP_PLATFORM_AMD__)
-                __builtin_trap();   // unported PTX: fence.proxy.async.shared::cta;
+                BASALT_HIP_BODY_UNPORTED();   // unported PTX: fence.proxy.async.shared::cta;
 #else
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 #endif
@@ -216,14 +216,14 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_wide_kernel(PairMat m0, Pair
         const uint32_t sb = (uint32_t) __cvta_generic_to_shared(slots + (size_t) (i % nslot) * tb);
         const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i % nslot));
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // unported PTX: mbarrier.arrive.expect_tx.shared::cta.b6
+            BASALT_HIP_BODY_UNPORTED();   // unported PTX: mbarrier.arrive.expect_tx.shared::cta.b6
 #else
         asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bb), "r"((uint32_t) (nr * row_bytes)) : "memory");
 #endif
         // a row each into a padded stride: the eight rows a fragment read takes sit in different banks
         for (int r = 0; r < nr; ++r)
 #if defined(__HIP_PLATFORM_AMD__)
-                __builtin_trap();   // unported PTX: cp.async.bulk.shared::cta.global.mbarrie
+                BASALT_HIP_BODY_UNPORTED();   // unported PTX: cp.async.bulk.shared::cta.global.mbarrie
 #else
             asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                          ::"r"(sb + (uint32_t) (r * stride)), "l"(m.w + (size_t) (lt * 16 + r) * row_bytes), "r"((uint32_t) row_bytes), "r"(bb) : "memory");
@@ -232,12 +232,12 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_wide_kernel(PairMat m0, Pair
     if (tid == 0) {
         for (int q = 0; q < nslot; ++q)
 #if defined(__HIP_PLATFORM_AMD__)
-                __builtin_trap();   // unported PTX: mbarrier.init.shared::cta.b64
+                BASALT_HIP_BODY_UNPORTED();   // unported PTX: mbarrier.init.shared::cta.b64
 #else
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"((uint32_t) __cvta_generic_to_shared(bar + q)));
 #endif
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
+            BASALT_HIP_BODY_UNPORTED();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
 #else
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
 #endif
@@ -255,7 +255,7 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_wide_kernel(PairMat m0, Pair
             const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i % nslot)), par = (uint32_t) (i / nslot) & 1u;
             do {
 #if defined(__HIP_PLATFORM_AMD__)
-                    __builtin_trap();   // unported PTX: {\n
+                    BASALT_HIP_BODY_UNPORTED();   // unported PTX: {\n
 #else
                 asm volatile("{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n"
                              " selp.u32 %0, 1, 0, p;\n}" : "=r"(done) : "r"(bb), "r"(par) : "memory");
@@ -333,7 +333,7 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_wide_kernel(PairMat m0, Pair
         __syncthreads();   // every warp is done with the slot
         if (tid == 0 && i + nslot < mine) {
 #if defined(__HIP_PLATFORM_AMD__)
-                __builtin_trap();   // unported PTX: fence.proxy.async.shared::cta;
+                BASALT_HIP_BODY_UNPORTED();   // unported PTX: fence.proxy.async.shared::cta;
 #else
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 #endif

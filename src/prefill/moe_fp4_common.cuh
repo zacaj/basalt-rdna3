@@ -46,7 +46,7 @@ __device__ __forceinline__ void mma_fp4(float* c, const unsigned* a, unsigned b0
                                         unsigned sfb) {
     constexpr unsigned short kId = 0;
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // FP4 block-scaled MMA: Blackwell only
+        BASALT_HIP_BODY_UNPORTED();   // FP4 block-scaled MMA: Blackwell only
 #else
     asm volatile("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"

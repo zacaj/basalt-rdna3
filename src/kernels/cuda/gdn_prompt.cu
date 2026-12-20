@@ -84,7 +84,7 @@ __device__ __forceinline__ void mma_bf16(float (&c)[4], unsigned a0, unsigned a1
 __device__ __forceinline__ void mma_tf32(float (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                          unsigned b1) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // Blackwell-only instruction: mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32
+        BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32
 #else
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
@@ -298,14 +298,14 @@ template <int DV> __device__ __forceinline__ int value_index(int row, int col) {
 
 __device__ __forceinline__ void mbar_init(uint64_t* b, unsigned count) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: mbarrier.init.shared::cta.b64
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: mbarrier.init.shared::cta.b64
 #else
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_addr(b)), "r"(count) : "memory");
 #endif
 }
 __device__ __forceinline__ void mbar_wait(uint64_t* b, unsigned parity) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: {\n
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: {\n
 #else
     asm volatile("{\n"
                  ".reg .pred done;\n"
@@ -319,14 +319,14 @@ __device__ __forceinline__ void mbar_wait(uint64_t* b, unsigned parity) {
 }
 __device__ __forceinline__ void mbar_arrive(uint64_t* b) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: mbarrier.arrive.shared::cta.b64
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: mbarrier.arrive.shared::cta.b64
 #else
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_addr(b)) : "memory");
 #endif
 }
 __device__ __forceinline__ void mbar_arrive_cp_async(uint64_t* b) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: cp.async.mbarrier.arrive.noinc.shared::c
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: cp.async.mbarrier.arrive.noinc.shared::c
 #else
     asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(smem_addr(b)) : "memory");
 #endif
@@ -334,7 +334,7 @@ __device__ __forceinline__ void mbar_arrive_cp_async(uint64_t* b) {
 __device__ __forceinline__ unsigned movmatrix_t(unsigned pair) {
     unsigned v;
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: movmatrix.sync.aligned.m8n8.trans.b16
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: movmatrix.sync.aligned.m8n8.trans.b16
 #else
     asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(v) : "r"(pair));
 #endif
@@ -527,7 +527,7 @@ __global__ void __launch_bounds__((DV / 8 + 1) * 32) gdn_chunk_kernel(float* __r
             mbar_init(&sm.empty[i], NC);
         }
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // unported PTX: fence.mbarrier_init.release.cluster;
+            BASALT_HIP_BODY_UNPORTED();   // unported PTX: fence.mbarrier_init.release.cluster;
 #else
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
 #endif
@@ -682,7 +682,7 @@ __global__ void __launch_bounds__(32) gdn_chunk_kernel_wmma(float* __restrict__ 
                                                            const QkChunk* __restrict__ qk, const Control* __restrict__ ctl,
                                                            __nv_bfloat16* __restrict__ y, int t0, int slice_T) {   // the slice [t0, t0 + slice_T) of the prompt, y local to it
 #if !defined(__GFX11__)
-    __builtin_trap();
+    BASALT_HIP_BODY_UNPORTED();
 #else
     __shared__ __attribute__((aligned(16))) uint16_t Ks[CK * GD_LDK], Qs[CK * GD_LDK], Kt[S * GD_LDT];
     __shared__ float sv[CK * CK], mq[CK * CK], pre[CK], suf[CK], vraw[CK + 3][16];

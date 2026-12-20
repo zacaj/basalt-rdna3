@@ -74,7 +74,7 @@ namespace ggml_cuda_mma {
         int * xi = (int *) t.x;
         const int * xs = (const int *) xs0 + (threadIdx.x % t.I) * stride + ((threadIdx.x / t.I) * (t.J / 2)) % t.J;
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // unported PTX: ldmatrix.sync.aligned.m8n8.x2.b16
+            BASALT_HIP_BODY_UNPORTED();   // unported PTX: ldmatrix.sync.aligned.m8n8.x2.b16
 #else
         asm volatile("ldmatrix.sync.aligned.m8n8.x2.b16 {%0, %1}, [%2];"
             : "=r"(xi[0]), "=r"(xi[1])
@@ -98,7 +98,7 @@ namespace ggml_cuda_mma {
         int * xi = (int *) t.x;
         const int * xs = (const int *) xs0 + (threadIdx.x % t.I) * stride;
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // unported PTX: ldmatrix.sync.aligned.m8n8.x2.b16
+            BASALT_HIP_BODY_UNPORTED();   // unported PTX: ldmatrix.sync.aligned.m8n8.x2.b16
 #else
         asm volatile("ldmatrix.sync.aligned.m8n8.x2.b16 {%0, %1}, [%2];"
             : "=r"(xi[0]), "=r"(xi[1])
@@ -124,7 +124,7 @@ namespace ggml_cuda_mma {
         int * xi = (int * ) t.x;
         const int * xs = (const int *) xs0 + (threadIdx.x % t.I) * stride + (threadIdx.x / t.I) * (t.J / 2);
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // unported PTX: ldmatrix.sync.aligned.m8n8.x4.b16
+            BASALT_HIP_BODY_UNPORTED();   // unported PTX: ldmatrix.sync.aligned.m8n8.x4.b16
 #else
         asm volatile("ldmatrix.sync.aligned.m8n8.x4.b16 {%0, %1, %2, %3}, [%4];"
             : "=r"(xi[0]), "=r"(xi[1]), "=r"(xi[2]), "=r"(xi[3])

@@ -44,14 +44,14 @@ namespace tma {
 
 __device__ __forceinline__ void bar_init(uint64_t* b, uint32_t n) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: mbarrier.init.shared::cta.b64
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: mbarrier.init.shared::cta.b64
 #else
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(b)), "r"(n) : "memory");
 #endif
 }
 __device__ __forceinline__ void bar_wait(uint64_t* b, uint32_t phase) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
+        BASALT_HIP_BODY_UNPORTED();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
 #else
     asm volatile("{\n.reg .pred done;\nwait_%=:\n"
                  "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1, %2;\n"
@@ -61,7 +61,7 @@ __device__ __forceinline__ void bar_wait(uint64_t* b, uint32_t phase) {
 }
 __device__ __forceinline__ void bar_arrive(uint64_t* b) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: mbarrier.arrive.shared::cta.b64
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: mbarrier.arrive.shared::cta.b64
 #else
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_u32(b)) : "memory");
 #endif
@@ -69,7 +69,7 @@ __device__ __forceinline__ void bar_arrive(uint64_t* b) {
 // the barrier's arrival once every cp.async this thread issued has landed (counted in the barrier's arrivals)
 __device__ __forceinline__ void cp_arrive(uint64_t* b) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: cp.async.mbarrier.arrive.noinc.shared::c
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: cp.async.mbarrier.arrive.noinc.shared::c
 #else
     asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(smem_u32(b)) : "memory");
 #endif
@@ -78,14 +78,14 @@ __device__ __forceinline__ void cp_arrive(uint64_t* b) {
 __device__ __forceinline__ void fence_reads() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
 __device__ __forceinline__ void bar_expect_tx(uint64_t* b, uint32_t bytes) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: mbarrier.expect_tx.relaxed.cta.shared::c
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: mbarrier.expect_tx.relaxed.cta.shared::c
 #else
     asm volatile("mbarrier.expect_tx.relaxed.cta.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(b)), "r"(bytes) : "memory");
 #endif
 }
 __device__ __forceinline__ void bulk_g2s(void* dst, const void* src, uint32_t bytes, uint64_t* b, uint64_t pol) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // TMA bulk copy: Blackwell only
+        BASALT_HIP_BODY_UNPORTED();   // TMA bulk copy: Blackwell only
 #else
     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;"
                  ::"r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(b)), "l"(pol) : "memory");
@@ -318,7 +318,7 @@ __device__ __forceinline__ void init_bars(uint64_t* full, uint64_t* empty) {
             bar_init(empty + s, C::CW);
         }
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // unported PTX: fence.mbarrier_init.release.cluster;
+            BASALT_HIP_BODY_UNPORTED();   // unported PTX: fence.mbarrier_init.release.cluster;
 #else
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
 #endif

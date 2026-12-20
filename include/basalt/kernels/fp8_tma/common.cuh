@@ -112,7 +112,7 @@ __device__ __forceinline__ void ldmatrix_x2(unsigned& r0, unsigned& r1, unsigned
 
 __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned addr) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // Blackwell-only instruction: ldmatrix.sync.aligned.m8n8.x4.shared.b16
+        BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: ldmatrix.sync.aligned.m8n8.x4.shared.b16
 #else
     ::basalt::kernels::ldsm_x4(r0, r1, r2, r3, addr);
 #endif
@@ -121,7 +121,7 @@ __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned
 __device__ __forceinline__ void mma_bf16(float& c0, float& c1, float& c2, float& c3, unsigned a0, unsigned a1,
                                          unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // Blackwell-only instruction: mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32
+        BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32
 #else
     ::basalt::kernels::mma_m16n8k16_bf16_acc(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1);
 #endif
@@ -136,16 +136,16 @@ __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, fl
     constexpr unsigned short kScaleBlockId = 0;
     constexpr unsigned short kScaleThreadId = 0;
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // Blackwell-only instruction: mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.
+        BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.
 #else
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // Blackwell-only instruction: mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.
+        BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.
 #else
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // Blackwell-only instruction: mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.
+        BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.
 #else
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // Blackwell-only instruction: mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.
+        BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.
 #else
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X."
                  "m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
@@ -168,20 +168,20 @@ __device__ __forceinline__ void cp_async(void* smem_dst, const void* gmem_src) {
     if constexpr (Policy == Cache::cg) {
         static_assert(Bytes == 16, "cp.async.cg requires a 16-byte copy");
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // Blackwell-only instruction: cp.async.cg.shared.global
+            BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: cp.async.cg.shared.global
 #else
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // Blackwell-only instruction: cp.async.cg.shared.global
+            BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: cp.async.cg.shared.global
 #else
         ::basalt::kernels::cp_async<16, true>(smem_addr(smem_dst), gmem_src);
 #endif
 #endif
     } else {
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // Blackwell-only instruction: cp.async.ca.shared.global
+            BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: cp.async.ca.shared.global
 #else
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // Blackwell-only instruction: cp.async.ca.shared.global
+            BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: cp.async.ca.shared.global
 #else
         ::basalt::kernels::cp_async<Bytes, false>(smem_addr(smem_dst), gmem_src);
 #endif
@@ -195,10 +195,10 @@ __device__ __forceinline__ void cp_async_zfill(void* smem_dst, const void* gmem_
     if constexpr (Policy == Cache::cg) {
         static_assert(Bytes == 16, "cp.async.cg requires a 16-byte copy");
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // Blackwell-only instruction: cp.async.cg.shared.global
+            BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: cp.async.cg.shared.global
 #else
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // Blackwell-only instruction: cp.async.cg.shared.global
+            BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: cp.async.cg.shared.global
 #else
         ::basalt::kernels::cp_async<16, true>(smem_addr(smem_dst), gmem_src, src_bytes);
 #endif
@@ -218,7 +218,7 @@ __device__ __forceinline__ void cp_wait() {
 
 __device__ __forceinline__ void cta_mbarrier_init(std::uint64_t* barrier, std::uint32_t arrivals) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: mbarrier.init.shared::cta.b64
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: mbarrier.init.shared::cta.b64
 #else
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" : : "r"(smem_addr(barrier)), "r"(arrivals) : "memory");
 #endif
@@ -227,7 +227,7 @@ __device__ __forceinline__ void cta_mbarrier_init(std::uint64_t* barrier, std::u
 __device__ __forceinline__ void cta_mbarrier_wait(std::uint64_t* barrier, std::uint32_t phase) {
     constexpr std::uint32_t kSuspendTicks = 0x989680;
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // Blackwell-only instruction: {\n
+        BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: {\n
 #else
     asm volatile("{\n"
                  ".reg .pred done;\n"
@@ -245,7 +245,7 @@ __device__ __forceinline__ void cta_mbarrier_wait(std::uint64_t* barrier, std::u
 
 __device__ __forceinline__ void cta_mbarrier_arrive(std::uint64_t* barrier) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: mbarrier.arrive.shared::cta.b64
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: mbarrier.arrive.shared::cta.b64
 #else
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" : : "r"(smem_addr(barrier)) : "memory");
 #endif
@@ -253,7 +253,7 @@ __device__ __forceinline__ void cta_mbarrier_arrive(std::uint64_t* barrier) {
 
 __device__ __forceinline__ void cta_mbarrier_arrive_expect_tx(std::uint64_t* barrier, std::uint32_t bytes) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // Blackwell-only instruction: mbarrier.arrive.expect_tx.shared::cta.b64
+        BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: mbarrier.arrive.expect_tx.shared::cta.b64
 #else
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                  :
@@ -266,7 +266,7 @@ __device__ __forceinline__ void cta_mbarrier_arrive_expect_tx(std::uint64_t* bar
 // alone orders them only against generic writes, so a late shared read could see the next tile.
 __device__ __forceinline__ void cta_fence_reads_before_refill() {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: fence.proxy.async.shared::cta;
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: fence.proxy.async.shared::cta;
 #else
     asm volatile("fence.proxy.async.shared::cta;" : : : "memory");
 #endif
@@ -274,7 +274,7 @@ __device__ __forceinline__ void cta_fence_reads_before_refill() {
 
 __device__ __forceinline__ void cta_mbarrier_fence_init() {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // Blackwell-only instruction: fence.mbarrier_init.release.cluster
+        BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: fence.mbarrier_init.release.cluster
 #else
     asm volatile("fence.mbarrier_init.release.cluster;" : : : "memory");
 #endif
@@ -284,7 +284,7 @@ __device__ __forceinline__ void cta_mbarrier_fence_init() {
 __device__ __forceinline__ void tma_load_2d(void* destination, const CUtensorMap* map, int c0, int c1,
                                             std::uint64_t* barrier) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: cp.async.bulk.tensor.2d.shared::cta.glob
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: cp.async.bulk.tensor.2d.shared::cta.glob
 #else
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
                  "[%0], [%1, {%2, %3}], [%4];"
@@ -382,7 +382,7 @@ __device__ __forceinline__ unsigned fp8_e4m3x2_to_bf16x2_bits(unsigned packed) {
 #if __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)
     unsigned result;
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: cvt.rn.bf16x2.e4m3x2
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: cvt.rn.bf16x2.e4m3x2
 #else
     asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(result) : "h"(static_cast<std::uint16_t>(packed)));
 #endif

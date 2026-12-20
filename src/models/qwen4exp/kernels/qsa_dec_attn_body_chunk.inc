@@ -327,7 +327,7 @@ __device__ __forceinline__ float gate_fast(float x, float raw) {
         y = x * ::basalt::kernels::rcp_approx_ftz(1.0f + ::basalt::kernels::ex2_approx_ftz(raw * -1.4426950408889634f));
 #else
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
+        BASALT_HIP_BODY_UNPORTED();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
 #else
     asm("{\n\t.reg .f32 t, e, d, r;\n\t"
         "mul.ftz.f32 t, %2, 0fBFB8AA3B;\n\t"

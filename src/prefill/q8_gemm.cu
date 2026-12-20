@@ -76,14 +76,14 @@ __device__ __forceinline__ void mma_s8(int& c0, int& c1, int& c2, int& c3, unsig
 }
 __device__ __forceinline__ void mb_init(unsigned long long* b, unsigned n) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: mbarrier.init.shared::cta.b64
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: mbarrier.init.shared::cta.b64
 #else
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su(b)), "r"(n) : "memory");
 #endif
 }
 __device__ __forceinline__ void mb_wait(unsigned long long* b, unsigned phase) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
+        BASALT_HIP_BODY_UNPORTED();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
 #else
     asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.try_wait.parity.shared::cta.b64 d, [%0], %1, %2;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
                  ::"r"(su(b)), "r"(phase), "r"(0x989680u) : "memory");
@@ -91,21 +91,21 @@ __device__ __forceinline__ void mb_wait(unsigned long long* b, unsigned phase) {
 }
 __device__ __forceinline__ void mb_arrive(unsigned long long* b) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: mbarrier.arrive.shared::cta.b64
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: mbarrier.arrive.shared::cta.b64
 #else
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(su(b)) : "memory");
 #endif
 }
 __device__ __forceinline__ void mb_expect(unsigned long long* b, unsigned bytes) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: mbarrier.arrive.expect_tx.shared::cta.b6
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: mbarrier.arrive.expect_tx.shared::cta.b6
 #else
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su(b)), "r"(bytes) : "memory");
 #endif
 }
 __device__ __forceinline__ void cp_mb_arrive(unsigned long long* b) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: cp.async.mbarrier.arrive.noinc.shared::c
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: cp.async.mbarrier.arrive.noinc.shared::c
 #else
     asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(su(b)) : "memory");
 #endif
@@ -119,7 +119,7 @@ __device__ __forceinline__ void cp16(void* dst, const void* src) {
 }
 __device__ __forceinline__ void tma2d(void* dst, const TmaDesc* m, int k, int r, unsigned long long* b) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // Blackwell-only instruction: cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx:
+        BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx:
 #else
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
                  ::"r"(su(dst)), "l"(m), "r"(k), "r"(r), "r"(su(b)) : "memory");
@@ -187,7 +187,7 @@ void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
             mb_init(empty + s, WT * WR);
         }
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // unported PTX: fence.mbarrier_init.release.cluster;
+            BASALT_HIP_BODY_UNPORTED();   // unported PTX: fence.mbarrier_init.release.cluster;
 #else
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
 #endif
@@ -295,7 +295,7 @@ void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
             }
         }
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // unported PTX: fence.proxy.async.shared::cta;
+            BASALT_HIP_BODY_UNPORTED();   // unported PTX: fence.proxy.async.shared::cta;
 #else
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 #endif
@@ -369,7 +369,7 @@ __device__ __forceinline__ void persist_stage(const Args& p, int cta, int ncta, 
             mb_init(empty + s, PWT * PWR);
         }
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // unported PTX: fence.mbarrier_init.release.cluster;
+            BASALT_HIP_BODY_UNPORTED();   // unported PTX: fence.mbarrier_init.release.cluster;
 #else
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
 #endif
@@ -515,7 +515,7 @@ __device__ __forceinline__ void persist_stage(const Args& p, int cta, int ncta, 
             }
             // the stage's reads (generic proxy) are ordered before the producer's async-proxy refill
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // unported PTX: fence.proxy.async.shared::cta;
+            BASALT_HIP_BODY_UNPORTED();   // unported PTX: fence.proxy.async.shared::cta;
 #else
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 #endif
@@ -780,7 +780,7 @@ constexpr int WM_KB = 4, WM_TILE = 128, WM_LDW = 36;   // K blocks a stage; tile
 template <int TM, int TN>
 __global__ __launch_bounds__(256) void gemm_amd_wmma_kernel(const AmdArgs p) {
 #if !defined(__GFX11__)
-    __builtin_trap();   // RDNA3's WMMA form only
+    BASALT_HIP_BODY_UNPORTED();   // RDNA3's WMMA form only
 #else
     // 8 waves in WM x WN, each 32 tokens x TN / WN rows: TM = 128 is the 4 x 2 layout, TM = 64 a 2 x 4
     constexpr int WM = TM / 32, WN = 8 / WM, NB = TN / WN / 16;

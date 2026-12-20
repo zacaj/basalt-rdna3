@@ -46,12 +46,12 @@ __device__ __forceinline__ void qproj_half_block(int blk, int nblk, int half, bo
         const uint32_t bytes = (uint32_t) ((16 * row_bytes + 15) & ~15);
         if (lane == 0) {
 #if defined(__HIP_PLATFORM_AMD__)
-                __builtin_trap();   // unported PTX: mbarrier.arrive.expect_tx.shared::cta.b6
+                BASALT_HIP_BODY_UNPORTED();   // unported PTX: mbarrier.arrive.expect_tx.shared::cta.b6
 #else
             asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bb), "r"(bytes) : "memory");
 #endif
 #if defined(__HIP_PLATFORM_AMD__)
-                __builtin_trap();   // unported PTX: cp.async.bulk.shared::cta.global.mbarrie
+                BASALT_HIP_BODY_UNPORTED();   // unported PTX: cp.async.bulk.shared::cta.global.mbarrie
 #else
             asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                          ::"r"(sb), "l"(w + (size_t) tile * tb), "r"(bytes), "r"(bb) : "memory");
@@ -62,12 +62,12 @@ __device__ __forceinline__ void qproj_half_block(int blk, int nblk, int half, bo
         if (lane == 0) {
             for (int q = 0; q < NS; ++q)
 #if defined(__HIP_PLATFORM_AMD__)
-                    __builtin_trap();   // unported PTX: mbarrier.init.shared::cta.b64
+                    BASALT_HIP_BODY_UNPORTED();   // unported PTX: mbarrier.init.shared::cta.b64
 #else
                 asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"((uint32_t) __cvta_generic_to_shared(bar + q)));
 #endif
 #if defined(__HIP_PLATFORM_AMD__)
-                __builtin_trap();   // unported PTX: fence.mbarrier_init.release.cluster;
+                BASALT_HIP_BODY_UNPORTED();   // unported PTX: fence.mbarrier_init.release.cluster;
 #else
             asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
 #endif
@@ -92,7 +92,7 @@ __device__ __forceinline__ void qproj_half_block(int blk, int nblk, int half, bo
             const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i % NS)), par = (uint32_t) (i / NS) & 1u;
             do {
 #if defined(__HIP_PLATFORM_AMD__)
-                    __builtin_trap();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
+                    BASALT_HIP_BODY_UNPORTED();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
 #else
                 asm volatile("{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n"
                              " selp.u32 %0, 1, 0, p;\n}" : "=r"(done) : "r"(bb), "r"(par) : "memory");
@@ -134,7 +134,7 @@ __device__ __forceinline__ void qproj_half_block(int blk, int nblk, int half, bo
         __syncthreads();   // the slot is read and the warp sums are in
         if (wp == 0 && i + NS < mine) {
 #if defined(__HIP_PLATFORM_AMD__)
-                __builtin_trap();   // unported PTX: fence.proxy.async.shared::cta;
+                BASALT_HIP_BODY_UNPORTED();   // unported PTX: fence.proxy.async.shared::cta;
 #else
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 #endif

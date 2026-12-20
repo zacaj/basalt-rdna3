@@ -29,7 +29,10 @@
 // and aborts the process (exit 134), and the kernel log gets a `[gfxhub] page fault` entry naming the process.  The address is
 // 0xDEAD0000 + (source line << 12) (faults report whole pages), so `grep -n "BASALT_HIP_BODY_UNPORTED()"` finds the site: line = (address - 0xDEAD0000) >> 12.
 // tests/kernels/hip_unported_fault_test.cu checks this still ends in a clean abort.
-#define BASALT_HIP_BODY_UNPORTED() (*(volatile int*) (0xDEAD0000ull + (unsigned long long) (__LINE__) * 4096ull) = 1)
+// `__builtin_unreachable()` after the store keeps what `__builtin_trap()` gave the compiler: the code behind a marker (the NVIDIA PTX asm that a marker
+// replaces, a missing return) is dead and never emitted.
+#define BASALT_HIP_BODY_UNPORTED() \
+    ((void) (*(volatile int*) (0xDEAD0000ull + (unsigned long long) (__LINE__) * 4096ull) = 1), __builtin_unreachable())
 
 // Types
 using cudaError_t = hipError_t;

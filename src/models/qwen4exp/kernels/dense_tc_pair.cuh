@@ -147,12 +147,12 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
         const uint32_t sb = (uint32_t) __cvta_generic_to_shared(slots + (size_t) (i & 1) * slot_bytes);
         const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i & 1));
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // unported PTX: mbarrier.arrive.expect_tx.shared::cta.b6
+            BASALT_HIP_BODY_UNPORTED();   // unported PTX: mbarrier.arrive.expect_tx.shared::cta.b6
 #else
         asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bb), "r"(bytes) : "memory");
 #endif
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // unported PTX: cp.async.bulk.shared::cta.global.mbarrie
+            BASALT_HIP_BODY_UNPORTED();   // unported PTX: cp.async.bulk.shared::cta.global.mbarrie
 #else
         asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                      ::"r"(sb), "l"(m.w + (size_t) lt * 16 * row_bytes), "r"(bytes), "r"(bb) : "memory");
@@ -161,12 +161,12 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
     if (tid == 0) {
         for (int q = 0; q < 2; ++q)
 #if defined(__HIP_PLATFORM_AMD__)
-                __builtin_trap();   // unported PTX: mbarrier.init.shared::cta.b64
+                BASALT_HIP_BODY_UNPORTED();   // unported PTX: mbarrier.init.shared::cta.b64
 #else
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"((uint32_t) __cvta_generic_to_shared(bar + q)));
 #endif
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // unported PTX: fence.mbarrier_init.release.cluster;
+            BASALT_HIP_BODY_UNPORTED();   // unported PTX: fence.mbarrier_init.release.cluster;
 #else
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
 #endif
@@ -191,7 +191,7 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
             const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i & 1)), par = (uint32_t) (i >> 1) & 1u;
             do {
 #if defined(__HIP_PLATFORM_AMD__)
-                    __builtin_trap();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
+                    BASALT_HIP_BODY_UNPORTED();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
 #else
                 asm volatile("{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n"
                              " selp.u32 %0, 1, 0, p;\n}" : "=r"(done) : "r"(bb), "r"(par) : "memory");
@@ -253,7 +253,7 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
         __syncthreads();   // the slot is read and the warp sums are in
         if (tid == 0 && i + 2 < mine) {
 #if defined(__HIP_PLATFORM_AMD__)
-                __builtin_trap();   // unported PTX: fence.proxy.async.shared::cta;
+                BASALT_HIP_BODY_UNPORTED();   // unported PTX: fence.proxy.async.shared::cta;
 #else
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 #endif
@@ -298,7 +298,7 @@ __global__ void __launch_bounds__(32) dense_tc_l2_kernel(const uint8_t* __restri
         for (size_t o = lo; o < hi; o += 65536) {
             const unsigned sz = (unsigned) (hi - o < 65536 ? hi - o : 65536);
 #if defined(__HIP_PLATFORM_AMD__)
-                __builtin_trap();   // unported PTX: cp.async.bulk.prefetch.L2.global
+                BASALT_HIP_BODY_UNPORTED();   // unported PTX: cp.async.bulk.prefetch.L2.global
 #else
             asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(w + o), "r"(sz) : "memory");
 #endif

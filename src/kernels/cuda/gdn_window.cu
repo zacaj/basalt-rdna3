@@ -206,7 +206,7 @@ __device__ __forceinline__ void rec_sync() {
 #if defined(__HIP_PLATFORM_AMD__)
     // No named barriers on AMD: a sub-block of a larger block (the peer mixer item) cannot wait on its own threads, so that
     // instantiation compiles and traps if it is ever launched, rather than hanging at a block-wide barrier.
-    if (SUB) __builtin_trap();
+    if (SUB) BASALT_HIP_BODY_UNPORTED();
     else __syncthreads();
 #else
     if (SUB) asm volatile("bar.sync 1, %0;" ::"n"(S) : "memory");
@@ -280,12 +280,12 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
 #if !DM_REC_NO_CLUSTERS
         } else {   // a token per warp of the cluster, written into every rank's shared memory once all four have started
 #if defined(__HIP_PLATFORM_AMD__)
-                __builtin_trap();   // unported PTX: barrier.cluster.arrive.relaxed.aligned;
+                BASALT_HIP_BODY_UNPORTED();   // unported PTX: barrier.cluster.arrive.relaxed.aligned;
 #else
             asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
 #endif
 #if defined(__HIP_PLATFORM_AMD__)
-                __builtin_trap();   // unported PTX: barrier.cluster.wait.aligned;
+                BASALT_HIP_BODY_UNPORTED();   // unported PTX: barrier.cluster.wait.aligned;
 #else
             asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
 #endif
@@ -305,7 +305,7 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
                 }
             }
 #if defined(__HIP_PLATFORM_AMD__)
-                __builtin_trap();   // unported PTX: barrier.cluster.arrive.release.aligned;
+                BASALT_HIP_BODY_UNPORTED();   // unported PTX: barrier.cluster.arrive.release.aligned;
 #else
             asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");   // waited on before the gates are read
 #endif

@@ -177,7 +177,7 @@ template <bool F16>
 __global__ void __launch_bounds__(128) thin_kernel_amd(const uint16_t* __restrict__ X, const __grid_constant__ ThinSegs sg,
                                                        int T, int K, float beta) {
 #if !defined(__GFX11__)
-    __builtin_trap();
+    BASALT_HIP_BODY_UNPORTED();
 #else
     int seg = 0;
     while (seg + 1 < sg.n && (int) blockIdx.x >= sg.tile0[seg + 1]) ++seg;
@@ -316,7 +316,7 @@ template <bool F16, bool XFAST>
 __global__ void __launch_bounds__(256) gemm16_amd_kernel(const uint16_t* __restrict__ X, const uint16_t* __restrict__ W, float* __restrict__ Y,
                                                           int T, int N, int K, int64_t ldy, float beta) {
 #if !defined(__GFX11__)
-    __builtin_trap();
+    BASALT_HIP_BODY_UNPORTED();
 #else
     __shared__ __attribute__((aligned(16))) uint16_t As[GM_BM * GM_LD];
     __shared__ __attribute__((aligned(16))) uint16_t Bs[GM_BN * GM_LD];

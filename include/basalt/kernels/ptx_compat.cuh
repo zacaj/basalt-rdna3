@@ -13,7 +13,7 @@
 // An instruction with no AMD form (named barriers, ...), in an expression position: the NVIDIA text as written, a trap on AMD
 // (no AMD path reaches it; if one ever does, it fails loudly rather than computing wrongly).
 #if defined(__HIP_PLATFORM_AMD__)
-#define BASALT_PTX_ONLY(...) __builtin_trap()
+#define BASALT_PTX_ONLY(...) BASALT_HIP_BODY_UNPORTED()
 #else
 #define BASALT_PTX_ONLY(...) __VA_ARGS__
 #endif

@@ -355,7 +355,7 @@ __device__ __forceinline__ void uq_mma(int (&d)[4], const uint32_t (&a)[4], uint
 }
 __device__ __forceinline__ void uq_mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // FP8 tensor-core MMA: gfx1100 has none
+        BASALT_HIP_BODY_UNPORTED();   // FP8 tensor-core MMA: gfx1100 has none
 #else
     asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"

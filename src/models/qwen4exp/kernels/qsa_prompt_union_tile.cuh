@@ -460,7 +460,7 @@ __global__ void __launch_bounds__(256, 1)
                            int n_kv_heads, int page_size, float* __restrict__ attn, const void* __restrict__ qfull,
                            uint16_t* __restrict__ o16, RowQ rq) {
 #if !defined(__GFX11__)
-    __builtin_trap();
+    BASALT_HIP_BODY_UNPORTED();
 #else
     using S = UnionSmemW;
     constexpr int N = S::N, VT = S::VT, QL = S::QL;

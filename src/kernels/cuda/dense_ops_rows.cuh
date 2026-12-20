@@ -150,10 +150,10 @@ __global__ void __launch_bounds__(32) bf16_rows_dot_kernel(const float* __restri
         for (int j = 0; j < RD_N / 8; ++j) {
             const unsigned wv = *reinterpret_cast<const unsigned*>(wr[j] + k);
 #if defined(__HIP_PLATFORM_AMD__)
-                __builtin_trap();   // Blackwell-only instruction: mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32
+                BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32
 #else
 #if defined(__HIP_PLATFORM_AMD__)
-                __builtin_trap();   // Blackwell-only instruction: mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32
+                BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32
 #else
             asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                          : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
@@ -161,10 +161,10 @@ __global__ void __launch_bounds__(32) bf16_rows_dot_kernel(const float* __restri
 #endif
 #endif
 #if defined(__HIP_PLATFORM_AMD__)
-                __builtin_trap();   // Blackwell-only instruction: mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32
+                BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32
 #else
 #if defined(__HIP_PLATFORM_AMD__)
-                __builtin_trap();   // Blackwell-only instruction: mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32
+                BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32
 #else
             asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                          : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
@@ -234,10 +234,10 @@ __global__ void __launch_bounds__(32 * RT_W) bf16_rows_dot_tiles_kernel(const fl
                 const unsigned l0 = tf32_of(fa.x - __uint_as_float(a0)), l1 = tf32_of(fb.x - __uint_as_float(a1));
                 const unsigned l2 = tf32_of(fa.y - __uint_as_float(a2)), l3 = tf32_of(fb.y - __uint_as_float(a3));
 #if defined(__HIP_PLATFORM_AMD__)
-                    __builtin_trap();   // Blackwell-only instruction: mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32
+                    BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32
 #else
 #if defined(__HIP_PLATFORM_AMD__)
-                    __builtin_trap();   // Blackwell-only instruction: mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32
+                    BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32
 #else
                 asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                              : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
@@ -245,7 +245,7 @@ __global__ void __launch_bounds__(32 * RT_W) bf16_rows_dot_tiles_kernel(const fl
 #endif
 #endif
 #if defined(__HIP_PLATFORM_AMD__)
-                    __builtin_trap();   // Blackwell-only instruction: mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32
+                    BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32
 #else
                 asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                              : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])

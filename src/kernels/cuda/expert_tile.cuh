@@ -65,7 +65,7 @@ __device__ __forceinline__ uint64_t evict_first_policy() {
 #else
     uint64_t p;
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: createpolicy.fractional.L2::evict_first.
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: createpolicy.fractional.L2::evict_first.
 #else
     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
 #endif
@@ -106,7 +106,7 @@ __device__ __forceinline__ uint32_t ue4m3_f16x2(uint32_t x) {
 #else
     uint32_t d;
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
+        BASALT_HIP_BODY_UNPORTED();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
 #else
     asm("{ .reg .b32 r, z; .reg .b16 t; prmt.b32 r, %1, 0, 0x4400; cvt.u16.u32 t, r; cvt.rn.f16x2.e4m3x2 %0, t;"
         " and.b32 %0, %0, 0x7FFF7FFF; mov.b32 z, 0; max.f16x2 %0, %0, z; }" : "=r"(d) : "r"(x));

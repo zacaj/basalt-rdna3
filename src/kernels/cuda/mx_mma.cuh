@@ -59,7 +59,7 @@ __device__ __forceinline__ uint32_t e4m3x2_half2(uint32_t w) {
 /// d = a b + c on mma.m16n8k16 with f16 operands and fp32 accumulation.
 __device__ __forceinline__ void mma_f16_k16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, const float (&c)[4]) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: mma.sync.aligned.m16n8k16.row.col.f32.f1
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: mma.sync.aligned.m16n8k16.row.col.f32.f1
 #else
     asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
         : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
@@ -69,7 +69,7 @@ __device__ __forceinline__ void mma_f16_k16(float (&d)[4], const uint32_t (&a)[4
 /// d = a b + c on mma.m16n8k16 with bf16 operands and fp32 accumulation.
 __device__ __forceinline__ void mma_bf16_k16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, const float (&c)[4]) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: mma.sync.aligned.m16n8k16.row.col.f32.bf
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: mma.sync.aligned.m16n8k16.row.col.f32.bf
 #else
     asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
         : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])

@@ -56,7 +56,7 @@ __device__ __forceinline__ unsigned f16x2_bf16x2(unsigned f) {
 #else
     unsigned h;
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: {\n
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: {\n
 #else
     asm("{\n"
         ".reg .f16 l, u;\n"
@@ -82,7 +82,7 @@ __device__ __forceinline__ unsigned e4m3x2_bf16x2_via_f16(unsigned x) {
     unsigned f;
     const unsigned short v = (unsigned short) x;
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: cvt.rn.f16x2.e4m3x2
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: cvt.rn.f16x2.e4m3x2
 #else
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(f) : "h"(v));
 #endif
@@ -106,7 +106,7 @@ __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[
 #else
     unsigned f[4];
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: {\n
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: {\n
 #else
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
@@ -130,7 +130,7 @@ __device__ __forceinline__ unsigned e4m3x2_bf16x2(unsigned x) {
     unsigned h;
     const unsigned short v = (unsigned short) x;
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: cvt.rn.bf16x2.e4m3x2
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: cvt.rn.bf16x2.e4m3x2
 #else
     asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(h) : "h"(v));
 #endif
@@ -145,7 +145,7 @@ __device__ __forceinline__ unsigned e4m3x2_bf16x2(unsigned x) {
 __device__ __forceinline__ void e2m1x8_bf16x2_scaled(unsigned w, unsigned sc, unsigned (&h)[4]) {
 #if BASALT_CVT_BF16X2_NARROW
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: {\n
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: {\n
 #else
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"

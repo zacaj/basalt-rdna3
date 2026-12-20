@@ -117,7 +117,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
                 while (ld_acquire(&sy->down.v) < (unsigned) CN_ND) {}
                 if (lst) {
 #if defined(__HIP_PLATFORM_AMD__)
-                        __builtin_trap();   // unported PTX: fence.proxy.async;
+                        BASALT_HIP_BODY_UNPORTED();   // unported PTX: fence.proxy.async;
 #else
                     asm volatile("fence.proxy.async;" ::: "memory");
 #endif

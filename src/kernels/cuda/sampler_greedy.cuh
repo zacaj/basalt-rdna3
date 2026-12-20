@@ -132,12 +132,12 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(cons
     __shared__ int ci[kAmCtas];
     unsigned rank;
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: mov.u32
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: mov.u32
 #else
     asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(rank));
 #endif
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: barrier.cluster.arrive.relaxed.aligned;
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: barrier.cluster.arrive.relaxed.aligned;
 #else
     asm volatile("barrier.cluster.arrive.relaxed.aligned;\n" ::: "memory");
 #endif
@@ -166,33 +166,33 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(cons
             am_merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off), bv, best);
     }
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: barrier.cluster.wait.acquire.aligned;\n
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: barrier.cluster.wait.acquire.aligned;\n
 #else
     asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");   // CTA 0 runs
 #endif
     if (threadIdx.x == 0) {
         uint64_t a;
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // unported PTX: mapa.u64
+            BASALT_HIP_BODY_UNPORTED();   // unported PTX: mapa.u64
 #else
         asm volatile("mapa.u64 %0, %1, %2;\n" : "=l"(a) : "l"((uint64_t) &cv[rank]), "r"(0u));
 #endif
         *reinterpret_cast<float*>(a) = bv;
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // unported PTX: mapa.u64
+            BASALT_HIP_BODY_UNPORTED();   // unported PTX: mapa.u64
 #else
         asm volatile("mapa.u64 %0, %1, %2;\n" : "=l"(a) : "l"((uint64_t) &ci[rank]), "r"(0u));
 #endif
         *reinterpret_cast<int*>(a) = best;
     }
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: barrier.cluster.arrive.release.aligned;
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: barrier.cluster.arrive.release.aligned;
 #else
     asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory");
 #endif
     if (rank != 0) return;
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: barrier.cluster.wait.acquire.aligned;\n
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: barrier.cluster.wait.acquire.aligned;\n
 #else
     asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
 #endif
@@ -226,12 +226,12 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_top_prob_cluster_ke
     __shared__ int pick;
     unsigned rank;
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: mov.u32
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: mov.u32
 #else
     asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(rank));
 #endif
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: barrier.cluster.arrive.relaxed.aligned;
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: barrier.cluster.arrive.relaxed.aligned;
 #else
     asm volatile("barrier.cluster.arrive.relaxed.aligned;\n" ::: "memory");
 #endif
@@ -260,33 +260,33 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_top_prob_cluster_ke
             am_merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off), bv, best);
     }
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: barrier.cluster.wait.acquire.aligned;\n
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: barrier.cluster.wait.acquire.aligned;\n
 #else
     asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
 #endif
     if (threadIdx.x == 0) {
         uint64_t a;
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // unported PTX: mapa.u64
+            BASALT_HIP_BODY_UNPORTED();   // unported PTX: mapa.u64
 #else
         asm volatile("mapa.u64 %0, %1, %2;\n" : "=l"(a) : "l"((uint64_t) &cv[rank]), "r"(0u));
 #endif
         *reinterpret_cast<float*>(a) = bv;
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // unported PTX: mapa.u64
+            BASALT_HIP_BODY_UNPORTED();   // unported PTX: mapa.u64
 #else
         asm volatile("mapa.u64 %0, %1, %2;\n" : "=l"(a) : "l"((uint64_t) &ci[rank]), "r"(0u));
 #endif
         *reinterpret_cast<int*>(a) = best;
     }
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: barrier.cluster.arrive.release.aligned;
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: barrier.cluster.arrive.release.aligned;
 #else
     asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory");
 #endif
     if (rank != 0) return;
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: barrier.cluster.wait.acquire.aligned;\n
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: barrier.cluster.wait.acquire.aligned;\n
 #else
     asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
 #endif

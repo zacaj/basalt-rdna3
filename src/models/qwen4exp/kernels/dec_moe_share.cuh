@@ -64,12 +64,12 @@ struct DmTmaShared {
 __device__ __forceinline__ uint32_t dm_smem(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void dm_bulk(void* dst, const void* src, uint32_t bytes, unsigned long long* bar) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: mbarrier.arrive.expect_tx.shared::cta.b6
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: mbarrier.arrive.expect_tx.shared::cta.b6
 #else
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(dm_smem(bar)), "r"(bytes) : "memory");
 #endif
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: cp.async.bulk.shared::cta.global.mbarrie
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: cp.async.bulk.shared::cta.global.mbarrie
 #else
     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                  :: "r"(dm_smem(dst)), "l"(src), "r"(bytes), "r"(dm_smem(bar)) : "memory");
@@ -79,7 +79,7 @@ __device__ __forceinline__ void dm_bar_wait(unsigned long long* bar, uint32_t pa
     uint32_t ok = 0;
     while (!ok)
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
+            BASALT_HIP_BODY_UNPORTED();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
 #else
         asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }"
                      : "=r"(ok) : "r"(dm_smem(bar)), "r"(parity) : "memory");
@@ -122,7 +122,7 @@ __device__ int dm_experts_tma(DmTmaShared& sm, int ng, const block_q8_1* __restr
         if (tid == 0) {
             // the warps read the stage with generic loads; the refill is an async-proxy write
 #if defined(__HIP_PLATFORM_AMD__)
-                __builtin_trap();   // unported PTX: fence.proxy.async.shared::cta;
+                BASALT_HIP_BODY_UNPORTED();   // unported PTX: fence.proxy.async.shared::cta;
 #else
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 #endif
@@ -175,12 +175,12 @@ __device__ __forceinline__ void dm_bars_init(DmTmaShared& sm) {
     if (threadIdx.x == 0) {
         for (int i = 0; i < kTmaStages; ++i)
 #if defined(__HIP_PLATFORM_AMD__)
-                __builtin_trap();   // unported PTX: mbarrier.init.shared::cta.b64
+                BASALT_HIP_BODY_UNPORTED();   // unported PTX: mbarrier.init.shared::cta.b64
 #else
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(dm_smem(&sm.bar[i])) : "memory");
 #endif
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // unported PTX: fence.mbarrier_init.release.cluster;
+            BASALT_HIP_BODY_UNPORTED();   // unported PTX: fence.mbarrier_init.release.cluster;
 #else
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
 #endif

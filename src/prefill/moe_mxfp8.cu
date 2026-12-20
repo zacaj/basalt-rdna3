@@ -78,7 +78,7 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
     constexpr unsigned short kBid = (unsigned short) KS;
     constexpr unsigned short kTid = 0;
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // Blackwell-only instruction: mma.sync.aligned.kind::mxf8f6f4.block_scale (e4m3 x e4m3 / e4m3 x e2m1)
+        BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: mma.sync.aligned.kind::mxf8f6f4.block_scale (e4m3 x e4m3 / e4m3 x e2m1)
 #else
     if constexpr (BF4) {
         // Each lane supplies one scale in its low byte. The K step selects the lane within the group.

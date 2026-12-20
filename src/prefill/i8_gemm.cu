@@ -121,14 +121,14 @@ __device__ __forceinline__ void mma_s8(int (&c)[4], unsigned a0, unsigned a1, un
 }
 __device__ __forceinline__ void mb_init(unsigned long long* b, unsigned n) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: mbarrier.init.shared::cta.b64
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: mbarrier.init.shared::cta.b64
 #else
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su(b)), "r"(n) : "memory");
 #endif
 }
 __device__ __forceinline__ void mb_wait(unsigned long long* b, unsigned phase) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
+        BASALT_HIP_BODY_UNPORTED();   // Blackwell-only or unported PTX (nested register block / mbarrier wait)
 #else
     asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.try_wait.parity.shared::cta.b64 d, [%0], %1, %2;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
                  ::"r"(su(b)), "r"(phase), "r"(0x989680u) : "memory");
@@ -136,21 +136,21 @@ __device__ __forceinline__ void mb_wait(unsigned long long* b, unsigned phase) {
 }
 __device__ __forceinline__ void mb_arrive(unsigned long long* b) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: mbarrier.arrive.shared::cta.b64
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: mbarrier.arrive.shared::cta.b64
 #else
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(su(b)) : "memory");
 #endif
 }
 __device__ __forceinline__ void mb_expect(unsigned long long* b, unsigned bytes) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: mbarrier.arrive.expect_tx.shared::cta.b6
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: mbarrier.arrive.expect_tx.shared::cta.b6
 #else
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su(b)), "r"(bytes) : "memory");
 #endif
 }
 __device__ __forceinline__ void tma2d(void* dst, const TmaDesc* map, int k, int row, unsigned long long* bar) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // TMA tensor copy: Blackwell only
+        BASALT_HIP_BODY_UNPORTED();   // TMA tensor copy: Blackwell only
 #else
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
                  ::"r"(su(dst)), "l"(map), "r"(k), "r"(row), "r"(su(bar)) : "memory");
@@ -166,7 +166,7 @@ __device__ __forceinline__ void cp_async4(void* dst, const void* src) {
 // the barrier's arrival once every cp.async this thread issued has landed
 __device__ __forceinline__ void cp_async_arrive(unsigned long long* b) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: cp.async.mbarrier.arrive.noinc.shared::c
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: cp.async.mbarrier.arrive.noinc.shared::c
 #else
     asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(su(b)) : "memory");
 #endif
@@ -174,7 +174,7 @@ __device__ __forceinline__ void cp_async_arrive(unsigned long long* b) {
 // the consumer warps alone (the producer warp has its own loop): named barrier 1
 template <class C> __device__ __forceinline__ void consumers_sync() {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: bar.sync
+        BASALT_HIP_BODY_UNPORTED();   // unported PTX: bar.sync
 #else
     BASALT_PTX_ONLY(asm volatile("bar.sync 1, %0;" ::"n"(C::NT - 32) : "memory"));
 #endif
@@ -264,7 +264,7 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
         }
         mb_init(landed, C::NT - 32);   // every consumer thread's copies
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // unported PTX: fence.mbarrier_init.release.cluster;
+            BASALT_HIP_BODY_UNPORTED();   // unported PTX: fence.mbarrier_init.release.cluster;
 #else
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
 #endif
@@ -349,7 +349,7 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
             }
             // the stage's reads (generic proxy) are ordered before the producer's async-proxy refill
 #if defined(__HIP_PLATFORM_AMD__)
-                __builtin_trap();   // unported PTX: fence.proxy.async.shared::cta;
+                BASALT_HIP_BODY_UNPORTED();   // unported PTX: fence.proxy.async.shared::cta;
 #else
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 #endif

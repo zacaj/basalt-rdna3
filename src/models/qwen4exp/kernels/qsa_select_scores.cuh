@@ -161,7 +161,7 @@ __device__ __forceinline__ uint32_t tf32_hi(float x) {
 }
 __device__ __forceinline__ void mma_tf32(float* c, const uint32_t* a, const uint32_t* b) {
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // Blackwell-only instruction: mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32
+        BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32
 #else
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"

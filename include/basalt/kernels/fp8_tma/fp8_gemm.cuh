@@ -801,7 +801,7 @@ struct SwiGluTokenMajorMmaEpilogue {
         const auto synchronize = [] {
             if constexpr (producers)
 #if defined(__HIP_PLATFORM_AMD__)
-                    __builtin_trap();   // unported PTX: bar.sync
+                    BASALT_HIP_BODY_UNPORTED();   // unported PTX: bar.sync
 #else
                 BASALT_PTX_ONLY(asm volatile("bar.sync 1, %0;" ::"r"(threads) : "memory"));
 #endif
@@ -890,7 +890,7 @@ struct SharedA8Epilogue {
         const auto synchronize = [] {
             if constexpr (producers)
 #if defined(__HIP_PLATFORM_AMD__)
-                    __builtin_trap();   // unported PTX: bar.sync
+                    BASALT_HIP_BODY_UNPORTED();   // unported PTX: bar.sync
 #else
                 BASALT_PTX_ONLY(asm volatile("bar.sync 1, %0;" : : "r"(threads) : "memory"));
 #endif

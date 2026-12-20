@@ -101,16 +101,16 @@ __device__ __forceinline__ void pf_l2(const void* p, size_t n) {   // n multiple
     for (size_t o = 0; o < n; o += 32768) {
         const unsigned sz = (unsigned) (n - o < 32768 ? n - o : 32768);
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // Blackwell-only instruction: cp.async.bulk.prefetch.L2.global
+            BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: cp.async.bulk.prefetch.L2.global
 #else
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // Blackwell-only instruction: cp.async.bulk.prefetch.L2.global
+            BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: cp.async.bulk.prefetch.L2.global
 #else
 #if defined(__HIP_PLATFORM_AMD__)
             (void) 0;   // a prefetch hint only
 #else
 #if defined(__HIP_PLATFORM_AMD__)
-            __builtin_trap();   // Blackwell-only instruction: cp.async.bulk.prefetch.L2.global
+            BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: cp.async.bulk.prefetch.L2.global
 #else
         asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(c + o), "r"(sz) : "memory");
 #endif
@@ -148,12 +148,12 @@ __device__ __forceinline__ void bulk_w2s(void* dst, const void* src, unsigned by
 #else
     uint64_t pol;
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // Blackwell-only instruction: createpolicy.fractional.L2::evict_first.b64
+        BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: createpolicy.fractional.L2::evict_first.b64
 #else
     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
 #endif
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // Blackwell-only instruction: cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cach
+        BASALT_HIP_BODY_UNPORTED();   // Blackwell-only instruction: cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cach
 #else
     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;"
                  ::"r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(bar)), "l"(pol) : "memory");
