@@ -593,81 +593,6 @@ __global__ void router_select_kernel(const float* __restrict__ logits, const flo
 }
 
 #if defined(__HIP_PLATFORM_AMD__)
-template <bool kPrior>
-__global__ void __launch_bounds__(32)
-router_select_128_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int k, float scale,
-                         int gate, int32_t* __restrict__ ids, float* __restrict__ weights, ResidentTabs held,
-                         float prior) {
-    pdl_wait();
-    pdl_launch_dependents();
-
-    const int t = (int) blockIdx.x;
-    const int lane = (int) threadIdx.x;
-    const float* lg = logits + (size_t) t * 128;
-
-    float s[4], b[4];
-    bool picked[4] = {false, false, false, false};
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int e = lane + 32 * j;
-        const float si = score(lg[e], gate);
-        float bi = si + bias[e];
-        if (kPrior && held.held(e)) bi += prior;
-        s[j] = si;
-        b[j] = bi;
-    }
-
-    int32_t* out_ids = ids + (size_t) t * k;
-    float* out_w = weights + (size_t) t * k;
-    int my_id = 0;
-    float my_sel = 0.f;
-
-    for (int r = 0; r < k; ++r) {
-        float lv = -INFINITY, ls = 0.f;
-        int li = 0x7FFFFFFF;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            if (!picked[j]) {
-                const int e = lane + 32 * j;
-                const float v = b[j];
-                if (v > lv || (v == lv && e < li)) {
-                    lv = v;
-                    li = e;
-                    ls = s[j];
-                }
-            }
-        }
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, lv, o);
-            const int oidx = __shfl_xor_sync(0xffffffffu, li, o);
-            const float os = __shfl_xor_sync(0xffffffffu, ls, o);
-            if (ov > lv || (ov == lv && oidx < li)) {
-                lv = ov;
-                li = oidx;
-                ls = os;
-            }
-        }
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            if ((lane + 32 * j) == li) picked[j] = true;
-        }
-        if (lane == r) {
-            my_id = li;
-            my_sel = ls;
-        }
-    }
-
-    float sum = 0.f;
-    for (int r = 0; r < k; ++r) {
-        sum += __shfl_sync(0xffffffffu, my_sel, r);
-    }
-    if (lane < k) {
-        out_ids[lane] = my_id;
-        out_w[lane] = my_sel / (sum + 1e-20f) * scale;
-    }
-}
-
 static __device__ int g_rtr_done[64] = {};
 
 __global__ void __launch_bounds__(192)
@@ -1154,18 +1079,6 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
         throw std::invalid_argument("router_select: unsupported geometry");
     cudaStream_t st = (cudaStream_t) stream;
     const int n_thread = (a.n_expert + 31) & ~31;   // whole warps; the generic kernel pads the experts past n_expert
-#if defined(__HIP_PLATFORM_AMD__) && 0   // the fork's router_select_128_kernel path: upstream's router_geometry_test finds ties it breaks differently
-    if (a.n_expert == 128 && a.k <= 16) {
-        if (a.prior > 0.0f && a.held.n > 0)
-            launch_pdl(router_select_128_kernel<true>, dim3(n_tokens), dim3(32), 0, st, logits, bias, a.k, a.weight_scale,
-                       (int) a.gate, ids, weights, a.held, a.prior);
-        else
-            launch_pdl(router_select_128_kernel<false>, dim3(n_tokens), dim3(32), 0, st, logits, bias, a.k,
-                       a.weight_scale, (int) a.gate, ids, weights, a.held, 0.0f);
-        if (!stream) cudaStreamSynchronize(nullptr);
-        return;
-    }
-#endif
     if (a.prior > 0.0f && a.held.n > 0)
         launch_pdl(router_select_kernel<true>, dim3(n_tokens), dim3(n_thread), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
                    (int) a.gate, ids, weights, a.held, a.prior);
