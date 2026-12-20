@@ -440,7 +440,13 @@ int main() {
         // the converter's vector (tools/convert/test_convert_qwen4exp_gguf.py): both sides must hash a header alike
         check(fnv("a", 1) == 4953267810257967366ull, "the header hash matches the converter's");
         const std::string s0 = make_shard("s0.gguf", 4096, 1), s1 = make_shard("s1.gguf", 8192, 77);
-        const auto meta_for = [&](const std::string& shard0_path, uint64_t s0_bytes, uint64_t s0_fnv) {
+        const auto meta_for = [&](const std::string& shard0_path_raw, uint64_t s0_bytes, uint64_t s0_fnv) {
+            // the path goes into a JSON string: a Windows path carries backslashes, which JSON needs escaped
+            std::string shard0_path;
+            for (const char c : shard0_path_raw) {
+                if (c == '\\' || c == '"') shard0_path += '\\';
+                shard0_path += c;
+            }
             return std::string(R"({"format":"basalt","gguf_kv":{"general.architecture":"qwen4exp","qwen4exp.block_count":2},)") +
                    R"("tensors":{"a.weight":{"type_id":0,"shape":[25],"bytes":100,"offset":128,"shard":1},)" +
                    R"("b.weight":{"type_id":8,"shape":[32,2],"bytes":68,"offset":256,"shard":0}},)" +
