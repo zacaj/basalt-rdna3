@@ -137,7 +137,7 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(cons
     asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(rank));
 #endif
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: barrier.cluster.arrive.relaxed.aligned;\
+        __builtin_trap();   // unported PTX: barrier.cluster.arrive.relaxed.aligned;
 #else
     asm volatile("barrier.cluster.arrive.relaxed.aligned;\n" ::: "memory");
 #endif
@@ -186,7 +186,7 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(cons
         *reinterpret_cast<int*>(a) = best;
     }
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: barrier.cluster.arrive.release.aligned;\
+        __builtin_trap();   // unported PTX: barrier.cluster.arrive.release.aligned;
 #else
     asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory");
 #endif
@@ -231,7 +231,7 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_top_prob_cluster_ke
     asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(rank));
 #endif
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: barrier.cluster.arrive.relaxed.aligned;\
+        __builtin_trap();   // unported PTX: barrier.cluster.arrive.relaxed.aligned;
 #else
     asm volatile("barrier.cluster.arrive.relaxed.aligned;\n" ::: "memory");
 #endif
@@ -280,7 +280,7 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_top_prob_cluster_ke
         *reinterpret_cast<int*>(a) = best;
     }
 #if defined(__HIP_PLATFORM_AMD__)
-        __builtin_trap();   // unported PTX: barrier.cluster.arrive.release.aligned;\
+        __builtin_trap();   // unported PTX: barrier.cluster.arrive.release.aligned;
 #else
     asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory");
 #endif
