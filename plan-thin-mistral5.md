@@ -127,3 +127,25 @@ Answer in one sentence.[/INST]` gives `[THINK]I need respond to user: "What is t
 4. ssm_a = -exp(A_log). 5. indexer.proj has 4 rows; the pack pads indexer weights to 16 rows. 6. max_forget 0.1, activation_clamp 16
    and the Householder count (rows of attn_k / (heads * 128) = 3) are not in the GGUF metadata.
 7. ssm_alpha / ssm_beta are BF16 here (the Qwen GGUF stored the like as Q8_0 and needed --compat-bf16).
+
+## Phase 3 result (thin pack format) - 2026-12-20
+
+`convert.py --gguf NEMO.gguf --thin --no-vision --out X.basalt` (tools/convert/nemochonk_thin.py) writes a 0.18 GiB pack in 3 s;
+`convert.py --verify X.basalt --gguf NEMO.gguf` passes (638 tensors in the pack match, 202 external, 28 expert layers) and refuses a
+copy with one flipped byte. Format and decisions: `docs/model-file/mistral5.md` ("Thin pack from a NemoChonk GGUF"), `meta.external.format` 2.
+Checked against a second mapping (`tools/mistral5_gguf_check.py --pack THIN`): all tensors equal to 4 decimals, experts and embedding
+rows bit-identical; the tokenizer gives the same ids as the MXFP4 pack's on 307 strings. `tools/convert/test_nemochonk_thin.py`
+covers the pure helpers. `thin_external` moved from convert.py to convert_sources.py (convert.py was at the 1000-line limit).
+
+**Choices made (change them if you disagree):**
+- Only F32/BF16 results of a transform live in the pack; every quantized tensor stays in the GGUF as row-run parts. Qwen's format 1 is unchanged.
+- Router F32 -> BF16 (the engine takes BF16); ports as logits clamped to +-30 (a stored exact 0 or 1 would be +-inf).
+- `nextn_predict_layers` / `nextn_depth` are 0 in the pack: the drafter is in the other GGUF (Phase 5).
+- `idx_q` stays BF16 (the release's pack has MXFP8; the engine currently requires MXFP8 there).
+
+**Left for Phase 4 (the engine does not open these packs yet):**
+1. `pack.cpp:133-139`: a tensor without `offset` is an error; read `external` parts (shard files named by `meta.external.shards`,
+   fingerprint check as `register_external_view` does), and the experts from `meta.external.experts` instead of an `experts` section.
+2. `model.cpp`: projections must accept Q3_K/Q4_K/Q5_K/Q6_K (now MXFP8 only), token_embd Q4_K (BF16 only), output Q6_K, idx_q BF16,
+   latent down/up and shexp K-quants (BF16 / MXFP8 only). The reorder rule is applied while the host gathers the rows for the upload.
+3. Per-layer expert blob type and size (Q3_K vs IQ3_XXS), from `experts.layout`; the gateless grouped kernel already takes both.

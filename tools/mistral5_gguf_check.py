@@ -32,7 +32,7 @@ def main():
     a = ap.parse_args()
     torch.set_grad_enabled(False)
     skip = [s for s in a.skip.split(",") if s]
-    g, p = GgufWeights(a.gguf), R.PackWeights(a.pack)
+    g, p = GgufWeights(a.gguf), R.open_pack(a.pack)
     print("layer pattern equal:", g.pattern == p.kv["mistral5.layer_pattern"])
     for k, v in g.kv.items():
         if k in p.kv and abs(float(p.kv[k]) - float(v)) > 1e-6 * max(1.0, abs(float(v))) if not isinstance(v, str) else p.kv.get(k) != v:

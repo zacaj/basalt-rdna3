@@ -183,6 +183,74 @@ class CheckpointWeights(PackWeights):
         return torch.cat(parts, 0)
 
 
+class ThinPackWeights(PackWeights):
+    """A thin pack (meta.external format 2, tools/convert/nemochonk_thin.py): the computed tensors from the pack's `gguf` section, the
+    quantized ones read from the source GGUF by their part lists (rows reordered where a part says so), the experts by their places."""
+
+    def __init__(self, path: str):
+        from model_file import ModelFile
+        self.mf = ModelFile(path)
+        self.meta = json.loads(self.mf.read("meta"))
+        self.kv = self.meta["gguf_kv"]
+        self.tens = self.meta["tensors"]
+        self.gpath, self.goff, _ = self.mf.at("gguf")
+        self.gmap = np.memmap(self.gpath, dtype=np.uint8, mode="r")
+        ext = self.meta["external"]
+        self.shards = [np.memmap(p if os.path.isabs(p) else os.path.join(os.path.dirname(os.path.abspath(path)), p),
+                                 dtype=np.uint8, mode="r") for p in (s["path"] for s in ext["shards"])]
+        self.n_expert = ext["experts"]["n_expert"]
+        self.places = ext["experts"]["layers"]
+
+    @staticmethod
+    def _dequant(raw: np.ndarray, type_id: int, ne0: int) -> torch.Tensor:
+        import ggufq
+        qt = ggufq.GGMLQuantizationType(type_id)
+        return torch.from_numpy(np.array(ggufq.dequantize(raw, qt), dtype=np.float32).reshape(raw.shape[0], ne0))
+
+    @staticmethod
+    def _row_bytes(type_id: int, ne0: int) -> int:
+        import ggufq
+        bs, ts = ggufq.GGML_QUANT_SIZES[ggufq.GGMLQuantizationType(type_id)]
+        return ne0 // bs * ts
+
+    def get(self, name: str) -> torch.Tensor:
+        t = self.tens[name]
+        if "external" not in t:
+            return super().get(name)
+        ne0 = t["shape"][0]
+        rb = self._row_bytes(t["type_id"], ne0)
+        chunks = []
+        for p in t["external"]:
+            b = np.asarray(self.shards[p["shard"]][p["offset"]:p["offset"] + p["bytes"]]).reshape(p["rows"], rb)
+            if "reorder" in p:
+                r = p["reorder"]
+                b = b.reshape(r["steps"], r["heads"], r["rows_per"], rb).transpose(1, 0, 2, 3).reshape(p["rows"], rb)
+            chunks.append(b)
+        return self._dequant(np.concatenate(chunks, 0), t["type_id"], ne0)
+
+    def embed_rows(self, ids) -> torch.Tensor:
+        t = self.tens["token_embd"]
+        p = t["external"][0]
+        ne0 = t["shape"][0]
+        rb = self._row_bytes(t["type_id"], ne0)
+        return torch.cat([self._dequant(np.asarray(self.shards[p["shard"]][p["offset"] + int(i) * rb:p["offset"] + (int(i) + 1) * rb])[None],
+                                        t["type_id"], ne0) for i in ids], 0)
+
+    def expert(self, layer: int, e: int, latent: int, ff: int):
+        out = []
+        for (shard, off, nbytes, type_id), rows, cols in zip(self.places[str(layer)], (ff, latent), (latent, ff)):
+            per = nbytes // self.n_expert
+            b = np.asarray(self.shards[shard][off + e * per:off + (e + 1) * per]).reshape(rows, -1)
+            out.append(self._dequant(b, type_id, cols))
+        return out[0], out[1]
+
+
+def open_pack(path: str) -> PackWeights:
+    """The reader for a pack: a thin one (meta.external) reads its quantized tensors from the source GGUF."""
+    from model_file import ModelFile
+    return ThinPackWeights(path) if "external" in json.loads(ModelFile(path).read("meta")) else PackWeights(path)
+
+
 # ---------------------------------------------------------------------------------------------------- model
 
 
@@ -521,7 +589,7 @@ def main():
     elif a.checkpoint:
         w = CheckpointWeights(a.checkpoint, a.pack)
     else:
-        w = PackWeights(a.pack)
+        w = open_pack(a.pack)
     ref = Reference(w, fp8_kv=not a.bf16_kv)
     if a.image:
         e = ref.vision(torch.from_numpy(np.load(a.image)).float())

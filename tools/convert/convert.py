@@ -203,7 +203,7 @@ from convert_job import (DryWriter, Job, MTP_LAYER_SECTIONS, die, fingerprint, m
                          mtp_lost_note, source_record)
 from convert_splice import (add_dense_i8, add_dspark, check_dspark, dspark_record, splice_dense_i8,  # noqa: E402
                             splice_experts_mxfp8, splice_head_i8, splice_mtp, splice_one_copy, splice_ple)
-from convert_sources import from_checkpoint, from_exl3, requant_dense  # noqa: E402
+from convert_sources import from_checkpoint, from_exl3, requant_dense, thin_external  # noqa: E402
 from convert_sources import exl3_meta  # noqa: E402,F401
 
 
@@ -251,28 +251,6 @@ def source_tensors(model: S.SourceModel, own_sections=()):
     return kv, tensors
 
 
-def thin_external(model: S.SourceModel, experts, out: Path, relative: bool) -> dict:
-    """`meta.external` of a thin pack (format 1; basalt/core/model_file.hpp): the source shards with a fingerprint of each
-    one's header (the GGUF header and tensor directory), and where each layer of the experts layout has its gate, up and
-    down tensors (by layout row; absolute offsets in the shard)."""
-    shards = []
-    for p, g in zip(model.paths, model.files):
-        with open(p, "rb") as f:
-            head = f.read(g.data_start)
-        given = os.path.relpath(os.path.abspath(p), os.path.abspath(out.parent)) if relative else os.path.abspath(p)
-        shards.append({"path": given, "bytes": Path(p).stat().st_size, "header_bytes": g.data_start,
-                       "header_fnv1a64": fnv1a64(head)})
-    index = {os.fspath(p): i for i, p in enumerate(model.paths)}
-    layers = {}
-    for row, (l, gt, dt, off, blob, names, ut) in enumerate(experts.layout):
-        roles = []
-        for n in names:
-            g, t, p = model.where[n]
-            roles.append([index[os.fspath(p)], g.data_start + t.offset, t.expected_bytes(), t.type_id])
-        layers[str(row)] = roles
-    return {"kind": "gguf", "format": 1, "shards": shards, "experts": {"n_expert": experts.n_expert, "layers": layers}}
-
-
 def source_paths(given) -> list[Path]:
     paths = [Path(p) for p in given]
     for p in paths:
@@ -299,6 +277,12 @@ def convert(a) -> None:
         paths = source_paths(a.gguf)
     except S.ConvertError as e:
         die(str(e))
+    if source_architecture(paths[0]) == "nemochonk":   # Mistral 5 Nano's GGUF: a thin pack only (tools/convert/nemochonk_thin.py)
+        if not getattr(a, "thin", False):
+            die("a NemoChonk GGUF is converted with --thin only (the pack reads the GGUF in place)")
+        import nemochonk_thin
+        nemochonk_thin.build(a, Job, fingerprint, die)
+        return
     arch = A.for_architecture(source_architecture(paths[0]))
     thin = getattr(a, "thin", False)
     if thin and (arch.name != "qwen4exp" or arch.own_sections):
@@ -873,7 +857,11 @@ def main():
             ap.error("--verify takes --gguf and nothing else")
         import verify_pack
         try:
-            ok = verify_pack.verify(a.verify, a.gguf, a.workers)
+            if source_architecture(Path(a.gguf[0])) == "nemochonk":
+                import nemochonk_thin
+                ok = nemochonk_thin.verify(a.verify, a.gguf)
+            else:
+                ok = verify_pack.verify(a.verify, a.gguf, a.workers)
         except S.ConvertError as e:
             die(str(e))
         sys.exit(0 if ok else 1)

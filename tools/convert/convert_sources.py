@@ -597,3 +597,25 @@ def requant_dense(a) -> None:
     S.publish_pack(partial, out, a.force)
     print(f"done: {len(job.rows)} sections, {len(plan.plan)} tensors to Q6_K, {out.stat().st_size / (1 << 30):.3f} GiB,"
           f" max BF16-to-Q8_0 distance {plan.worst:.3f} steps -> {out}")
+
+
+def thin_external(model: S.SourceModel, experts, out: Path, relative: bool) -> dict:
+    """`meta.external` of a thin pack (format 1; basalt/core/model_file.hpp): the source shards with a fingerprint of each
+    one's header (the GGUF header and tensor directory), and where each layer of the experts layout has its gate, up and
+    down tensors (by layout row; absolute offsets in the shard)."""
+    shards = []
+    for p, g in zip(model.paths, model.files):
+        with open(p, "rb") as f:
+            head = f.read(g.data_start)
+        given = os.path.relpath(os.path.abspath(p), os.path.abspath(out.parent)) if relative else os.path.abspath(p)
+        shards.append({"path": given, "bytes": Path(p).stat().st_size, "header_bytes": g.data_start,
+                       "header_fnv1a64": S.fnv1a64(head)})
+    index = {os.fspath(p): i for i, p in enumerate(model.paths)}
+    layers = {}
+    for row, (l, gt, dt, off, blob, names, ut) in enumerate(experts.layout):
+        roles = []
+        for n in names:
+            g, t, p = model.where[n]
+            roles.append([index[os.fspath(p)], g.data_start + t.offset, t.expected_bytes(), t.type_id])
+        layers[str(row)] = roles
+    return {"kind": "gguf", "format": 1, "shards": shards, "experts": {"n_expert": experts.n_expert, "layers": layers}}

@@ -74,3 +74,38 @@ two JSON files against `meta`, the tensor table against the converter's plan of 
 repeated from the release (the roundings are deterministic) and compared byte for byte, the experts layout, and the
 tokenizer sections. It exits 0 when everything agrees. `tools/convert/test_checkpoint_mistral5.py` converts and verifies a
 small synthetic release and shows that a flipped byte in any section kind is refused.
+
+## Thin pack from a NemoChonk GGUF
+
+```sh
+python3 tools/convert/convert.py --gguf NemoChonk-Nano-95B-A7B-....gguf --thin --no-vision --out NemoChonk-thin.basalt [--external-path abs|relative]
+python3 tools/convert/convert.py --verify NemoChonk-thin.basalt --gguf NemoChonk-Nano-95B-A7B-....gguf
+```
+
+A GGUF of architecture `nemochonk` (a community quantization of this model: Q3_K, Q4_K, Q5_K, Q6_K and IQ3_XXS) is turned into a pack
+that reads the GGUF in place, as [Qwen4's thin packs](../model-file.md#thin-packs-read-the-gguf-in-place) do. The pack holds the
+tokenizer, `experts.layout`, a `gguf` section of the small tensors the converter has to compute, and `meta`: 0.18 GiB for the 95B
+model (measured on the Windows build; the conversion takes about 3 s). It has no `experts` section. The engine does not load
+these packs yet; the converter and `--verify` are what exists.
+
+- **In the pack** (F32 or BF16): norms, the residual ports, the convolution, `A_log`, `dt_bias`, the router (rounded to BF16), the
+  indexer (`idx_*`) and the BF16 `gdp_ab`. They are made from the GGUF as follows. The GGUF stores the ports after their
+  activation (read = sigmoid(logit), write = 2 sigmoid(logit), the retention on the diagonal of `hc_*_mix`) and the pack holds the
+  logits, clamped to ±30 where a stored value is exactly 0 or 1. `ssm_a` is -exp(A_log). The indexer's four weight rows are padded to
+  16. The GGUF puts the three Householder steps before the heads in the key and value projections, the beta rows and the key and
+  value channels of the convolution; the pack has heads first, as the release's pack does, so those rows are reordered.
+- **In the GGUF** (`meta.tensors[name].external`): every quantized tensor, as a list of parts, each a run of whole rows of one source
+  tensor (`shard`, absolute `offset`, `bytes`, `rows`; `reorder` where the rows are step-major). Concatenated projections
+  (`gdp_in` = q, k, v, gate; `attn_qkv`) are several parts of one type; the GGUF uses one type per group in every layer.
+- **Experts**: `meta.external.experts.layers[row]` is `[[shard, offset, bytes, type] for up, down]`, the GGUF's two 3-D tensors. An
+  expert's blob is its up rows then its down rows (`[up | down]`, no gate), as in the MXFP4 pack. Types per layer here: Q3_K in 12
+  layers, IQ3_XXS in 16.
+- **Tokenizer**: from the GGUF's own tokens and merges, with `tokenizer.ggml.pre` set to `mistral5` (the GGUF says `tekken-num3`).
+  It tokenizes 307 test strings (several languages, digits, emoji, code, random text) to the same ids as the MXFP4 pack's.
+- **Constants** the GGUF lacks: `max_forget` 0.1, `activation_clamp` 16, the expert width 4096.
+- **Not yet**: the MTP drafter (a second GGUF), vision.
+
+What `--verify` checks (it writes nothing): the shard's size and header fingerprint, the tensor table against a new plan made from the
+GGUF, every part, the bytes the pack holds (recomputed from the GGUF and compared), the experts' places and layout, and `gguf_kv`.
+`tools/mistral5_gguf_check.py --gguf FILE --pack THIN` compares the pack with a second, independent mapping of the same GGUF
+(tensor by tensor, and sampled experts); `tools/mistral5_reference.py --pack THIN` runs the float reference on it.
