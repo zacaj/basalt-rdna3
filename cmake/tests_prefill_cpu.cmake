@@ -67,7 +67,7 @@ if(BUILD_TESTING)
   add_executable(prefill_fused_refusal_test tests/models/qwen4exp/prefill/prefill_fused_refusal_test.cpp)
   target_include_directories(prefill_fused_refusal_test PRIVATE src)
   target_link_libraries(prefill_fused_refusal_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
-  basalt_gpu_test_nvidia_only(NAME prefill_fused_refusal_test COMMAND prefill_fused_refusal_test)
+  basalt_gpu_test(NAME prefill_fused_refusal_test COMMAND prefill_fused_refusal_test)   # on HIP only the int8 path is driven (no NVFP4 or MXFP8 tensor cores)
   set_tests_properties(prefill_fused_refusal_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # MMQ for the K-quant experts against the FP16 dequant + cuBLAS path and a double-precision reference (--bench: timings)
   add_executable(prefill_mmq_iq1s_test tests/cuda/prefill_mmq_iq1s_test.cpp)
@@ -131,7 +131,7 @@ if(BUILD_TESTING)
   # the hc up product on 8-bit rows (FP8 and int8) fused with the mix, against a double-precision reference
   add_executable(prefill_hc_up_mix_q_test tests/models/qwen4exp/prefill/prefill_hc_up_mix_q_test.cpp)
   target_link_libraries(prefill_hc_up_mix_q_test PRIVATE model_qwen4exp_prefill model_qwen4exp_kernels ${_gpu_runtime_target})
-  basalt_gpu_test_nvidia_only(NAME prefill_hc_up_mix_q_test COMMAND prefill_hc_up_mix_q_test --no-bench)
+  basalt_gpu_test(NAME prefill_hc_up_mix_q_test COMMAND prefill_hc_up_mix_q_test --no-bench)   # on HIP only the int8 (gr_up_mix_q) half runs
   set_tests_properties(prefill_hc_up_mix_q_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # the TMA dense W4A4 product against a double reference, rows bitwise at any chunk length; --bench for TFLOP/s
   add_executable(fp4_dense_tma_test tests/kernels/fp4_dense_tma_test.cpp)

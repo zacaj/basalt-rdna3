@@ -120,8 +120,10 @@ struct PrefillFusedRefusalTest {
                 };
                 const Path paths[] = {
                     {"fused int8", [](Prefill::Run::Chunk::Experts& x) { return x.fused(); }},
+#if !defined(__HIP_PLATFORM_AMD__)   // NVFP4 and MXFP8 tensor-core paths do not exist on gfx1100: only the int8 path is checked there
                     {"flat NVFP4", [](Prefill::Run::Chunk::Experts& x) { return x.fp4_fused(); }},
                     {"MXFP8", [](Prefill::Run::Chunk::Experts& x) { return x.mx8_flat(); }},
+#endif
                 };
                 for (const Path& path : paths) {
                     err.clear();

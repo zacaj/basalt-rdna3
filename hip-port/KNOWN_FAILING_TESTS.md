@@ -321,3 +321,7 @@ Not an E8M0 scale bug: the HIP/WMMA branch of the MMQ function table (`mmq.cuh`,
 The v1 `native_kernel` (and its device helpers) now compile and run on HIP: the body's `__CUDA_ARCH__ >= 800` guard also accepts `__HIP_DEVICE_COMPILE__` (the int8 `mma.sync`, `cp.async`, `ldmatrix` wrappers already had HIP emulations), `ASTAGES` is 2 on HIP (4-deep ring needs ~78 KiB; gfx11 has 64) and only the WW=2 item shape is used (WW=4 plus IQ2_S's codebook is 68 KiB). `prefill_fused_iq_test --no-timing` passes: fused vs FP64 matches MMQ's own error (rel RMS 1.4e-2) and fused vs MMQ is 7e-5 to 2.4e-4. The v2 kernels stay unported (99 KiB), so pairs that need v2 (e.g. IQ4_XS gate/up with Q8_0 down) are skipped on AMD.
 
 **Not worth using on RDNA3:** the timing part shows the fused path 3-6x slower than MMQ (e.g. 8192 tokens x top 10 over 512 experts: MMQ 28 ms vs fused 123 ms, IQ3_XXS/IQ4_NL), so `native_supported` returns false on HIP unless `BASALT_FUSED_IQ_HIP=1` (the test sets it). The kernels are only the correctness/test path there.
+
+## prefill_fused_refusal_test, prefill_hc_up_mix_q_test: enabled for the parts AMD can run
+
+Both were NVIDIA-only because they drive FP8/NVFP4/MXFP8 tensor-core paths gfx1100 does not have (they faulted on the unported marker). On HIP `prefill_hc_up_mix_q_test` now runs only its int8 half (`gr_up_mix_q`, via the int8 MMA emulation) and `prefill_fused_refusal_test` drives only the fused int8 path's stale-slot refusal; the FP8, NVFP4 and MXFP8 halves are skipped. Both pass.
