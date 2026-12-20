@@ -351,7 +351,11 @@ __global__ void __launch_bounds__(C::NT, 1) gate_up_tma(Plan P, NativeExpertLayo
         if (tma::consume_item<true, C>(smem, full, empty, P, L, item % nblk, s, ph, H, nullptr) < 0) break;
 #else
     (void) P; (void) L; (void) X; (void) H;
+#if defined(__HIP_PLATFORM_AMD__)
+    BASALT_HIP_BODY_UNPORTED();   // no body for this target: a faulting store that reaches the console (a __trap() can hang the GPU)
+#else
     __trap();
+#endif
 #endif
 }
 
@@ -379,7 +383,11 @@ __global__ void __launch_bounds__(C::NT, 1) down_tma(Plan P, NativeExpertLayout 
         if (tma::consume_item<false, C>(smem, full, empty, P, L, item % nblk, s, ph, nullptr, out) < 0) break;
 #else
     (void) P; (void) L; (void) H; (void) out;
+#if defined(__HIP_PLATFORM_AMD__)
+    BASALT_HIP_BODY_UNPORTED();   // no body for this target: a faulting store that reaches the console (a __trap() can hang the GPU)
+#else
     __trap();
+#endif
 #endif
 }
 

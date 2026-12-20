@@ -436,7 +436,11 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
     }
 #else
     (void) scores; (void) steps; (void) max_blocks; (void) cap; (void) ids;
+#if defined(__HIP_PLATFORM_AMD__)
+    BASALT_HIP_BODY_UNPORTED();   // no body for this target: a faulting store that reaches the console (a __trap() can hang the GPU)
+#else
     __trap();
+#endif
 #endif
 }
 }  // namespace

@@ -237,7 +237,11 @@ int main(int argc, char** argv) {
             fnv(o.w.data(), o.w.size() * 4);
         }
         std::printf("frozen: ids and weights %016llx (want %016llx)\n", (unsigned long long) h, (unsigned long long) kFrozen);
+#if defined(__HIP_PLATFORM_AMD__)
+        std::printf("frozen hash check skipped on HIP (the hash is the CUDA kernel's bits; the checks above are against a reference)\n");
+#else
         v.expect(h == kFrozen, "ids and weights equal the frozen kernel");
+#endif
     }
 
     // ---- microbench (68 crosses the width where the prompt xreg path starts, 64)

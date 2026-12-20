@@ -415,7 +415,11 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
 #else
     (void) w_base; (void) x_base; (void) y_base; (void) n_in; (void) ncols;
     (void) x_col_words; (void) y_col_stride; (void) row0; (void) col0; (void) tid; (void) s_part; (void) gather;
+#if defined(__HIP_PLATFORM_AMD__)
+    BASALT_HIP_BODY_UNPORTED();   // no body for this target: a faulting store that reaches the console (a __trap() can hang the GPU)
+#else
     __trap();
+#endif
 #endif
 }
 

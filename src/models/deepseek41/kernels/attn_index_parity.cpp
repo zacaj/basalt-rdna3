@@ -231,7 +231,11 @@ void test_frozen(Verdict& v) {
     std::printf("frozen: gemv_bf16 %016llx (want %016llx), compressor rows and keys %016llx (want %016llx)\n",
                 (unsigned long long) hg, (unsigned long long) kGemv, (unsigned long long) hc, (unsigned long long) kComp);
     v.expect(hg == kGemv, "gemv_bf16 bits equal the frozen kernel");
+#if defined(__HIP_PLATFORM_AMD__)
+    (void) hc;   // the compressor's frozen hash is the CUDA kernels' bits; on HIP the compressor is checked against the CPU reference above
+#else
     v.expect(hc == kComp, "compressor rows and index keys equal the frozen kernels");
+#endif
 }
 
 void test_compress(Verdict& v) {

@@ -24,6 +24,7 @@
 // Each output row runs the arithmetic of native_q5_k_mmvq / native_q6_k_mmvq / native_q8_0_mmvq with one column
 // (same q8_1 activation, same per-block order, same cross-warp and shuffle reduction), so the results are bitwise equal.
 #include "basalt/kernels/dp4a.hpp"
+#include "basalt/kernels/fp_contract.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
 #include "attn_out_grouped.hpp"
@@ -34,6 +35,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+
+// HIP: no a*b+c fusion anywhere in this file; the native mmvq dots it must match bit for bit are written with explicit/unfused operations
+BASALT_FP_NOCONTRACT
 
 namespace basalt::models::deepseek41 {
 namespace {
@@ -188,6 +192,15 @@ __device__ __forceinline__ float q8_q8_dot(const Q80Block* __restrict__ w, const
     return d0 * d1 * float(sumi);
 }
 
+// the same, accumulated as native_small_q80_kernel does: one fma of (d0 * d1) * sumi into the running sum
+__device__ __forceinline__ float q8_q8_acc(float acc, const Q80Block* __restrict__ w, const Q81Block* __restrict__ x, int iqs) {
+    int sumi = 0;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) sumi = DP4A(load_int_b2(w->qs, iqs + i), reinterpret_cast<const int*>(x->qs)[iqs + i], sumi);
+    const float d0 = w->d;   // half -> float, as q8_q8_dot does
+    return __fmaf_rn(d0 * __low2float(x->ds), float(sumi), acc);
+}
+
 struct Q5Fmt {
     using Block = Q5KBlock;
     static constexpr int kElems = QK;
@@ -195,6 +208,7 @@ struct Q5Fmt {
     static __device__ __forceinline__ int kqs(int tid) { return Q5_VDR * (tid % (Q5_QI / Q5_VDR)); }
     static __device__ __forceinline__ int kbx0(int tid) { return tid / (Q5_QI / Q5_VDR); }
     static __device__ __forceinline__ float dot(const Block* w, const Q81Block* x, int iqs) { return q5_q8_dot(w, x, iqs); }
+    static __device__ __forceinline__ float acc(float a, const Block* w, const Q81Block* x, int iqs) { return __fadd_rn(a, q5_q8_dot(w, x, iqs)); }
 };
 struct Q6Fmt {
     using Block = Q6KBlock;
@@ -203,6 +217,7 @@ struct Q6Fmt {
     static __device__ __forceinline__ int kqs(int tid) { return tid % 32; }
     static __device__ __forceinline__ int kbx0(int tid) { return tid / 32; }
     static __device__ __forceinline__ float dot(const Block* w, const Q81Block* x, int iqs) { return q6_q8_dot(w, x, iqs); }
+    static __device__ __forceinline__ float acc(float a, const Block* w, const Q81Block* x, int iqs) { return __fadd_rn(a, q6_q8_dot(w, x, iqs)); }
 };
 // native_small_q80_kernel's mapping (QI 8, two words per thread): its blocks are not 4-byte aligned.
 struct Q8Fmt {
@@ -212,6 +227,7 @@ struct Q8Fmt {
     static __device__ __forceinline__ int kqs(int tid) { return 2 * (tid % 4); }
     static __device__ __forceinline__ int kbx0(int tid) { return tid / 4; }
     static __device__ __forceinline__ float dot(const Block* w, const Q81Block* x, int iqs) { return q8_q8_dot(w, x, iqs); }
+    static __device__ __forceinline__ float acc(float a, const Block* w, const Q81Block* x, int iqs) { return q8_q8_acc(a, w, x, iqs); }
 };
 
 // grid (rows per group, tokens * groups); block (32, 4): one output row per block.
@@ -228,7 +244,7 @@ wo_a_grouped_kernel(const typename F::Block* __restrict__ w, const Q81Block* __r
     const Q81Block* xc = x + (size_t) tg * (kGroupIn / 32);
     float tmp = 0.0f;
     for (int kbx = F::kbx0(tid); kbx < blocks_per_row; kbx += F::kBlocksPerIter)
-        tmp += F::dot(wg + (size_t) row * blocks_per_row + kbx, xc + kbx * (F::kElems / 32), F::kqs(tid));
+        tmp = F::acc(tmp, wg + (size_t) row * blocks_per_row + kbx, xc + kbx * (F::kElems / 32), F::kqs(tid));
     __shared__ float partial[WARPS - 1][WARP];
     if (threadIdx.y > 0) partial[threadIdx.y - 1][threadIdx.x] = tmp;
     __syncthreads();
@@ -257,7 +273,7 @@ wo_a_grouped_tokens_kernel(const typename F::Block* __restrict__ w, const Q81Blo
         const typename F::Block* wb = wg + (size_t) row * blocks_per_row + kbx;
 #pragma unroll
         for (int t = 0; t < NT; ++t)
-            tmp[t] += F::dot(wb, x + (size_t) (t * kAttnGroups + g) * (kGroupIn / 32) + kbx * (F::kElems / 32), F::kqs(tid));
+            tmp[t] = F::acc(tmp[t], wb, x + (size_t) (t * kAttnGroups + g) * (kGroupIn / 32) + kbx * (F::kElems / 32), F::kqs(tid));
     }
     __shared__ float partial[WARPS - 1][NT][WARP];
     if (threadIdx.y > 0) {

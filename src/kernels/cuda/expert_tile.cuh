@@ -395,7 +395,11 @@ __global__ void __launch_bounds__(C::NT, 2) gate_up_kernel(Plan P, NativeExpertL
     gate_up_item<TY, K, C, PDL>(P, L, X, H, smem, tile, rblk);
 #else
     (void) P; (void) L; (void) X; (void) H;
+#if defined(__HIP_PLATFORM_AMD__)
+    BASALT_HIP_BODY_UNPORTED();   // no body for this target: a faulting store that reaches the console (a __trap() can hang the GPU)
+#else
     __trap();
+#endif
 #endif
 }
 
@@ -520,7 +524,11 @@ __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayo
     down_item<TY, K, C, F, PDL>(P, L, H, out, f, fin, smem, tile, rblk);
 #else
     (void) P; (void) L; (void) H; (void) out; (void) f; (void) fin;
+#if defined(__HIP_PLATFORM_AMD__)
+    BASALT_HIP_BODY_UNPORTED();   // no body for this target: a faulting store that reaches the console (a __trap() can hang the GPU)
+#else
     __trap();
+#endif
 #endif
 }
 

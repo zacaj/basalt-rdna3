@@ -416,7 +416,11 @@ __device__ __forceinline__ void expert_stream_stage(int block, int blocks, int t
 #else
     (void) block; (void) blocks; (void) tid; (void) smem; (void) grp_ptr; (void) grp_start; (void) n_groups; (void) ent;
     (void) xq; (void) L; (void) out0; (void) out1;
+#if defined(__HIP_PLATFORM_AMD__)
+    BASALT_HIP_BODY_UNPORTED();   // no body for this target: a faulting store that reaches the console (a __trap() can hang the GPU)
+#else
     __trap();
+#endif
 #endif
 }
 

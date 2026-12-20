@@ -331,7 +331,11 @@ __device__ __forceinline__ void hc8_q8_store(float xi, basalt::kernels::Q81Fm* y
     if (lane == 0) y->ds = basalt::kernels::q8_1_ds(d, sum);
 #else
     (void) xi; (void) y; (void) lane;
+#if defined(__HIP_PLATFORM_AMD__)
+    BASALT_HIP_BODY_UNPORTED();   // no body for this target: a faulting store that reaches the console (a __trap() can hang the GPU)
+#else
     __trap();
+#endif
 #endif
 }
 

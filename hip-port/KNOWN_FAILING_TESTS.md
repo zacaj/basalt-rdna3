@@ -325,3 +325,10 @@ The v1 `native_kernel` (and its device helpers) now compile and run on HIP: the 
 ## prefill_fused_refusal_test, prefill_hc_up_mix_q_test: enabled for the parts AMD can run
 
 Both were NVIDIA-only because they drive FP8/NVFP4/MXFP8 tensor-core paths gfx1100 does not have (they faulted on the unported marker). On HIP `prefill_hc_up_mix_q_test` now runs only its int8 half (`gr_up_mix_q`, via the int8 MMA emulation) and `prefill_fused_refusal_test` drives only the fused int8 path's stale-slot refusal; the FP8, NVFP4 and MXFP8 halves are skipped. Both pass.
+
+## DeepSeek (deepseek41) tests on HIP: 22 of 22 pass
+
+`build.sh` now builds qwen4exp + deepseek41 (the only models compiled or tested on HIP so far; qwen35, qwen35moe, hy4flash, inkling2, ernie55, gemma4, glm5next, mistral5 have never been built here). deepseek41 compiled without errors; the tests:
+- `ds41_router_parity`, `ds41_attn_index_parity`: only their "frozen hash" checks (the bits of the CUDA kernels they replaced) failed; skipped on HIP, every reference-based check passes.
+- `ds41_attn_out_parity`: the grouped `wo_a` kernel (`attn_out_grouped.cu`) was not bitwise the native mmvq for Q5_K/Q6_K. Same FP-contraction class as before: the file is now `BASALT_FP_NOCONTRACT` with explicit accumulation (`F::acc`: `__fadd_rn` for Q5_K/Q6_K, one explicit fma for Q8_0, as `native_small_q80_kernel` does). The MXFP8 cases (type 46) are skipped on HIP: `mx_mmvq_grouped_kernel` has no AMD body (its tensor-core body is `__CUDA_ARCH__ >= 800` only), so a real MXFP8 `wo_a` does not run on AMD yet.
+- Missed raw `__trap();` calls (my earlier conversion matched only `__builtin_trap();`): the `#else` ones now use the faulting marker on HIP (`native_mmvq_mx.cu`, `expert_tile.cuh`, `expert_tma.cuh`, `sampler_greedy.cuh`, `nvfp4_grouped_mma.cuh`, `hc8_gr.cu`, `qsa_select_cluster.cuh`). The `#elif __CUDA_ARCH__` ones already had a HIP marker branch after them; `sampler_split.cuh`'s `k > kSelMax` is a genuine runtime assert and stays.
