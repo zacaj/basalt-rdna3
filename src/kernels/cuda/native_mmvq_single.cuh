@@ -382,8 +382,8 @@ __device__ __forceinline__ float iq4_xs_q8_dot(const IQ4XSBlock* __restrict__ w,
     const int ls = ((w->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0f) |
                    (((w->scales_h >> (iqs / 2)) & 0x03) << 4);
     sumi *= ls - 32;
-    const float d = __half2float(w->d) * __low2float(x[iqs / 4].ds);
-    return d * sumi;
+    const float d = __fmul_rn(__half2float(w->d), __low2float(x[iqs / 4].ds));
+    return __fmul_rn(d, float(sumi));
 }
 
 // IQ4_XS generic MMVQ: QK=256, QI=32, VDR=4,16 blocks per iteration.
@@ -406,7 +406,7 @@ __global__ void native_iq4_xs_mmvq_kernel(const IQ4XSBlock* __restrict__ w,
         for (int i = 0; i < ROWS; ++i) {
             if (row0 + i < n_out) {
                 const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
-                tmp[i] += iq4_xs_q8_dot(w + block, x + kby, kqs);
+                tmp[i] = __fadd_rn(tmp[i], iq4_xs_q8_dot(w + block, x + kby, kqs));
             }
         }
     }

@@ -249,8 +249,11 @@ struct IQ4XSTraits {
             sumi = DP4A(r.v[j].y, u1, sumi);
         }
         sumi *= r.ls - 32;
-        const float d = r.dw * __low2float(x[iqs / 4].ds);
-        return d * sumi;
+        const float d = __fmul_rn(r.dw, __low2float(x[iqs / 4].ds));
+        return __fmul_rn(d, float(sumi));
+    }
+    __device__ static float acc(float a, const W& r, const Q81Block* __restrict__ x, int iqs) {
+        return __fadd_rn(a, apply(r, x, iqs));
     }
 };
 // The four 32-element formats: `load` keeps the block pointer (their decode is a few integer ops) and `apply` is
@@ -277,6 +280,7 @@ bool g_multi_exact = true;   // the upstream layout is not the default
 
 template<typename F> struct HasAcc : std::false_type {};
 template<> struct HasAcc<SmallTraits<Q80Block, 8>> : std::true_type {};
+template<> struct HasAcc<IQ4XSTraits> : std::true_type {};
 template<typename F, int NCOLS, int NW, int ROWS>
 __device__ __forceinline__ void mmvq_multi_body(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
                                                 float* __restrict__ y, int n_in, int n_out, int bx) {

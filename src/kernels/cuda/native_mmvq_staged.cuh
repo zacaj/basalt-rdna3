@@ -113,7 +113,7 @@ __device__ __forceinline__ void q6_k_staged_rows(const Q6KBlock* __restrict__ w,
             for (int j = 0; j < NCOLS; ++j) {
                 float t = acc[j][0];
 #pragma unroll
-                for (int v = 1; v < 4; ++v) t += acc[j][v];
+                for (int v = 1; v < 4; ++v) t = __fadd_rn(t, acc[j][v]);   // the partial[] fold: no fusing a dot's multiply into it
                 t = warp_sum(t);
                 if (lane == 0) y[std::size_t(j) * n_out + row] = t;
             }
