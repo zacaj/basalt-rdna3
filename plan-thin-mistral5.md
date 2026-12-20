@@ -69,8 +69,61 @@ Stop and report after each.
 - 64 GB RAM. WSL is capped at 40 GB and normally runs `llama-server`; shut WSL down before large runs.
 - Mistral 5 keeps every routed expert in page-locked RAM: about 34 GiB for this GGUF, minus what fits on the card.
 - `C:` had 42 GB free on 2026-12-19: not enough for the GGUFs (about 45 GB) or the official pack. Pick another drive.
+- Phase 0 done 2026-12-20: Qwen4 UD-IQ3_XXS thin pack built (needs `--compat-bf16`, use `.venv/Scripts/python.exe`), `--verify` OK, serves and answers (pp 158 t/s, tg ~100 t/s on the 5060 Ti, short prompt).
 - GGUFs are on the desktop in `/var/mnt/3TB-D/models/`; copy them over. A thin pack stores their absolute paths.
 
 ## Out of scope
 
 Vision, peer GPUs, other Mistral 5 sizes.
+
+## Phase 1 findings (kernel survey, read-only)
+
+**Already there (no new kernel needed for decode experts):**
+- `native_expert_grouped` (src/kernels/cuda/iq_kernels.cu) has a gateless squared-ReLU path (`L.relu2_cap`,
+  `native_expert_gateless`). `GU_FMTS`/`D_FMTS` (iq_kernels_formats.cuh:98-99) list IQ3_XXS (18) and Q3_K (11) for
+  gate/up and down. Mistral 5 only needs the `39, 39` passed to `native_expert_layout` replaced by the pack's types.
+- The CPU pool does gateless too (`native_fmt_gateless`, native_expert.cpp:319, pool.cpp:401); IQ and K-quant row
+  kernels exist (`iq_avx2*`, `kq_avx2*`). Check they take type 18/11 in `native_scales_supported`.
+- Trunk: `native_mmvq_supported` accepts 11, 12, 13, 14, 18 (and 30 = BF16), so Q3_K/Q4_K/Q5_K/Q6_K projections
+  can use `native_mmvq(type, ...)`.
+- Prompt MMQ instances exist for iq3_xxs, q3_k, q4_k, q5_k, q6_k (src/prefill/mmq/instances).
+
+**Gaps (all in mistral5 code or its glue):**
+1. `pack.cpp`: expert type check rejects anything but MXFP4 (39); `ExpertLayer` already carries `gu_type`/`d_type`.
+   Layout: pack = one blob per expert [up | down]; the GGUF has separate up/down tensors -> thin pack gathers slices.
+2. `session_forward.cpp:283` and `experts.cpp:289` hard-code `native_expert_layout(39, 39, ...)`; `prompt.cpp:28,289` the same.
+3. Prompt experts (`prompt.cpp:470-510`, `expert_products`) use `mx::Product` with `w_mxfp4 = true` (W4A8 FP8 MMA,
+   src/prefill/moe_mxfp8.cu). No IQ3_XXS/Q3_K path there. Options: (a) dequantize each blob to MXFP8/FP16 into staging
+   (like qwen4exp's `iq_dequant_gu_f16`) then reuse the product; (b) route prompt chunks through `native_expert_grouped`
+   (slower, simplest first); (c) MMQ with relu2 epilogue (largest). Recommend (b) to get correct output, then (a)/(c).
+4. Trunk: `model.cpp:187` requires MXFP8 for projections (`kTypeMxfp8 = 46`), `session_forward.cpp:108` calls
+   `native_mxfp8_mmvq`; needs a per-tensor type and `native_mmvq(type,...)`. Concatenated projections (qkv etc.) become
+   source-range lists. `model.cpp:302` requires BF16 token_embd; GGUF has Q4_K -> `iq_embed_rows` (supports K types).
+   Output head Q6_K, indexer BF16 (already supported).
+5. `moe_ring.cu` / TierExperts: blob size per layer is no longer constant across layers (Q3_K 12 layers vs IQ3_XXS 16);
+   `native_expert_stride` and the tier table need per-layer blob size (pack.hpp already stores `blob_bytes` per layer).
+6. `kernels_parity.cpp` and `model.cpp:376` (experts.layout check) assume MXFP4 sizes.
+7. Reference (Phase 2): no IQ3_XXS dequantizer in tools/dequant.hpp; `iq_kernels` has the device code to port.
+
+**Not checked yet:** `native_scales_supported(18/11)` on the CPU side; whether gateless grouped decode is exercised
+for K-types by an existing parity test; MTP block (BF16 + MXFP4 experts) should keep working unchanged.
+
+## Phase 2 result (reference) - 2026-12-20
+
+`tools/mistral5_reference.py --gguf NEMO.gguf --prompt "..." --generate N` runs the existing torch float forward on the GGUF's
+own quants (new: `tools/mistral5_gguf_weights.py`, check: `tools/mistral5_gguf_check.py`). No new dequantizer was needed:
+`tools/ggufq.py` already has IQ3_XXS/Q3_K/Q4_K/Q5_K/Q6_K. Needs torch (CPU wheel; the repo `.venv` has none).
+
+Verified against the official MXFP4 pack, tensor by tensor (every mapped tensor same shape; norms, router, indexer, ports,
+conv exact; matrices 0.03-0.16 relative = quantization; experts 0.19-0.24). Greedy on `[INST]What is the capital of France?
+Answer in one sentence.[/INST]` gives `[THINK]I need respond to user: "What is the capital of France? Answer` (16 tokens, 15 min on CPU).
+
+**Facts the thin-pack format (Phase 3) must handle** (all found by comparing numbers, not shapes):
+1. GGUF block = one mixer (40 blocks); pack layer pattern is rebuilt from tensors (ssm_a -> M else *, ffn_down_exps -> E, ffn_up -> -).
+2. Householder steps are ordered `[step, head, dim]` in the GGUF and `[head, step, dim]` in the pack: attn_k rows, attn_v rows,
+   ssm_beta rows, and the k/v channels of ssm_conv1d. A plain source-range concatenation is wrong for these; they need a row permutation.
+3. Ports are stored activated: read = sigmoid(logit), write = 2 sigmoid(logit), hc_*_mix diagonal = 1 - 0.1 sigmoid(-retain_logit);
+   hc_head_read = sigmoid(readout). The engine reads logits (or must take the activated form).
+4. ssm_a = -exp(A_log). 5. indexer.proj has 4 rows; the pack pads indexer weights to 16 rows. 6. max_forget 0.1, activation_clamp 16
+   and the Householder count (rows of attn_k / (heads * 128) = 3) are not in the GGUF metadata.
+7. ssm_alpha / ssm_beta are BF16 here (the Qwen GGUF stored the like as Q8_0 and needed --compat-bf16).

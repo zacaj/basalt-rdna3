@@ -495,7 +495,9 @@ def greedy(ref: Reference, prompt, n, embeds=None, logits_out=None, margins=None
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--pack", required=True)
+    ap.add_argument("--pack", help="a .basalt pack (not needed with --gguf)")
+    ap.add_argument("--gguf", help="a NemoChonk GGUF: its own quants dequantized (tools/mistral5_gguf_weights.py)")
+    ap.add_argument("--prompt", help="text instead of --tokens (--gguf: its tokenizer; BOS added)")
     ap.add_argument("--checkpoint", help="the release directory: dense weights from it instead of the pack")
     ap.add_argument("--tokens", help="comma-separated prompt ids")
     ap.add_argument("--cases", help="JSON list of {name, ids} prompts")
@@ -511,7 +513,15 @@ def main():
     if a.threads:
         torch.set_num_threads(a.threads)
     torch.set_grad_enabled(False)
-    w = CheckpointWeights(a.checkpoint, a.pack) if a.checkpoint else PackWeights(a.pack)
+    tok = None
+    if a.gguf:
+        from mistral5_gguf_weights import GgufWeights, GgufTokenizer
+        w = GgufWeights(a.gguf)
+        tok = GgufTokenizer(w.g)
+    elif a.checkpoint:
+        w = CheckpointWeights(a.checkpoint, a.pack)
+    else:
+        w = PackWeights(a.pack)
     ref = Reference(w, fp8_kv=not a.bf16_kv)
     if a.image:
         e = ref.vision(torch.from_numpy(np.load(a.image)).float())
@@ -529,12 +539,16 @@ def main():
             if a.out:
                 pathlib.Path(a.out).write_text(json.dumps(res))
         return
-    ids = [int(x) for x in a.tokens.split(",")]
+    ids = tok.encode(a.prompt) if a.prompt else [int(x) for x in a.tokens.split(",")]
+    if a.prompt:
+        print("prompt ids", ids, flush=True)
     if a.dump:
         ref.dump = {}
     if a.generate:
         out = greedy(ref, ids, a.generate, logits_out=a.logits_out)
         print(",".join(map(str, out)))
+        if tok:
+            print("text:", repr(tok.decode(out)))
         if a.out:
             pathlib.Path(a.out).write_text(json.dumps(out))
     else:
