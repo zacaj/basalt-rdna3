@@ -7,6 +7,7 @@
 
 #include "iq_kernels_vecdot.cuh"
 
+#include "basalt/kernels/fp_contract.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/mxfp4_scale.hpp"
@@ -108,6 +109,7 @@ __device__ __forceinline__ float warp_sum(float v) {
 // One row against one q8_1 activation, the whole warp: call k = (block, part) is lane-strided.
 template<int TY>
 __device__ __forceinline__ float row_dot(const uint8_t* row, const block_q8_1* x, int nb, int lane) {
+    BASALT_FP_CONTRACT   // the new kernels accumulate with an explicit fma (split_acc): this one has to fuse the same way
     using F = Fmt<TY>;
     float s = 0.0f;
     for (int k = lane; k < nb * F::ipb; k += 32) {

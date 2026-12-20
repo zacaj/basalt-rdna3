@@ -3,6 +3,7 @@
 #pragma once
 
 #include "basalt/kernels/dp4a.hpp"
+#include "basalt/kernels/fp_contract.hpp"
 #include "basalt/kernels/mxfp4_scale.hpp"
 #include "basalt/kernels/packed_byte.hpp"
 #include "basalt/log.hpp"
@@ -100,6 +101,7 @@ __device__ __forceinline__ int2 mx4_signed_pair(uint32_t word) {
 // ---------------------------------------------------------------- the dot products (vecdotq.cuh)
 __device__ __forceinline__ float vec_dot_q2_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                    const int& kbx, const int& iqs) {
+    BASALT_FP_CONTRACT  // old per-column path must fuse d*sumi into the accumulate like split_acc
     const block_q2_0* bq2_0 = (const block_q2_0*) vbq + kbx;
     const float d2 = bq2_0->d;
     const int16_t* qs = (const int16_t*) bq2_0->qs + iqs * 4;
@@ -123,6 +125,7 @@ __device__ __forceinline__ float vec_dot_q2_0_q8_1(const void* __restrict__ vbq,
 
 __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                       const int& kbx, const int& iqs) {
+    BASALT_FP_CONTRACT  // old per-column path must fuse d*sumi into the accumulate like split_acc
     const block_iq2_xxs* bq2 = (const block_iq2_xxs*) vbq + kbx;
     const int q2 = get_int_b2(bq2->qs, iqs);
     const uint32_t aux32 = get_int_b2(bq2->qs, iqs + 1);
@@ -148,6 +151,7 @@ __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(const void* __restrict__ v
 
 __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                      const int& kbx, const int& iqs) {
+    BASALT_FP_CONTRACT  // old per-column path must fuse d*sumi into the accumulate like split_acc
     const block_iq2_xs* bq2 = (const block_iq2_xs*) vbq + kbx;
     const int2 q2_packed = make_int2(get_int_b2(bq2->qs, iqs + 0), get_int_b2(bq2->qs, iqs + 1));
     const int ls0 = bq2->scales[iqs / 2] & 0x0F;
@@ -179,6 +183,7 @@ __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(const void* __restrict__ vb
 
 __device__ __forceinline__ float vec_dot_iq2_s_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                     const int& kbx, const int& iqs) {
+    BASALT_FP_CONTRACT  // old per-column path must fuse d*sumi into the accumulate like split_acc
     const block_iq2_s* bq2 = (const block_iq2_s*) vbq + kbx;
     const int qs_packed = get_int_b2(bq2->qs, iqs / 2);
     const int qh = bq2->qh[iqs / 2];
@@ -211,6 +216,7 @@ __device__ __forceinline__ float vec_dot_iq2_s_q8_1(const void* __restrict__ vbq
 
 __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                       const int& kbx, const int& iqs) {
+    BASALT_FP_CONTRACT  // old per-column path must fuse d*sumi into the accumulate like split_acc
     const block_iq3_xxs* bq3 = (const block_iq3_xxs*) vbq + kbx;
     const int2 q3_packed = make_int2(get_int_b2(bq3->qs, iqs), get_int_b2(bq3->qs, iqs + 1));
     const uint32_t aux32 = get_int_b2(bq3->qs, QK_K / 16 + iqs / 2);
@@ -236,6 +242,7 @@ __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(const void* __restrict__ v
 
 __device__ __forceinline__ float vec_dot_iq3_s_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                     const int& kbx, const int& iqs) {
+    BASALT_FP_CONTRACT  // old per-column path must fuse d*sumi into the accumulate like split_acc
     const block_iq3_s* bq3 = (const block_iq3_s*) vbq + kbx;
     const int2 qs_packed = make_int2(get_int_b2(bq3->qs, iqs + 0), get_int_b2(bq3->qs, iqs + 1));
     const int qh = bq3->qh[iqs / 2];
@@ -319,6 +326,7 @@ __device__ __forceinline__ float vec_dot_iq1_s_q8_1(const void* __restrict__ vbq
 
 __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                      const int& kbx, const int& iqs) {
+    BASALT_FP_CONTRACT  // old per-column path must fuse d*sumi into the accumulate like split_acc
     const block_iq4_nl* bq4 = (const block_iq4_nl*) vbq + kbx;
     const int* q8 = (const int*) bq8_1->qs + iqs;
     int sumi = 0;
@@ -357,6 +365,7 @@ __device__ __forceinline__ float vec_dot_mxfp4_q8_1(const void* __restrict__ vbq
 // file keeps one layer's routed gate/up experts in this format.
 __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                      const int& kbx, const int& iqs) {
+    BASALT_FP_CONTRACT  // old per-column path must fuse d*sumi into the accumulate like split_acc
     const block_iq4_xs* bq4 = (const block_iq4_xs*) vbq + kbx;
     int sumi = 0;
 #pragma unroll

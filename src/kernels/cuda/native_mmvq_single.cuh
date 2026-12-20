@@ -31,6 +31,7 @@
 #include "native_mmvq_common.cuh"
 
 #include "basalt/kernels/dp4a.hpp"
+#include "basalt/kernels/fp_contract.hpp"
 #include "basalt/kernels/packed_byte.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
