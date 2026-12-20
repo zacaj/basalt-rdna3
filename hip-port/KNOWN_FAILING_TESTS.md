@@ -311,3 +311,7 @@ The "two steps" reference is `Gemm::bf16_w`, which is hipBLAS on AMD; its accumu
 ## MXFP4 mmq: fixed (supersedes the MXFP4 notes above)
 
 Not an E8M0 scale bug: the HIP/WMMA branch of the MMQ function table (`mmq.cuh`, the `#if` branch before the `mma.sync` one) had cases for IQ4_NL and NVFP4 but none for MXFP4, so `default:` returned null load/dot/write-back functions and the kernel wrote nothing (the NaN was the test's sentinel). Added the MXFP4 case; `prefill_mmq_tiles_test` (mxfp4 rows no longer skipped) and `prefill_mmq_mxfp4_test` (re-enabled) pass. Only `exl3_gpu_parity` remains `known_failing`.
+
+## exl3_gpu_parity: fixed
+
+(1) `exl3_dequant.cuh`'s tile is 128 x 129 floats = 66,048 B, over gfx11's 65,536 B of LDS, so the launch failed ("invalid argument", the test exited); on HIP the padding column is dropped (`kDqRow = kHad`). (2) The shim had only the signed `__dp4a(int,int,int)`; EXL3's `mul1` codebook calls the unsigned overload, so bytes >= 128 were read as negative and every non-PAIR1 EXL3 product was garbage (rel error 30-1000). Added the unsigned overload to the shim. Full suite after the change: 301 of 301 pass. No test is `known_failing` any more.

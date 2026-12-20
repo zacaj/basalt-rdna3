@@ -331,6 +331,4 @@ ssm state 128 / group 16 / time_step_rank 48.
 ## Formats not working yet / never tested on AMD
 
 - [x] MXFP4 mmq: fixed. The HIP/WMMA branch of the MMQ function table in `src/prefill/mmq/mmq.cuh` had no MXFP4 case (null load/dot/write-back functions, so the kernel wrote nothing).  `prefill_mmq_tiles_test` and `prefill_mmq_mxfp4_test` pass.  The MXFP4 decode and expert kernels are covered by `iq_multi_parity` and `native_expert_parity_mxfp4` (synthetic weights, passing); not yet run on AMD: a real MXFP4 model end to end.
-- [ ] EXL3: nothing about EXL3 has been tested on the AMD port.  `exl3_gpu_parity` fails (its grouped GPU product is far off the double reference, rel ~35,
-  with bit-exact pair/width checks passing) and is registered DISABLED, label `known_failing`.  Needs its own pass: load a real EXL3 model, then decide
-  whether the grouped kernels need a port or only a fix.
+- [x] EXL3 grouped decode and fp16 dequantizer: fixed (`exl3_gpu_parity` passes at every bitrate). Two causes: the shim only had the signed `__dp4a` (the mul1 codebook needs the unsigned overload) and the dequantizer's 128 x 129 float LDS tile (66 KiB) exceeds gfx11's 64 KiB (the padding column is dropped on HIP).  Still untested: a real EXL3 model end to end.

@@ -22,7 +22,11 @@ namespace {
 // banks.  Four passes, each with every thread busy: the 64 trellis tiles decoded with the inputs' stage of 1; the
 // inputs' stages 2 to 16; the inputs' stages 32 and 64 with the outputs' stages 1 to 4; the outputs' stages 8 to 32
 // with 64, whose pairing of rows r and r + 64, the scales and fp16(suh * svh * value / 128) finish in registers.
+#if defined(__HIP_PLATFORM_AMD__)
+constexpr int kDqRow = kHad;   // RDNA3's 64 KiB of LDS a block holds exactly 128 x 128 floats: no padding column (bank conflicts, but it launches)
+#else
 constexpr int kDqRow = kHad + 1;
+#endif
 constexpr int kDqHalf = kHad / 2;   // outputs a half
 constexpr int kDqT = 512;           // threads a block
 constexpr size_t kDqSmem = (size_t) kHad * kDqRow * sizeof(float);   // the tile's rows
