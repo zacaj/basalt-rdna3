@@ -24,20 +24,21 @@ struct Split {
     int64_t len;
     int chunks;
 };
-__host__ __device__ __forceinline__ int64_t chunk_len(int64_t n) {
+// `min_chunk` (Attn::chunk_min, a multiple of 16): a prompt window's rows take long chunks, a decode window's the shortest.
+__host__ __device__ __forceinline__ int64_t chunk_len(int64_t n, int min_chunk = kMinChunk) {
     const int64_t len = (n + kMaxChunks - 1) / kMaxChunks;
-    return len < kMinChunk ? kMinChunk : (len + 31) / 32 * 32;
+    return len < min_chunk ? min_chunk : (len + 31) / 32 * 32;
 }
 // The most chunks any row of at most n keys splits into (a launch's grid; chunk_len is not monotonic in n).
-inline int64_t chunk_bound(int64_t n) {
-    const int64_t b = (n + kMinChunk - 1) / kMinChunk;
+inline int64_t chunk_bound(int64_t n, int min_chunk = kMinChunk) {
+    const int64_t b = (n + min_chunk - 1) / min_chunk;
     return b < kMaxChunks ? b : kMaxChunks;
 }
-__device__ __forceinline__ Split split_of(int pos, int window) {
+__device__ __forceinline__ Split split_of(int pos, int window, int min_chunk = kMinChunk) {
     Split s;
     s.lo = window > 0 && pos - window + 1 > 0 ? pos - window + 1 : 0;
     s.n = pos - s.lo + 1;
-    s.len = chunk_len(s.n);
+    s.len = chunk_len(s.n, min_chunk);
     s.chunks = (int) ((s.n + s.len - 1) / s.len);
     return s;
 }

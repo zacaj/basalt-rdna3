@@ -123,8 +123,8 @@ public:
     const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
     uint64_t weight_bytes() const { return weight_bytes_; }   ///< the card's weight bytes (the load log's figure)
     int verify_rows() const { return museglimmer::verify_rows(pack_, flags_, cut_.split()); }
-    /// A Q4_K pack's windows are kBatchRows wide (its prompt pieces run as windows of that size, through the prompt GEMM).
-    int window_rows() const { return geo().q4k ? kBatchRows : std::max(verify_rows(), museglimmer::window_rows(sessions())); }
+    /// A Q4_K pack's windows are kQ4Rows wide (its prompt pieces run as windows of that size, through the prompt GEMM).
+    int window_rows() const { return geo().q4k ? kQ4Rows : std::max(verify_rows(), museglimmer::window_rows(sessions())); }
     /// [split] Where the layers run (split.hpp): one card unless gpu-mode split.
     const CardCut& cut() const { return cut_; }
     int card_of(int l) const { return cut_.card_of(l); }

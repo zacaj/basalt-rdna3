@@ -36,7 +36,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
         s.act_h = a(wg::act_bytes(g.n_ff));
     }
     s.attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, g.hd));   // (attn_rows' groups)
-    s.hraw = head ? f(R * g.vocab_rows()) : nullptr;
+    s.hraw = head ? f((g.q4k ? std::min<int64_t>(R, kRows) : R) * g.vocab_rows()) : nullptr;   // (a Q4_K pack's head runs over a decode window's rows)
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
     s.io = (int32_t*) a(2 * R * 4);
     s.tree = (int32_t*) a((size_t) kRows * (kTreeSlots + 1) * 4);
@@ -86,7 +86,7 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     };
     {
         Shared s;
-        lay_shared(s, g, g.q4k ? kBatchRows : std::max(rows, window_rows(sessions)), sessions > 1, count, true, use_draft, pack.has_stq, pack.mx8);
+        lay_shared(s, g, g.q4k ? kQ4Rows : std::max(rows, window_rows(sessions)), sessions > 1, count, true, use_draft, pack.has_stq, pack.mx8);
         if (sessions > 1) lay_shared(s, g, kRows, false, count, true, use_draft, pack.has_stq, pack.mx8);   // the side scratch
     }
     sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq, kv != KvType::F16 ? context : 0, pack.mx8));
@@ -105,7 +105,7 @@ uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool ha
         return mark;
     };
     Shared s;
-    lay_shared(s, g, g.q4k ? kBatchRows : window_rows(sessions), false, count, false, false, has_stq, mx8);
+    lay_shared(s, g, g.q4k ? kQ4Rows : window_rows(sessions), false, count, false, false, has_stq, mx8);
     return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, drafter && g.draft.layers > 0, has_stq, 0, mx8));
 }
 
@@ -204,7 +204,7 @@ bool Session::init(std::string& err) {
     if (ds_ && ok) {   // the rings in the fixed region (new pages come cleared); the drafts' and the commits' pinned staging
         pool_draft_rings(g_, m_.verify_rows(), fixed, ds_->dk, ds_->dv);
         for (auto [p, n] : {std::pair<void**, size_t>{(void**) &ds_->ids_h, kRows * 4}, {(void**) &ds_->conf_h, kRows * 4},
-                            {(void**) &ds_->tok_h, kRows * 4}, {(void**) &ds_->pos_h, kRows * 12}, {(void**) &ds_->cpos_h, kBatchRows * 12},
+                            {(void**) &ds_->tok_h, kRows * 4}, {(void**) &ds_->pos_h, kRows * 12}, {(void**) &ds_->cpos_h, kQ4Rows * 12},
                             {(void**) &ds_->tree_h, sizeof(bk::DraftTree)}}) {
             if (ok && cudaMallocHost(p, n) != cudaSuccess) ok = false;
             else if (ok) pinned_.push_back(*p);
@@ -218,7 +218,7 @@ bool Session::init(std::string& err) {
     });
     if (ok && cudaMallocHost((void**) &pick_h_, 4 * kBatchRows) != cudaSuccess) ok = false;
     else if (ok) pinned_.push_back(pick_h_);
-    if (ok && cudaMallocHost((void**) &io_h_, (size_t) kStage * 2 * kBatchRows * 4) != cudaSuccess) ok = false;
+    if (ok && cudaMallocHost((void**) &io_h_, (size_t) kStage * 2 * kQ4Rows * 4) != cudaSuccess) ok = false;
     else if (ok) pinned_.push_back(io_h_);
     if (ok && ds_ && cudaMallocHost((void**) &tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4) != cudaSuccess) ok = false;
     else if (ok && ds_) pinned_.push_back(tree_h_);

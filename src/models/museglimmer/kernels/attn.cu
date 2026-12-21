@@ -199,7 +199,7 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     constexpr int hd = kHeadDim;
     const int r = blockIdx.x / sh.n_head, head = blockIdx.x % sh.n_head, d = threadIdx.x, lane = d & 31;
     if (r >= rows) return;
-    const Split sp = split_of(a.pos[r], sh.window);
+    const Split sp = split_of(a.pos[r], sh.window, a.chunk_min);
     const size_t at = ((size_t) r * sh.n_head + head) * kMaxChunks;
     const float* part = a.scratch + at * hd;
     const float* ml = a.scratch + part_ml(rows, sh.n_head) + 2 * at;

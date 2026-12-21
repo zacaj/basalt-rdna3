@@ -36,6 +36,8 @@ struct MmaArgs {
     KvType kv_type = KvType::F16;
     float* out = nullptr;
     const int32_t* tree = nullptr;   // decode: the rows' key tables (kernels.hpp kTreeSlots), or null
+    int chunk_min = 16;              // Attn::chunk_min
+    bool lo_q = true;                // Attn::lo_q
 };
 
 void check(const char* what) {
@@ -161,7 +163,7 @@ __global__ void __launch_bounds__((Cfg<RG, kKeys>::kThreads), 1) attn_mma_kernel
     const int h = blockIdx.y % sh.n_kv, ch = blockIdx.x;
     int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1;
     for (int j = 0; j < RG && r0 + j < rows; ++j) {
-        const Split sp = split_of(a.pos[r0 + j], W);
+        const Split sp = split_of(a.pos[r0 + j], W, a.chunk_min);
         const int64_t start = ch * sp.len;
         if (start >= sp.n) continue;
         const int lo = (int) (sp.lo + start), hi = (int) (sp.lo + min(start + sp.len, sp.n) - 1);
@@ -328,8 +330,10 @@ __global__ void __launch_bounds__((Cfg<RG, kKeys>::kThreads), 1) attn_mma_kernel
                 }
                 mma16816(s[2 * kb], qf[ks], b0, b1);
                 mma16816(s[2 * kb + 1], qf[ks], b2, b3);
-                mma16816(s[2 * kb], ql[ks], b0, b1);
-                mma16816(s[2 * kb + 1], ql[ks], b2, b3);
+                if (a.lo_q) {   // the queries' rounding remainder (a prompt window's rows skip it)
+                    mma16816(s[2 * kb], ql[ks], b0, b1);
+                    mma16816(s[2 * kb + 1], ql[ks], b2, b3);
+                }
             }
     };
     const auto soft_pv = [&](int tile, const float (&s)[kKeys / 8][4], const __half* Vt) {
@@ -482,12 +486,12 @@ void check_shape(const LayerShape& sh) {
 void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     check_shape(d.sh);
     MmaArgs a;
-    a.q = d.q, a.pos = d.pos, a.sh = d.sh, a.kv = d.kv, a.kv_type = d.kv_type, a.tree = d.tree;
+    a.q = d.q, a.pos = d.pos, a.sh = d.sh, a.kv = d.kv, a.kv_type = d.kv_type, a.tree = d.tree, a.chunk_min = d.chunk_min, a.lo_q = d.lo_q;
     a.out = d.scratch;
     const int64_t keys = d.sh.window > 0 && d.max_keys > d.sh.window ? d.sh.window : d.max_keys;
     // a window's rows share their tiles: kDecRows rows of one segment a block (a tree's rows each read their own keys)
     const int rg = rows > 1 && !d.tree && d.kv.at.n == 0 ? kDecRows : 1;
-    const dim3 grid((unsigned) chunk_bound(keys), (unsigned) ((rows + rg - 1) / rg * d.sh.n_kv));
+    const dim3 grid((unsigned) chunk_bound(keys, d.chunk_min), (unsigned) ((rows + rg - 1) / rg * d.sh.n_kv));
     if (rg > 1) launch<kDecRows>(a, rows, grid, st);
     else launch<1>(a, rows, grid, st);
     check("attn_chunks");

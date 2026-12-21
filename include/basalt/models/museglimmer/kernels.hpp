@@ -17,6 +17,7 @@
 namespace basalt::models::museglimmer {
 
 constexpr int kRows = 16;          ///< rows of a decode window (one conversation's or a batch's): the products' columns
+constexpr int kQ4Rows = 128;       ///< the window of a Q4_K pack (its prompt pieces run as windows of this many rows)
 constexpr int kBatchRows = 64;     ///< the widest batch window
 /// Rows of the batch windows of `sessions` sessions (model::batch_window_rows).
 constexpr int window_rows(int sessions) { return model::batch_window_rows(sessions, kRows, kBatchRows); }
@@ -158,6 +159,8 @@ struct Attn {
     float* stq_inv = nullptr;            ///< StqDecodeScratch::act_inv (stride stq_T rows)
     int stq_r0 = 0;                      ///< first row index inside stq_T (for attn_rows chunking)
     int stq_T = 0;                       ///< total rows T of the enclosing decode window
+    int chunk_min = 16;                  ///< keys a split chunk holds at least (a multiple of 16): long for a prompt window's rows
+    bool lo_q = true;                    ///< the scores take the queries as two fp16 terms (false: one, half the score products)
 };
 /// A tree window's kept path into place: in every layer's caches (`n` layers, k and v), the cell of position w0 + path[k]
 /// copied to the cell of w0 + k for k = 1 .. len - 1 in order (path[k] >= k and rising, so no source is overwritten

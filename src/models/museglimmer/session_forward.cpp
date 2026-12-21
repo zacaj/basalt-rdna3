@@ -15,7 +15,7 @@ void Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t
     const int slot = (int) (stage_n_++ % kStage);
     core::window_sync::host_sync(stage_ev_[slot]);
     const int R = x_->R;
-    int32_t* io = io_h_ + (size_t) slot * 2 * kBatchRows;
+    int32_t* io = io_h_ + (size_t) slot * 2 * kQ4Rows;
     for (int i = 0; i < rows; ++i) {
         io[i] = tokens[i];
         io[R + i] = positions ? positions[i] : (int32_t) (pos0 + i);
