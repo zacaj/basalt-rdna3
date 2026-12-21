@@ -362,8 +362,9 @@ native_q45k_mma_wide_kernel(const std::conditional_t<IsQ5K, WideQ5KBlock, WideQ4
 typedef int WmmaV4 __attribute__((ext_vector_type(4)));
 typedef int WmmaV8 __attribute__((ext_vector_type(8)));
 
-// One block of this lane's row, loaded whole (8 x 16 B of qs, the 12 scale bytes, dm) before any of it is used and one block
-// ahead of the math, so the row's lines are fetched in one burst instead of being re-fetched between the sub-blocks.
+// One block of this lane's row, loaded whole (8 x 16 B of qs, the 12 scale bytes, dm) before any of it is used, so the row's
+// lines are fetched in one burst instead of being re-fetched between the sub-blocks. (A second block loaded one iteration ahead
+// measured no faster and cost 36 VGPRs; column tiles sharing one unpacked block per CTA spilled and were no faster.)
 struct Q4kRowBlock {
     int4 q[8];
     uint32_t sc[3];
@@ -393,10 +394,9 @@ native_q4k_wmma_kernel(const WideQ4KBlock* __restrict__ w, const WideQ81Block* _
 #pragma unroll
     for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
     pdl_wait();
-    Q4kRowBlock cur, nxt;
-    if (wp < nb) q4k_row_load(cur, wr + wp);
+    Q4kRowBlock cur;
     for (int kb = wp; kb < nb; kb += 4) {
-        if (kb + 4 < nb) q4k_row_load(nxt, wr + kb + 4);
+        q4k_row_load(cur, wr + kb);
         const float2 dm = __half22float2(cur.dm);
         const uint8_t* scb = reinterpret_cast<const uint8_t*>(cur.sc);
 #pragma unroll
@@ -436,7 +436,6 @@ native_q4k_wmma_kernel(const WideQ4KBlock* __restrict__ w, const WideQ81Block* _
                 }
             }
         }
-        cur = nxt;
     }
     if (wp > 0) {
 #pragma unroll
