@@ -297,7 +297,11 @@ bool MuseGlimmerModel::mx8_mat(const std::string& name, int64_t rows, int64_t K,
     return true;
 }
 
-bool MuseGlimmerModel::q4_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Q4Mat& m, std::string& err) {
+// head_dim > 0: the matrix is a query or key projection of a GGUF whose rope pairs adjacent dims (llama.cpp's NORM rope: a head's
+// row 2i holds dim i of the checkpoint's layout and row 2i + 1 holds dim i + head_dim / 2), and the engine's rotation pairs
+// i with i + head_dim / 2: each head's rows are put back in the checkpoint's order as they are read (a row is whole blocks).
+bool MuseGlimmerModel::q4_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Q4Mat& m, std::string& err,
+                              int head_dim) {
     const TensorRef* t = pack_.find(name + ".weight");
     const uint64_t want = (uint64_t) rows * (uint64_t) (K / 256) * 144;
     if (!t || t->type != kTypeQ4K || K % 256 || t->bytes != want || t->shape.size() != 2 || (int64_t) t->shape[0] != K ||
@@ -310,13 +314,32 @@ bool MuseGlimmerModel::q4_mat(const std::string& name, int64_t rows, int64_t K, 
         err = "out of device memory loading " + name;
         return false;
     }
-    core::LoadItem it;
-    it.file = file;
-    it.off = t->offset;
-    it.bytes = t->bytes;
-    it.dev = p;
-    it.device = load_dev_;
-    reads.add(it);
+    if (head_dim > 0) {
+        const uint64_t row_bytes = (uint64_t) (K / 256) * 144;
+        std::vector<uint8_t> raw(t->bytes), perm(t->bytes);
+        if (!platform::pread_all(fd_, raw.data(), t->bytes, t->offset)) {
+            err = "cannot read " + name;
+            return false;
+        }
+        const int64_t half = head_dim / 2;
+        for (int64_t r = 0; r < rows; ++r) {
+            const int64_t h = r / head_dim, j = r % head_dim;
+            const int64_t src = h * head_dim + (j < half ? 2 * j : 2 * (j - half) + 1);
+            std::memcpy(perm.data() + (uint64_t) r * row_bytes, raw.data() + (uint64_t) src * row_bytes, row_bytes);
+        }
+        if (core::device_copy(p, perm.data(), perm.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "out of device memory loading " + name;
+            return false;
+        }
+    } else {
+        core::LoadItem it;
+        it.file = file;
+        it.off = t->offset;
+        it.bytes = t->bytes;
+        it.dev = p;
+        it.device = load_dev_;
+        reads.add(it);
+    }
     m.w = static_cast<uint8_t*>(p);
     m.rows = rows;
     m.K = K;
@@ -486,7 +509,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             w.rope = w.sh.window > 0 ? rope_swa_[(size_t) card_of(l)] : rope_full_;
             const uint64_t before = weight_bytes_;
             if (g.q4k) {
-                if (!q4_mat(b + "attn_q", qd, E, layer_reads, layer_file, w.q4_q, err) || !q4_mat(b + "attn_k", kd, E, layer_reads, layer_file, w.q4_k, err) ||
+                if (!q4_mat(b + "attn_q", qd, E, layer_reads, layer_file, w.q4_q, err, g.hd) || !q4_mat(b + "attn_k", kd, E, layer_reads, layer_file, w.q4_k, err, g.hd) ||
                     !q4_mat(b + "attn_v", kd, E, layer_reads, layer_file, w.q4_v, err) || !q4_mat(b + "attn_gate", qd, E, layer_reads, layer_file, w.q4_g, err) ||
                     !q4_mat(b + "attn_output", E, qd, layer_reads, layer_file, w.q4_o, err) || !q4_mat(b + "ffn_gate", g.n_ff, E, layer_reads, layer_file, w.q4_gate, err) ||
                     !q4_mat(b + "ffn_up", g.n_ff, E, layer_reads, layer_file, w.q4_up, err) || !q4_mat(b + "ffn_down", E, g.n_ff, layer_reads, layer_file, w.q4_down, err))

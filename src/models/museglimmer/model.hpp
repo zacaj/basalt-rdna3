@@ -142,7 +142,7 @@ public:
 private:
     float* norm(const std::string& name, bool centered, std::string& err);
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
-    bool q4_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Q4Mat& m, std::string& err);
+    bool q4_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Q4Mat& m, std::string& err, int head_dim = 0);
     bool proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& nv, StqMat& stq, std::string& err);
     bool mx8_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);

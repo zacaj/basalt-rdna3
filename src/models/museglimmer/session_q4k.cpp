@@ -5,6 +5,7 @@
 
 #include "basalt/kernels/native_mmvq.hpp"
 
+
 namespace basalt::models::museglimmer {
 
 namespace {
