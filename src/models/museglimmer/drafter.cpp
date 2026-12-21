@@ -14,7 +14,13 @@ namespace {
 
 // A tap's rows (bf16 in `act`) through its block of the feature projection, added into `dacc` (tap 0 writes it).
 void tap_into(const DraftWeights& w, int j, const float* x, int rows, int E, void* act, float* dacc, float* tmp,
-              const wg::Workspace& ws, cudaStream_t s) {
+              const wg::Workspace& ws, cudaStream_t s, bool q4k) {
+    if (q4k) {   // a Q4_K pack: the rows as q8_1, the tap's block of fc by the native MMVQ
+        bk::native_quantize_q8_1(x, act, E, rows, s);
+        bk::native_mmvq(12, w.fc4[j].w, act, j == 0 ? dacc : tmp, E, E, rows, s);
+        if (j > 0) bk::add_scaled(dacc, tmp, nullptr, (int64_t) rows * E, s);
+        return;
+    }
     wg::pack(x, E, E, rows, act, s);
     wg::Call c;
     c.fmt = wg::Format::Nvfp4;
@@ -26,9 +32,14 @@ void tap_into(const DraftWeights& w, int j, const float* x, int rows, int E, voi
 
 // The context of n rows (dacc: their projected taps) into the session's rings at pos ..
 void commit_rows(const DraftWeights& w, const Geometry& g, DraftState& ds, const float* dacc, int n, int64_t pos, void* act, float* k,
-                 float* v, const int32_t* cpos, const wg::Workspace& ws, cudaStream_t s) {
+                 float* v, const int32_t* cpos, const wg::Workspace& ws, cudaStream_t s, float* tmp32) {
     DraftOps ops{w, g, act, nullptr, ws, s};
-    wg::norm_pack(dacc, w.hidden_norm, w.g.eps, g.n_embd, n, act, nullptr, s);
+    if (g.q4k) {
+        rms_norm_rows(dacc, w.hidden_norm, w.g.eps, n, g.n_embd, tmp32, s);
+        bk::native_quantize_q8_1(tmp32, act, g.n_embd, n, s);
+    } else {
+        wg::norm_pack(dacc, w.hidden_norm, w.g.eps, g.n_embd, n, act, nullptr, s);
+    }
     spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), act, k, v, cpos, n, ds.dk.data(), ds.dv.data(), pos, ds.cells, s);
     note_commit(ds, pos, n);
 }
@@ -38,7 +49,7 @@ void commit_rows(const DraftWeights& w, const Geometry& g, DraftState& ds, const
 void Session::drafter_tap(int j, const float* x, int rows) {
     if (!m_.has_drafter() || (view_ && no_context(*view_))) return;
     DraftScratch& d = x_->draft;
-    tap_into(m_.drafter(), j, x, rows, g_.n_embd, d.dact, d.dacc, d.dtmp, x_->ws, stream_);
+    tap_into(m_.drafter(), j, x, rows, g_.n_embd, d.dact, d.dacc, d.dtmp, x_->ws, stream_, g_.q4k);
 }
 
 // The later card runs no projection in the split. Its activation holds the last tap and its matrix holds the rest.
@@ -122,7 +133,7 @@ void Session::draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s
     if (!ds_) return;
     DraftScratch& d = x_->draft;
     upload_positions(ds_->cpos_h, d.cpos, n, pos, s);
-    commit_rows(m_.drafter(), g_, *ds_, dacc, n, pos, d.dact, d.dk, d.dv, d.cpos, x_->ws, s);
+    commit_rows(m_.drafter(), g_, *ds_, dacc, n, pos, d.dact, d.dk, d.dv, d.cpos, x_->ws, s, d.dtmp);
 }
 
 void Session::draft_reset(int64_t pos) {

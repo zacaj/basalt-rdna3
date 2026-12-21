@@ -226,6 +226,16 @@ struct FfnEnd {
     float* xn = nullptr;
 };
 void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
+/// [Q4_K pack] out[r] = rms(row tokens[r] of a Q4_K table [n_rows][width]) (no weight), the rows dequantized as ggml does.
+/// `norm` false: the rows as dequantized (the drafter's anchor and mask rows).
+void embed_rows_q4k(const void* table, int64_t n_rows, const int32_t* tokens, int rows, int width, float eps, float* out, void* stream,
+                    bool norm = true);
+/// [Q4_K pack] out = silu(gate) * up over n fp32 values.
+void swiglu_f32(const float* gate, const float* up, float* out, int64_t n, void* stream);
+/// [Q4_K pack] out[r] = x[r] * rsqrt(mean(x[r]^2) + eps) * w (w null: no weight), fp32 rows.
+void rms_norm_rows(const float* x, const float* w, float eps, int rows, int width, float* out, void* stream);
+/// [Q4_K pack] bf16 bits to fp32.
+void widen_bf16(const uint16_t* in, float* out, int64_t n, void* stream);
 /// out[r][i] = cap * tanh(in[r][i] * mult / cap) for i < n: the head's rows (`ld_in` apart, its padding rows left out)
 /// into the logits (`n` apart).
 void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mult, float cap, float* out, void* stream);

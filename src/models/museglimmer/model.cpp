@@ -796,6 +796,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
 
 uint64_t drafter_card_bytes(const Pack& pack) {
     uint64_t n = 0;
+    for (const auto& [name, t] : pack.dtensors) n += core::cuda_malloc_bytes(t.bytes);   // a Q4_K pack's drafter GGUF
     for (const auto& [name, t] : pack.tensors)
         if (name.starts_with("dflash.")) n += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
     return n;

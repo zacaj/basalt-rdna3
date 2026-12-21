@@ -61,7 +61,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     const int per = std::max(1, std::min(sh.R / B, kernels::kWindowSegsMax));
     // The layers need B rows per block, but the head and selector only need the chosen prefixes.
     // Keep them in the context projection's idle BF16 buffer across passes when they fit one window.
-    const bool combine = act.size() > (size_t) per && total <= sh.R && total <= wg::kRows;
+    const bool combine = !g_.q4k && act.size() > (size_t) per && total <= sh.R && total <= wg::kRows;
     for (size_t a0 = 0; a0 < act.size(); a0 += (size_t) per) {
         const int S = (int) std::min<size_t>((size_t) per, act.size() - a0), R = S * B;
         spec::dflash2::Seg seg[kernels::kWindowSegsMax];
@@ -84,12 +84,22 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         const int Rh = limit - base;
         {
             bk::PdlScope pdl(true, true);
-            embed_tokens(m_, d.tok, R, d.x, s, false);
+            if (g_.q4k) {
+                const Q4Mat& em4 = m_.embedding_q4();
+                embed_rows_q4k(em4.w, em4.rows, d.tok, R, E, g_.rms_eps, d.x, s, false);
+            } else {
+                embed_tokens(m_, d.tok, R, d.x, s, false);
+            }
             spec::dflash2::Scratch<float> sc;
             sc.x = d.x, sc.xn = d.xn, sc.dyn = d.dyn, sc.bq = d.bq, sc.bk = d.bk, sc.bv = d.bv, sc.bqo = d.bqo;
             sc.battn = d.battn, sc.tmp = d.tmp, sc.bpos = d.bpos;
+            if (g_.q4k) {   // no fused glue: fp32 rows between the products (DraftOpsQ4k)
+                sc.bh = d.bh, sc.bao = d.bao, sc.h = d.h;
+                DraftOpsQ4k ops4{w, g_, d.act, d.xn, s, d.h, d.hup};
+                spec::dflash2::block_layers(ops4, dg.layers, draft_shape(g_), sc, seg, S, r0, R, d.att_cells, s);
+            }
             DraftOps ops{w, g_, d.act, d.xn, sh.ws, s, d.act_h};
-            spec::dflash2::block_layers(ops, dg.layers, draft_shape(g_), sc, seg, S, r0, R, d.att_cells, s);
+            if (!g_.q4k) spec::dflash2::block_layers(ops, dg.layers, draft_shape(g_), sc, seg, S, r0, R, d.att_cells, s);
             // the drafts' rows: normed, the model's head (its logits as the model draws from them), the selector's projection
             const float* rows = d.x + E;
             if (S > 1) {
@@ -100,6 +110,13 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 }
                 rows = d.tmp;
             }
+            if (g_.q4k) {
+                rms_norm_rows(rows, w.norm, dg.eps, Rh, E, d.bh, s);
+                bk::native_quantize_q8_1(d.bh, d.act, E, Rh, s);
+                const Q4Mat& hm4 = m_.head_q4();
+                bk::native_mmvq(12, hm4.w, d.act, sh.hraw, E, (int) hm4.rows, Rh, s);
+                bk::native_mmvq(30, w.sel_h, d.act, d.sel, E, dg.rank, Rh, s);
+            } else {
             auto* packed = static_cast<uint16_t*>(combine ? d.dact : d.act);
             wg::norm_pack(rows, w.norm, dg.eps, E, limit - start, packed + (size_t) (start - base) * E, nullptr, s);
             if (combine && end < act.size()) continue;
@@ -114,6 +131,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             cs.K = E;
             cs.m[0] = {(const uint8_t*) w.sel_h, dg.rank, nullptr, d.sel, dg.rank};
             wg::gemm(cs, packed, Rh, sh.ws, s);
+            }
         }
         for (size_t a = combine ? 0 : a0; a < end; ++a) {
             const Block& b = act[a];
@@ -121,8 +139,8 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             const int row = b.row - base;
             const int depth = tree ? B - 1 : b.drafts;
             // Every block has the same B - 1 mask ids after its anchor, including the last pass's first block.
-            bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, depth, (int) V, d.tok + 1, dg.top_k, d.lp,
-                             d.lp_scratch, s, m_.head().rows);
+            bk::row_logprobs(sh.hraw + (size_t) row * m_.head_rows(), depth, (int) V, d.tok + 1, dg.top_k, d.lp,
+                             d.lp_scratch, s, m_.head_rows());
             if (tree) {
                 // draft_end offers the tree's nodes directly. Only a batch or a split needs the separate path.
                 bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, depth,
@@ -157,7 +175,12 @@ void Session::batch_commit(const model::BatchView& v) {
     DraftScratch& d = sh_->draft;
     const cudaStream_t s = v.stream;
     const int R = v.w.rows, E = g_.n_embd;
-    wg::norm_pack(d.dacc, w.hidden_norm, dg.eps, E, R, d.dact, nullptr, s);
+    if (g_.q4k) {
+        rms_norm_rows(d.dacc, w.hidden_norm, dg.eps, R, E, d.dtmp, s);
+        bk::native_quantize_q8_1(d.dtmp, d.dact, E, R, s);
+    } else {
+        wg::norm_pack(d.dacc, w.hidden_norm, dg.eps, E, R, d.dact, nullptr, s);
+    }
     DraftOps ops{w, g_, d.dact, nullptr, sh_->ws, s};
     const spec::dflash2::Shape sh = draft_shape(g_);
     kernels::PrepSegs ps;

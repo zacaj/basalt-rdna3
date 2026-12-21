@@ -17,6 +17,7 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/spec/dflash2_block.hpp"
 #include "models/museglimmer/model.hpp"
@@ -32,6 +33,7 @@ namespace basalt::models::museglimmer {
 
 struct DraftLayer {
     Mat q, k, v, o, gate, up, down;                      ///< NVFP4 planes as released
+    Q4Mat q4q, q4k, q4v, q4o, q4gate, q4up, q4down;      ///< a Q4_K pack's (the drafter GGUF's Q4_K rows)
     const uint16_t *conv_a = nullptr, *conv_f = nullptr;  ///< BF16 [4 E / group][E]: the convolutions' kernel projections
     const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
     const float *base_a = nullptr, *base_f = nullptr;     ///< the convolutions' base kernels [2][2][E]
@@ -40,6 +42,7 @@ struct DraftLayer {
 struct DraftWeights {
     DraftGeometry g;
     Mat fc[kTaps];                                        ///< tap j's block of the feature projection [E][E]
+    Q4Mat fc4[kTaps];                                     ///< a Q4_K pack's: the GGUF's one [E][5E] matrix cut by columns (whole 256-value blocks)
     const float *hidden_norm = nullptr, *norm = nullptr;
     const uint16_t* sel_h = nullptr;                      ///< BF16 [rank][E]
     const uint16_t *pred = nullptr, *succ = nullptr;      ///< BF16 [vocab][rank]
@@ -64,8 +67,10 @@ struct DraftScratch {
     // a block (kRows rows)
     float *x = nullptr, *xn = nullptr, *dyn = nullptr, *bq = nullptr, *bk = nullptr, *bv = nullptr;
     float *bqo = nullptr, *battn = nullptr, *tmp = nullptr;
+    float *bh = nullptr, *bao = nullptr, *h = nullptr;   ///< a Q4_K pack's block pass: the convolutions' rows [B][E], the attention's [B][qd], the MLP's gate [B][ff]
     void *act = nullptr, *act_h = nullptr;   ///< bf16 inputs [B][max(E, qd)] and [B][ff]
     float *sel = nullptr, *lp = nullptr, *lp_scratch = nullptr;
+    float* hup = nullptr;                    ///< a Q4_K pack's second MLP product [B][n_ff]
     float* pairs = nullptr;                  ///< a block's selector dots of every candidate pair (candidate_path_pair_floats)
     int32_t *tok = nullptr, *bpos = nullptr;
     int64_t att_cells = 0;
@@ -133,7 +138,14 @@ struct DraftOps {
         return {L.attn_norm, L.ffn_norm, L.q_norm, L.k_norm, L.base_a, L.base_f};
     }
     int ff() const { return w.g.n_ff; }
+    // a Q4_K pack's products: native MMVQ against q8_1 rows (the weights' GGML type 12; the BF16 matrices type 30)
+    void q4(const Q4Mat& m, const void* a, float* y, int R) { kernels::native_mmvq(12, m.w, a, y, (int) m.K, (int) m.rows, R, s); }
     const void* norm(spec::dflash2::Kind, int, const float* x, const float* nw, int R) {
+        if (g.q4k) {
+            rms_norm_rows(x, nw, w.g.eps, R, g.n_embd, xn, s);
+            kernels::native_quantize_q8_1(xn, abuf, g.n_embd, R, s);
+            return abuf;
+        }
         kernels::wgemm::norm_pack(x, nw, w.g.eps, g.n_embd, R, abuf, xn, s);
         return abuf;
     }
@@ -189,6 +201,10 @@ struct DraftOps {
     }
     void kv(int l, const void* a, float* k, float* v, int n) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (g.q4k) {
+            q4(L.q4k, a, k, n), q4(L.q4v, a, v, n);
+            return;
+        }
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;
@@ -196,6 +212,51 @@ struct DraftOps {
         c.m[1] = mat(L.v, v, L.v.rows);
         c.n = 2;
         run(c, a, n);
+    }
+};
+
+/// A Q4_K pack's block pass (spec/dflash2_block.hpp without FusedGlue): the products are native MMVQ against q8_1 rows, so the
+/// glue between them runs on fp32 rows (Scratch::bh, bao, h) and every product input is quantized from them.
+struct DraftOpsQ4k {
+    const DraftWeights& w;
+    const Geometry& g;
+    void* abuf;                 // the products' q8_1 rows
+    float* xn;                  // the normed fp32 rows (the convolutions read them)
+    cudaStream_t s;
+    float* h;                   // the SwiGLU's gate product, then its result [R][ff]
+    float* hup;                 // the up product [R][ff]
+
+    spec::dflash2::LayerVecs layer(int l) const {
+        const DraftLayer& L = w.layers[(size_t) l];
+        return {L.attn_norm, L.ffn_norm, L.q_norm, L.k_norm, L.base_a, L.base_f};
+    }
+    int ff() const { return w.g.n_ff; }
+    void q4(const Q4Mat& m, const void* a, float* y, int R) { kernels::native_mmvq(12, m.w, a, y, (int) m.K, (int) m.rows, R, s); }
+    const void* norm(spec::dflash2::Kind, int, const float* x, const float* nw, int R) {
+        rms_norm_rows(x, nw, w.g.eps, R, g.n_embd, xn, s);
+        kernels::native_quantize_q8_1(xn, abuf, g.n_embd, R, s);
+        return abuf;
+    }
+    const void* act(spec::dflash2::Kind, int, const float* x, int cols, int R) {
+        kernels::native_quantize_q8_1(x, abuf, cols, R, s);
+        return abuf;
+    }
+    void prod(spec::dflash2::Kind k, int l, const void* a, float* y, int R) {
+        const DraftLayer& L = w.layers[(size_t) l];
+        if (k == spec::dflash2::Kind::ConvA || k == spec::dflash2::Kind::ConvF)
+            kernels::native_mmvq(30, k == spec::dflash2::Kind::ConvA ? L.conv_a : L.conv_f, a, y, g.n_embd,
+                                 (int) (4 * (int64_t) g.n_embd / w.g.conv_group), R, s);
+        else
+            q4(k == spec::dflash2::Kind::O ? L.q4o : L.q4down, a, y, R);
+    }
+    void qkv(int l, const float*, const void* a, float* q, float* k, float* v, int R) {
+        const DraftLayer& L = w.layers[(size_t) l];
+        q4(L.q4q, a, q, R), q4(L.q4k, a, k, R), q4(L.q4v, a, v, R);
+    }
+    void swiglu(int l, const float*, const void* a, float*, int R) {
+        const DraftLayer& L = w.layers[(size_t) l];
+        q4(L.q4gate, a, h, R), q4(L.q4up, a, hup, R);
+        swiglu_f32(h, hup, h, (int64_t) R * w.g.n_ff, s);
     }
 };
 
@@ -228,8 +289,10 @@ void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, A&& a) 
     s.bq = f(B * qd), s.bk = f(B * kd), s.bv = f(B * kd), s.bqo = f(B * qd), s.tmp = f(B * E);
     s.att_cells = draft_ring_cells(d);
     s.battn = f((int64_t) kernels::gqa_decode_scratch_floats(s.att_cells, (int) B, d.n_head, d.hd));
-    s.act = a((size_t) B * std::max(E, qd) * 2);
+    s.act = a((size_t) B * std::max<int64_t>({E, qd, g.q4k ? (int64_t) d.n_ff : 0}) * 2);   // a Q4_K pack's q8_1 rows: up to ff values a row
     s.act_h = a((size_t) B * d.n_ff * 2);
+    // a Q4_K pack's fp32 rows and second MLP product: its block pass has no fused glue (DraftOpsQ4k)
+    if (g.q4k) s.bh = f(B * E), s.bao = f(B * qd), s.h = f(B * d.n_ff), s.hup = f(B * d.n_ff);
     s.sel = f(B * d.rank);
     s.lp = f(kRows * kernels::kLogprobStride);
     s.lp_scratch = f((int64_t) kernels::row_logprobs_scratch_floats(kRows, g.n_vocab));

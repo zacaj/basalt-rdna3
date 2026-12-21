@@ -105,6 +105,8 @@ public:
     const Mat& head() const { return head_; }                 ///< [vocab_rows][n_embd], the same
     const Q4Mat& embedding_q4() const { return q4_embd_; }    ///< a Q4_K pack's: [n_vocab][n_embd]
     const Q4Mat& head_q4() const { return q4_head_; }
+    /// The head's rows as the logits scratch holds them: n_vocab on a Q4_K pack, else the NVFP4 matrix's padded rows.
+    int64_t head_rows() const { return pack_.geo.q4k ? q4_head_.rows : head_.rows; }
     const float* output_norm() const { return output_norm_; }
     KvType kv_type() const { return kv_; }
     /// The format layer `l`'s cells take (kernels.hpp layer_kv: --kv nvfp4 keeps the window layers fp16).
@@ -148,6 +150,7 @@ private:
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
+    bool load_drafter_q4k(core::LoadPlan& reads, int file, std::string& err);
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
     const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
     void* device_buf(uint64_t bytes);

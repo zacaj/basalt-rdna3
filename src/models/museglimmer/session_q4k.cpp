@@ -74,6 +74,8 @@ void Session::body_q4k(int rows, int head, int64_t full_keys, float* logits, boo
         fe.next_w = l + 1 < g_.n_layers ? m_.layer(l + 1).attn_norm : m_.output_norm();   // the next attention input, or the final norm
         fe.xn = x.xn;
         ffn_end(fe, rows, E, st);
+        for (int j = 0; j < kTaps; ++j)
+            if (kTapLayers[j] == l) drafter_tap(j, x.x, rows);   // the drafter's view of this layer's output (a no-op without one)
     }
     if (head <= 0) return;
     const Q4Mat& hm = m_.head_q4();

@@ -72,6 +72,7 @@ struct Pack {
     core::ModelFile file;
     Geometry geo;
     std::map<std::string, TensorRef> tensors;
+    std::map<std::string, TensorRef> dtensors;   ///< a Q4_K pack's drafter GGUF tensors by their GGUF names (offsets absolute in the pack file)
     bool has_stq = false;            ///< at least one STQ_PAIR1 tensor in the `stq` section
     bool mx8 = false;                ///< an 8-bit pack: the text matrices are MXFP8 (text_table, from the embedding's type)
 

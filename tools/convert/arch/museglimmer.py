@@ -9,7 +9,8 @@ architecture name `museglimmer`:
   output_multiplier            the GGUF's logit_scale
   attention.q_scale            the factor every layer's q norm weight holds (the GGUF folds the query scale into it; the engine
                                norms q without a weight and multiplies by q_scale / sqrt(head_dim)); checked equal everywhere
-The k norm weights must all be 1 (the engine norms k without a weight). No vision tower, no drafter.
+The k norm weights must all be 1 (the engine norms k without a weight). No vision tower. `--dspark FILE` adds Meta's drafter GGUF (dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K-meta-models.gguf) whole as
+section dspark/gguf; the engine reads its geometry and tensors from that GGUF (pack.cpp).
 """
 from __future__ import annotations
 
@@ -27,6 +28,7 @@ NORMS = ("attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm", "attn_
 class MuseGlimmer(Arch):
     name = "muse-glimmer"
     side_sections = False
+    dspark_ok = True          # `--dspark FILE`: Meta's DFlash 2 drafter GGUF (arch `dflash`), kept whole as section dspark/gguf
     sampling_kv = {}
 
     def license(self, kv):

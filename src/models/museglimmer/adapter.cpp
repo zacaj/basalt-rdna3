@@ -102,7 +102,15 @@ private:
         std::string err;
         const core::Json* kv = !path.empty() && file.open(path, err) && file.load_meta(err) ? file.meta().get("gguf_kv") : nullptr;
         const core::Json* n = kv ? kv->get("museglimmer.dflash.block_size") : nullptr;
-        return n ? std::min(kRows, (int) n->num()) : 0;
+        if (n) return std::min(kRows, (int) n->num());
+        if (const core::ModelFile::Section* sec = file.find("dspark/gguf")) {   // Q4_K pack: Meta's drafter GGUF whole
+            try {
+                const GgufFile dg(path, sec->offset, sec->bytes);
+                const auto* b = dg.get("dflash.block_size");
+                return b ? std::min(kRows, (int) b->num()) : 0;
+            } catch (const std::exception&) { return 0; }
+        }
+        return 0;
     }
 };
 

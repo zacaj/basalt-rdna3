@@ -3,6 +3,7 @@
 
 #include "models/museglimmer/model.hpp"
 
+#include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/model/pack_json.hpp"
 
 namespace basalt::models::museglimmer {
@@ -105,6 +106,19 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
               std::to_string(kMaxHeads) + " query heads, a power of two up to " + std::to_string(kMaxGroup) + " per key head)";
         return false;
     }
+    // what the engine runs of a drafter (either route)
+    auto draft_ok = [&](const DraftGeometry& d) {
+        bool targets_ok = (int) d.targets.size() == kTaps;
+        for (int j = 0; targets_ok && j < kTaps; ++j) targets_ok = d.targets[(size_t) j] == kTapLayers[j];
+        if (d.layers < 1 || d.block < 2 || d.block > kRows || d.mask_id < 0 || d.mask_id >= g.n_vocab || !targets_ok ||
+            d.conv_kernel != 2 || d.conv_group < 1 || g.n_embd % d.conv_group || d.hd != 128 || d.n_kv < 1 || d.n_head % d.n_kv ||
+            d.rank % 32 || d.rank < 32 || d.top_k < 1 || d.top_k > 64 || d.window < 1 || d.rope_base <= 0.f || d.eps <= 0.f) {
+            err = path + ": a Muse Glimmer drafter this engine does not run (target layers 1, 13, 25, 37, 49, heads of 128, two-tap "
+                  "convolutions, blocks of at most " + std::to_string(kRows) + " rows)";
+            return false;
+        }
+        return true;
+    };
     if (kv->get("museglimmer.dflash.block_count")) {   // the drafter (tools/convert/checkpoint_museglimmer_drafter.py)
         DraftGeometry& d = g.draft;
         d.layers = (int) num("dflash.block_count");
@@ -126,14 +140,48 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = path + ": meta.gguf_kv lacks " + missing;
             return false;
         }
-        bool targets_ok = (int) d.targets.size() == kTaps;
-        for (int j = 0; targets_ok && j < kTaps; ++j) targets_ok = d.targets[(size_t) j] == kTapLayers[j];
-        if (d.layers < 1 || d.block < 2 || d.block > kRows || d.mask_id < 0 || d.mask_id >= g.n_vocab || !targets_ok ||
-            d.conv_kernel != 2 || d.conv_group < 1 || g.n_embd % d.conv_group || d.hd != 128 || d.n_kv < 1 || d.n_head % d.n_kv ||
-            d.rank % 32 || d.rank < 32 || d.top_k < 1 || d.top_k > 64 || d.window < 1 || d.rope_base <= 0.f || d.eps <= 0.f) {
-            err = path + ": a Muse Glimmer drafter this engine does not run (target layers 1, 13, 25, 37, 49, heads of 128, two-tap "
-                  "convolutions, blocks of at most " + std::to_string(kRows) + " rows)";
-            return false;
+        if (!draft_ok(d)) return false;
+    }
+    if (g.q4k) {   // the drafter of a Q4_K pack: Meta's drafter GGUF whole in section dspark/gguf (convert.py --dspark)
+        if (const core::ModelFile::Section* sec = p.file.find("dspark/gguf")) {
+            try {
+                const GgufFile dg(path, sec->offset, sec->bytes);
+                const auto u = [&](const char* key) { const MetaValue* v = dg.get(std::string("dflash.") + key); return v ? (int) v->num() : 0; };
+                const auto f = [&](const char* key) { const MetaValue* v = dg.get(std::string("dflash.") + key); return v ? (float) v->num() : 0.f; };
+                DraftGeometry& d = g.draft;
+                d.layers = u("block_count"), d.block = u("block_size"), d.conv_kernel = u("conv_kernel_size"), d.conv_group = u("conv_group_size");
+                d.rank = u("selector_rank"), d.top_k = u("selector_top_k"), d.window = u("attention.sliding_window");
+                d.n_head = u("attention.head_count"), d.n_kv = u("attention.head_count_kv"), d.hd = u("attention.key_length");
+                d.n_ff = u("feed_forward_length");
+                d.rope_base = f("rope.freq_base"), d.eps = f("attention.layer_norm_rms_epsilon");
+                if (const MetaValue* m = dg.get("tokenizer.ggml.mask_token_id")) d.mask_id = (int) m->num();
+                d.targets.clear();
+                if (const MetaValue* t = dg.get("dflash.target_layers"))
+                    for (const MetaValue& x : t->items) d.targets.push_back((int) x.num() - 1);   // the GGUF counts the embedding as 0: tap after layer N - 1
+                if (u("embedding_length") != g.n_embd) {
+                    err = path + ": the drafter's width differs from the model's";
+                    return false;
+                }
+                if (!draft_ok(d)) return false;
+                for (const TensorInfo& t : dg.tensors()) {
+                    TensorRef r;
+                    r.name = t.name;
+                    r.type = (int) t.type;
+                    for (uint64_t x : t.shape) r.shape.push_back(x);
+                    const uint64_t n = t.elements();
+                    r.bytes = t.type == 12 ? n / 256 * 144 : t.type == 30 ? n * 2 : t.type == 0 ? n * 4 : 0;
+                    if (r.bytes == 0) {
+                        err = path + ": drafter tensor " + t.name + " has a type the Q4_K route does not read";
+                        return false;
+                    }
+                    r.offset = sec->offset + dg.data_start() + t.offset;
+                    r.section = "dspark/gguf";
+                    p.dtensors.emplace(t.name, std::move(r));
+                }
+            } catch (const std::exception& e) {
+                err = path + ": the drafter GGUF: " + e.what();
+                return false;
+            }
         }
     }
     for (const auto& [name, t] : tj->members) {

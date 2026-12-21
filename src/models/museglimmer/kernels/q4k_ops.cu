@@ -46,7 +46,7 @@ __device__ __forceinline__ float q4k_value(const uint8_t* blk, int e) {
 
 // grid: a row each; thread t takes element t of each 256-value block
 __global__ void __launch_bounds__(kThreads) embed_q4k_kernel(const uint8_t* table, int64_t n_rows, const int32_t* tokens, int width, float eps,
-                                                             float* out) {
+                                                             float* out, bool norm) {
     __shared__ float part[kThreads / 32];
     const int64_t tok = tokens[blockIdx.x];
     const int blocks = width / 256;
@@ -62,6 +62,7 @@ __global__ void __launch_bounds__(kThreads) embed_q4k_kernel(const uint8_t* tabl
     } else {
         for (int b = 0; b < blocks; ++b) o[b * 256 + threadIdx.x] = 0.f;
     }
+    if (!norm) return;
     const float tot = block_sum(ss, part);
     const float inv = rsqrtf(tot / (float) width + eps);
     for (int b = 0; b < blocks; ++b) o[b * 256 + threadIdx.x] *= inv;
@@ -79,6 +80,13 @@ __global__ void __launch_bounds__(kThreads) rms_rows_kernel(const float* x, cons
     for (int i = threadIdx.x; i < width; i += kThreads) o[i] = xr[i] * inv * (w ? w[i] : 1.0f);
 }
 
+__global__ void swiglu_kernel(const float* gate, const float* up, float* out, int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        const float g = gate[i];
+        out[i] = g / (1.0f + expf(-g)) * up[i];
+    }
+}
+
 __global__ void widen_kernel(const uint16_t* in, float* out, int64_t n) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
         out[i] = __uint_as_float((uint32_t) in[i] << 16);
@@ -91,10 +99,11 @@ void check(const char* what) {
 
 }  // namespace
 
-void embed_rows_q4k(const void* table, int64_t n_rows, const int32_t* tokens, int rows, int width, float eps, float* out, void* stream) {
+void embed_rows_q4k(const void* table, int64_t n_rows, const int32_t* tokens, int rows, int width, float eps, float* out, void* stream,
+                    bool norm) {
     if (rows <= 0) return;
     if (width % 256) throw std::invalid_argument("museglimmer embed_rows_q4k: a row is whole 256-value blocks");
-    embed_q4k_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(static_cast<const uint8_t*>(table), n_rows, tokens, width, eps, out);
+    embed_q4k_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(static_cast<const uint8_t*>(table), n_rows, tokens, width, eps, out, norm);
     check("embed_rows_q4k");
 }
 
@@ -102,6 +111,12 @@ void rms_norm_rows(const float* x, const float* w, float eps, int rows, int widt
     if (rows <= 0) return;
     rms_rows_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(x, w, eps, width, out);
     check("rms_norm_rows");
+}
+
+void swiglu_f32(const float* gate, const float* up, float* out, int64_t n, void* stream) {
+    if (n <= 0) return;
+    swiglu_kernel<<<(unsigned) std::min<int64_t>((n + 255) / 256, 65535), 256, 0, (cudaStream_t) stream>>>(gate, up, out, n);
+    check("swiglu_f32");
 }
 
 void widen_bf16(const uint16_t* in, float* out, int64_t n, void* stream) {
