@@ -475,6 +475,167 @@ void launch(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
     else launch_kf<RG, (int) KvType::F16>(a, rows, grid, st);
 }
 
+
+#if defined(__HIP_PLATFORM_AMD__)
+// ---- RDNA3 prompt attention: native fp16 WMMA, keys as the matrix's M dimension --------------------------------------------
+// A block takes kFlRows consecutive positions (a warp each) of one key/value head's 16 query heads over one chunk of the
+// rows' keys, in stages of kFlKeys keys staged to LDS once for all its warps (K row-major, V transposed). A warp computes
+// S^T[key][head] = K . Q^T with wmma_f32_16x16x16_f16 (A = a 16-key tile's rows, B = the warp's queries), so lane l holds
+// head l % 16 and keys 2i + l / 16: the softmax's row statistics are lane-local (one xor-16 exchange covers the other 8 keys)
+// and the probabilities, exchanged the same way, are already the B operand of O^T[d][head] = V^T . P^T (A = V^T rows, the
+// keys in the order even then odd on both). The chunk's unnormalized output, max and sum go to the decode attention's
+// scratch, so attn_merge_kernel finishes it. Scores take the queries as one fp16 term (the decode split's lo term is left
+// out); K, V and the probabilities are fp16 as in attn_mma_kernel, the sums fp32. F16 and I8 caches.
+typedef _Float16 FlV16 __attribute__((ext_vector_type(16)));
+typedef float FlV8 __attribute__((ext_vector_type(8)));
+constexpr int kFlRows = 4, kFlKeys = 32, kFlKLd = HD + 8, kFlVLd = 24;
+
+__device__ __forceinline__ FlV16 fl_frag(const void* p) {   // 16 halves from 16-byte aligned shared memory
+    const uint4* q = static_cast<const uint4*>(p);
+    const uint4 w[2] = {q[0], q[1]};
+    return __builtin_bit_cast(FlV16, w);
+}
+
+template <int KF>
+__global__ void __launch_bounds__(kFlRows * 32) attn_flash_kernel(MmaArgs a, int rows) {
+    __shared__ __attribute__((aligned(16))) __half sk[kFlKeys * kFlKLd];
+    __shared__ __attribute__((aligned(16))) __half sv[2][HD * kFlVLd];   // [16-key tile][d][slot]
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const LayerShape sh = a.sh;
+    constexpr int G = 16;
+    const int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, n = lane & 15, hk = lane >> 4;
+    const int W = sh.window;
+    const int r0 = (blockIdx.y / sh.n_kv) * kFlRows, h = blockIdx.y % sh.n_kv, ch = blockIdx.x;
+    int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1;
+    for (int j = 0; j < kFlRows && r0 + j < rows; ++j) {
+        const Split sp = split_of(a.pos[r0 + j], W, a.chunk_min);
+        if (ch >= sp.chunks) continue;
+        const int lo = (int) (sp.lo + ch * sp.len), hi = (int) min(sp.lo + (ch + 1) * sp.len, sp.lo + sp.n) - 1;
+        kmin = min(kmin, lo), kmax = max(kmax, hi);
+        if (j == wp) wlo = lo, whi = hi;
+    }
+    if (kmax < 0) return;
+    const bool wact = r0 + wp < rows && whi >= 0;
+    const int r = wact ? r0 + wp : r0;
+    const SegKv cache = a.kv.c[0];
+    const int head = h * G + n;
+    FlV16 qb[HD / 16];   // the queries as B fragments: column = head n, 16 dims a step
+#pragma unroll
+    for (int ks = 0; ks < HD / 16; ++ks) {
+        const float4* src = reinterpret_cast<const float4*>(a.q + ((size_t) r * sh.n_head + head) * HD + ks * 16);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const float4 v = src[e];
+            qb[ks][4 * e] = (_Float16) v.x, qb[ks][4 * e + 1] = (_Float16) v.y, qb[ks][4 * e + 2] = (_Float16) v.z, qb[ks][4 * e + 3] = (_Float16) v.w;
+        }
+    }
+    FlV8 o[HD / 16];
+#pragma unroll
+    for (int dt = 0; dt < HD / 16; ++dt) o[dt] = FlV8{0, 0, 0, 0, 0, 0, 0, 0};
+    float m = -INFINITY, l = 0.f;
+    const int s0 = kmin / kFlKeys, s1 = kmax / kFlKeys;
+    for (int st = s0; st <= s1; ++st) {
+        __syncthreads();   // the last stage's readers are done
+        // stage st: key j, 16-dim chunk c (8 a key); both K and V rows, converted to fp16
+        for (int idx = tid; idx < kFlKeys * 8; idx += kFlRows * 32) {
+            const int j = idx >> 3, c = idx & 7, key = st * kFlKeys + j;
+            const bool ok = key >= kmin && key <= kmax;
+            const int64_t cell = ok ? (key % cache.cap) : 0;
+            float kf[16], vf[16];
+#pragma unroll
+            for (int isv = 0; isv < 2; ++isv) {
+                float* dst = isv ? vf : kf;
+                const uint8_t* base = static_cast<const uint8_t*>(isv ? cache.v : cache.k);
+                const int64_t cs = isv ? cache.vcs : cache.cs;
+                if constexpr (KF == (int) KvType::F16) {
+                    const uint4* src = reinterpret_cast<const uint4*>(base + kv_elem(cs, cell, sh.n_kv, h, HD, 2) * 2 + 32 * c);
+                    uint4 w[2] = {src[0], src[1]};
+                    const __half* hh = reinterpret_cast<const __half*>(w);
+#pragma unroll
+                    for (int e = 0; e < 16; ++e) dst[e] = ok ? __half2float(hh[e]) : 0.f;
+                } else {
+                    const uint4 w = *reinterpret_cast<const uint4*>(base + kv_elem(cs, cell, sh.n_kv, h, HD, 1) + 16 * c);
+                    const float sc = __half2float(*reinterpret_cast<const __half*>(
+                        base + kv_elem(cs, cell, sh.n_kv, 0, HD, 1) + (int64_t) sh.n_kv * HD + (h * (HD / kKvGroup) + (c >> 2)) * 2));
+                    const int8_t* cb = reinterpret_cast<const int8_t*>(&w);
+#pragma unroll
+                    for (int e = 0; e < 16; ++e) dst[e] = ok ? (float) cb[e] * sc : 0.f;
+                }
+            }
+            __half kh[16];
+#pragma unroll
+            for (int e = 0; e < 16; ++e) kh[e] = __float2half_rn(kf[e]);
+            uint4* kd = reinterpret_cast<uint4*>(&sk[j * kFlKLd + 16 * c]);
+            kd[0] = reinterpret_cast<const uint4*>(kh)[0], kd[1] = reinterpret_cast<const uint4*>(kh)[1];
+            const int tile = j >> 4, kk = j & 15, slot = (kk & 1) * 8 + (kk >> 1);
+#pragma unroll
+            for (int e = 0; e < 16; ++e) sv[tile][(16 * c + e) * kFlVLd + slot] = __float2half_rn(vf[e]);
+        }
+        __syncthreads();
+        if (!wact) continue;
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int kt = st * 2 + sub;   // a 16-key tile on the absolute grid
+            if (kt < wlo / 16 || kt > whi / 16) continue;
+            FlV8 sc = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (int ks = 0; ks < HD / 16; ++ks)
+                sc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fl_frag(&sk[(sub * 16 + n) * kFlKLd + ks * 16]), qb[ks], sc);
+            float v[8], mx = -INFINITY;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int key = kt * 16 + 2 * i + hk;
+                v[i] = key >= wlo && key <= whi ? sc[i] * kLog2e : -INFINITY;
+                mx = fmaxf(mx, v[i]);
+            }
+            mx = fmaxf(mx, __shfl_xor(mx, 16, 32));
+            const float mn = fmaxf(m, mx);
+            const float corr = mn == -INFINITY ? 1.f : exp2f(m - mn);
+            float p[8], sum = 0.f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                p[i] = v[i] == -INFINITY ? 0.f : exp2f(v[i] - mn);
+                sum += p[i];
+            }
+            l = l * corr + sum;
+            m = mn;
+#pragma unroll
+            for (int dt = 0; dt < HD / 16; ++dt)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) o[dt][i] *= corr;
+            // P as the B fragment: slots 0-7 the even keys (lanes of half 0), 8-15 the odd (half 1), the same on both halves
+            unsigned mine[4], theirs[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) mine[i] = pack_h2(p[2 * i], p[2 * i + 1]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) theirs[i] = __shfl_xor(mine[i], 16, 32);
+            unsigned pw[8];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) pw[i] = hk ? theirs[i] : mine[i], pw[4 + i] = hk ? mine[i] : theirs[i];
+            const FlV16 pb = __builtin_bit_cast(FlV16, pw);
+#pragma unroll
+            for (int dt = 0; dt < HD / 16; ++dt)
+                o[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fl_frag(&sv[sub][(dt * 16 + n) * kFlVLd]), pb, o[dt]);
+        }
+    }
+    if (!wact) return;
+    const float L = l + __shfl_xor(l, 16, 32);
+    const size_t at = ((size_t) r * sh.n_head + head) * kMaxChunks + ch;
+    if (hk == 0) *reinterpret_cast<float2*>(a.out + part_ml(rows, sh.n_head) + 2 * at) = make_float2(m * 0.6931471805599453f, L);
+    float* out = a.out + at * HD;
+#pragma unroll
+    for (int dt = 0; dt < HD / 16; ++dt)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) out[dt * 16 + 2 * i + hk] = o[dt][i];
+}
+
+template <int KF>
+void launch_flash(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
+    bk::launch_pdl(attn_flash_kernel<KF>, grid, dim3(kFlRows * 32), 0, st, a, rows);
+}
+#endif
+
 void check_shape(const LayerShape& sh) {
     const int G = sh.n_kv > 0 ? sh.n_head / sh.n_kv : 0;
     if (sh.hd != HD || G < 1 || sh.n_head % sh.n_kv || G > kMaxGroup || (G & (G - 1)) || sh.rot < 0 || sh.rot > sh.hd / 2)
@@ -490,6 +651,17 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     a.out = d.scratch;
     const int64_t keys = d.sh.window > 0 && d.max_keys > d.sh.window ? d.sh.window : d.max_keys;
     // a window's rows share their tiles: kDecRows rows of one segment a block (a tree's rows each read their own keys)
+#if defined(__HIP_PLATFORM_AMD__)
+    if (d.flash && !d.tree && d.kv.at.n == 0 && d.sh.n_head == 16 * d.sh.n_kv &&
+        (d.kv_type == KvType::F16 || d.kv_type == KvType::I8)) {
+        a.lo_q = false;
+        const dim3 fgrid((unsigned) chunk_bound(keys, d.chunk_min), (unsigned) ((rows + kFlRows - 1) / kFlRows * d.sh.n_kv));
+        if (d.kv_type == KvType::I8) launch_flash<(int) KvType::I8>(a, rows, fgrid, st);
+        else launch_flash<(int) KvType::F16>(a, rows, fgrid, st);
+        check("attn_flash");
+        return;
+    }
+#endif
     const int rg = rows > 1 && !d.tree && d.kv.at.n == 0 ? kDecRows : 1;
     const dim3 grid((unsigned) chunk_bound(keys, d.chunk_min), (unsigned) ((rows + rg - 1) / rg * d.sh.n_kv));
     if (rg > 1) launch<kDecRows>(a, rows, grid, st);
