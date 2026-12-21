@@ -15,7 +15,7 @@
 int main() {
     namespace K = basalt::kernels;
     const int shapes[][2] = {{6656, 4096}, {6656, 1024}, {4096, 6656}, {6656, 19968}, {19968, 6656}, {1536, 48}};
-    const int cols[] = {1, 4, 5, 8, 16, 32};
+    const int cols[] = {1, 2, 3, 4, 8, 16, 32, 64};
     std::mt19937 rng(7);
     bool ok = true;
     cudaStream_t s = nullptr;
@@ -32,7 +32,7 @@ int main() {
             }
         }
         std::normal_distribution<float> nd(0.f, 1.f);
-        const int T = 32;
+        const int T = 64;
         std::vector<float> hx(std::size_t(T) * n_in);
         for (float& v : hx) v = nd(rng);
         uint8_t *w, *xq;

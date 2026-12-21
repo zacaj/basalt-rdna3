@@ -407,6 +407,7 @@ native_q4k_wmma_kernel(const WideQ4KBlock* __restrict__ w, const WideQ81Block* _
             for (int sb = 0; sb < 2; ++sb) {
                 const int sub = kb * 8 + 2 * j + sb;
                 WmmaV8 c = {0, 0, 0, 0, 0, 0, 0, 0};
+                const uint32_t dsw = have ? *reinterpret_cast<const uint32_t*>(&xf[sub].ds) : 0u;
 #pragma unroll
                 for (int s = 0; s < 2; ++s) {
                     WmmaV4 a = {0, 0, 0, 0};
@@ -426,8 +427,10 @@ native_q4k_wmma_kernel(const WideQ4KBlock* __restrict__ w, const WideQ81Block* _
                 const float fs = dm.x * float(sb ? sc1 : sc0), fm = dm.y * float(sb ? m1 : m0);
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    if (c0 + 2 * i + hk < ncols) {
-                        const float2 ds = __half22float2(x[std::size_t(c0 + 2 * i + hk) * x_stride + sub].ds);
+{
+                        // column 2i + hk's scales sit in lane 2i + hk (< 16) of the fragment loads above
+                        const uint32_t dsb = __shfl(dsw, 2 * i + hk, 32);
+                        const float2 ds = __half22float2(*reinterpret_cast<const half2*>(&dsb));
                         acc[i] += fs * ds.x * float(c[i]) - fm * ds.y;
                     }
                 }
@@ -572,7 +575,7 @@ bool launch_kquant_wide(int ggml_type, const void* weights, const void* x_q8_1, 
 #if defined(__HIP_PLATFORM_AMD__)
 bool launch_q4k_wmma(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     static const bool off = [] { const char* e = std::getenv("BASALT_Q4K_WMMA"); return e && e[0] == '0'; }();
-    if (off || ncols < 5 || n_out % 16 != 0 || n_in % 256 != 0) return false;
+    if (off || ncols < 3 || n_out % 16 != 0 || n_in % 256 != 0) return false;
     launch_pdl(native_q4k_wmma_kernel, dim3(unsigned(n_out / 16), unsigned((ncols + 15) / 16)), dim3(128), 0,
                static_cast<cudaStream_t>(stream), static_cast<const WideQ4KBlock*>(weights),
                static_cast<const WideQ81Block*>(x_q8_1), y, n_in, n_out, ncols);
