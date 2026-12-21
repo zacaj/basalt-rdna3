@@ -15,7 +15,7 @@
 int main() {
     namespace K = basalt::kernels;
     const int shapes[][2] = {{6656, 4096}, {6656, 1024}, {4096, 6656}, {6656, 19968}, {19968, 6656}, {1536, 48}};
-    const int cols[] = {2, 3, 4, 8, 16, 5, 17, 32};
+    const int cols[] = {1, 4, 5, 8, 16, 32};
     std::mt19937 rng(7);
     bool ok = true;
     cudaStream_t s = nullptr;

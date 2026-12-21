@@ -362,6 +362,23 @@ native_q45k_mma_wide_kernel(const std::conditional_t<IsQ5K, WideQ5KBlock, WideQ4
 typedef int WmmaV4 __attribute__((ext_vector_type(4)));
 typedef int WmmaV8 __attribute__((ext_vector_type(8)));
 
+// One block of this lane's row, loaded whole (8 x 16 B of qs, the 12 scale bytes, dm) before any of it is used and one block
+// ahead of the math, so the row's lines are fetched in one burst instead of being re-fetched between the sub-blocks.
+struct Q4kRowBlock {
+    int4 q[8];
+    uint32_t sc[3];
+    half2 dm;
+};
+__device__ __forceinline__ void q4k_row_load(Q4kRowBlock& r, const WideQ4KBlock* __restrict__ b) {
+    const int4* q = reinterpret_cast<const int4*>(b->qs);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) r.q[i] = q[i];
+    const uint32_t* sc = reinterpret_cast<const uint32_t*>(b->scales);
+#pragma unroll
+    for (int i = 0; i < 3; ++i) r.sc[i] = sc[i];
+    r.dm = b->dm;
+}
+
 __global__ void __launch_bounds__(128)
 native_q4k_wmma_kernel(const WideQ4KBlock* __restrict__ w, const WideQ81Block* __restrict__ x, float* __restrict__ y,
                        int n_in, int n_out, int ncols) {
@@ -376,23 +393,16 @@ native_q4k_wmma_kernel(const WideQ4KBlock* __restrict__ w, const WideQ81Block* _
 #pragma unroll
     for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
     pdl_wait();
+    Q4kRowBlock cur, nxt;
+    if (wp < nb) q4k_row_load(cur, wr + wp);
     for (int kb = wp; kb < nb; kb += 4) {
-        const WideQ4KBlock& b = wr[kb];
-        const float2 dm = __half22float2(b.dm);
+        if (kb + 4 < nb) q4k_row_load(nxt, wr + kb + 4);
+        const float2 dm = __half22float2(cur.dm);
+        const uint8_t* scb = reinterpret_cast<const uint8_t*>(cur.sc);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             int sc0, sc1, m0, m1;
-            decode_q45_scales(b.scales, j, sc0, sc1, m0, m1);
-            WmmaV4 lo[2], hi[2];
-#pragma unroll
-            for (int s = 0; s < 2; ++s) {
-                const int* q = reinterpret_cast<const int*>(b.qs + 32 * j + 16 * s);
-#pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                    lo[s][e] = q[e] & 0x0f0f0f0f;
-                    hi[s][e] = (q[e] >> 4) & 0x0f0f0f0f;
-                }
-            }
+            decode_q45_scales(scb, j, sc0, sc1, m0, m1);
 #pragma unroll
             for (int sb = 0; sb < 2; ++sb) {
                 const int sub = kb * 8 + 2 * j + sb;
@@ -405,19 +415,25 @@ native_q4k_wmma_kernel(const WideQ4KBlock* __restrict__ w, const WideQ81Block* _
 #pragma unroll
                         for (int e = 0; e < 4; ++e) a[e] = qa[e];
                     }
-                    c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, false, sb ? hi[s] : lo[s], c, false);
+                    const int4 v = cur.q[2 * j + s];
+                    WmmaV4 bw;
+                    bw[0] = sb ? (v.x >> 4) & 0x0f0f0f0f : v.x & 0x0f0f0f0f;
+                    bw[1] = sb ? (v.y >> 4) & 0x0f0f0f0f : v.y & 0x0f0f0f0f;
+                    bw[2] = sb ? (v.z >> 4) & 0x0f0f0f0f : v.z & 0x0f0f0f0f;
+                    bw[3] = sb ? (v.w >> 4) & 0x0f0f0f0f : v.w & 0x0f0f0f0f;
+                    c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, false, bw, c, false);
                 }
-                const int sc = sb ? sc1 : sc0, mn = sb ? m1 : m0;
+                const float fs = dm.x * float(sb ? sc1 : sc0), fm = dm.y * float(sb ? m1 : m0);
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const int col = 2 * i + hk;
-                    if (c0 + col < ncols) {
-                        const float2 ds = __half22float2(x[std::size_t(c0 + col) * x_stride + sub].ds);
-                        acc[i] += dm.x * float(sc) * ds.x * float(c[i]) - dm.y * float(mn) * ds.y;
+                    if (c0 + 2 * i + hk < ncols) {
+                        const float2 ds = __half22float2(x[std::size_t(c0 + 2 * i + hk) * x_stride + sub].ds);
+                        acc[i] += fs * ds.x * float(c[i]) - fm * ds.y;
                     }
                 }
             }
         }
+        cur = nxt;
     }
     if (wp > 0) {
 #pragma unroll
