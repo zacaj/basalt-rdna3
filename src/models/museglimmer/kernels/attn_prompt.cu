@@ -14,11 +14,80 @@
 #include <stdexcept>
 
 #if defined(__HIP_PLATFORM_AMD__)
-// The tensor-copy (TMA) producer ring has no RDNA3 form: a prompt chunk's attention on HIP runs through the decode attention's
-// kernels instead (hip-port/glimmer-q4k-plan.md), so this entry is never called there.
+// The tensor-copy (TMA) producer ring has no RDNA3 form. A prompt chunk's attention on HIP is attn_decode over the chunk's
+// rows (each at its own position over the cache the rows' attn_prep wrote, as a decode window does): the same fp16 tensor-core
+// kernels, the output gated as bf16 and widened to the fp32 rows this entry returns. A row reads its whole key window from
+// the cache, so a long chunk costs more than the flash-style tile sharing of the NVIDIA kernel.
+#include <cuda_runtime.h>
+
+#include <mutex>
+#include <string>
+
+#include "basalt/kernels/bf16_bits.hpp"
+
 namespace basalt::models::museglimmer {
-void attn_prompt(const AttnPrompt&, int, void*) {
-    throw std::runtime_error("museglimmer attn_prompt: the tensor-copy prompt attention is not ported to HIP");
+namespace {
+
+__global__ void prompt_pos_kernel(int32_t* pos, int64_t pos0, int rows) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r < rows) pos[r] = (int32_t) (pos0 + r);
+}
+__global__ void prompt_widen_kernel(const uint16_t* in, float* out, int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        out[i] = basalt::kernels::f32_from_bf16(in[i]);
+}
+
+/// Grow-only per-device scratch (the prompt path is not graph-captured; a regrow waits for the device).
+struct Scratch {
+    void* base = nullptr;
+    size_t bytes = 0;
+};
+Scratch g_scratch[16];
+std::mutex g_scratch_mu;
+
+void* scratch(size_t bytes) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    std::lock_guard<std::mutex> lock(g_scratch_mu);
+    Scratch& s = g_scratch[dev & 15];
+    if (s.bytes < bytes) {
+        cudaDeviceSynchronize();
+        if (s.base) cudaFree(s.base);
+        s.base = nullptr;
+        s.bytes = 0;
+        if (cudaMalloc(&s.base, bytes) != cudaSuccess) {
+            cudaGetLastError();
+            throw std::runtime_error("museglimmer attn_prompt: no memory for the prompt attention's scratch");
+        }
+        s.bytes = bytes;
+    }
+    return s.base;
+}
+
+}  // namespace
+
+void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
+    if (rows <= 0) return;
+    const cudaStream_t st = (cudaStream_t) stream;
+    const size_t row_elems = (size_t) p.sh.n_head * p.sh.hd;
+    const size_t scr = attn_scratch_floats(rows, p.sh.n_head, p.sh.hd) * sizeof(float);
+    const size_t pos_bytes = ((size_t) rows * 4 + 255) / 256 * 256, act_bytes = ((size_t) rows * row_elems * 2 + 255) / 256 * 256;
+    uint8_t* base = static_cast<uint8_t*>(scratch(pos_bytes + act_bytes + scr));
+    int32_t* pos = reinterpret_cast<int32_t*>(base);
+    void* act = base + pos_bytes;
+    float* scratch_f = reinterpret_cast<float*>(base + pos_bytes + act_bytes);
+    prompt_pos_kernel<<<(rows + 255) / 256, 256, 0, st>>>(pos, p.pos0, rows);
+    Attn a;
+    a.q = p.q, a.pos = pos, a.gate = p.gate, a.ld_gate = p.ld_gate, a.sh = p.sh, a.kv_type = p.kv_type;
+    a.kv.c[0] = p.kv;
+    a.max_keys = p.sh.window > 0 ? p.sh.window : p.pos0 + rows;
+    a.scratch = scratch_f;
+    a.act = act;
+    attn_decode(a, rows, stream);
+    const int64_t n = (int64_t) rows * (int64_t) row_elems;
+    prompt_widen_kernel<<<(unsigned) std::min<int64_t>((n + 255) / 256, 65535), 256, 0, st>>>(static_cast<const uint16_t*>(act), p.out, n);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("museglimmer attn_prompt: ") + cudaGetErrorString(e));
 }
 }  // namespace basalt::models::museglimmer
 #else
