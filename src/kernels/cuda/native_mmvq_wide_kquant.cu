@@ -441,6 +441,11 @@ namespace detail {
 
 bool launch_kquant_wide(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                         int n_in, int n_out, int ncols, void* stream) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // the masked-MMA kernels have no AMD body (they trap): the caller's tiled launches run instead
+    (void) ggml_type, (void) weights, (void) x_q8_1, (void) y, (void) n_in, (void) n_out, (void) ncols, (void) stream;
+    return false;
+#endif
     const int sms = wide_device_sms();
     const int cap = sms > 0 ? kquant_wide_mma_ready() : 0;
     if (cap == 0) return false;

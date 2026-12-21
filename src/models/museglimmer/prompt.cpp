@@ -102,6 +102,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
 }
 
 uint64_t PromptPath::bytes(const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8) {
+    if (g.q4k) return 0;   // a Q4_K pack reads its prompts in decode windows (session_prompt.cpp)
     PromptPath p;
     Carve c;
     p.layout(c, g, drafter, has_stq, stage_cells, mx8);
@@ -123,6 +124,7 @@ PromptPath::~PromptPath() {
 
 bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
     m_ = &m;
+    if (m.geo().q4k) return true;
     const bool use_draft = m.has_drafter();
     if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
         (use_draft && cudaMallocHost((void**) &cpos_h_, 3 * (size_t) kChunk * 4) != cudaSuccess) ||

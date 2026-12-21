@@ -67,6 +67,8 @@ struct Shared {
     float* mx_gu = nullptr;                                              // the MLP's gate and up rows [2][R][n_ff]
     wg::Workspace ws;                                                    // the products' split-K sums
     StqDecodeScratch stq;                                                // dense STQ decode scratch (when pack.has_stq)
+    float *q4_g = nullptr, *q4_u = nullptr;                              // a Q4_K pack's MLP gate and up rows [R][n_ff]
+    void* q8 = nullptr;                                                  // a Q4_K pack's q8_1 activation rows (native_q8_1_bytes of the widest input)
     float* attn_scr = nullptr;
     float* hraw = nullptr;                                               // raw head rows, reused by the drafter
     float* blog = nullptr;                                               // a batch's logits [R][V]
@@ -227,6 +229,7 @@ private:
     void product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st);
     void mx8_mlp(const Shared& x, const LayerWeights& w, int rows, cudaStream_t st);
     void body(int rows, int head, float* logits, bool tree = false);
+    void body_q4k(int rows, int head, float* logits, bool tree);   // session_q4k.cpp
     // layers l0 .. l1 - 1 on the rows in x (x.act holds layer l0's attention input; after the last layer x.xn holds the
     // final norm's output, else x.act the next layer's attention input), on stream st
     void layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree = false);

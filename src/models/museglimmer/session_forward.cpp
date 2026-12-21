@@ -127,6 +127,7 @@ void Session::mx8_mlp(const Shared& x, const LayerWeights& w, int rows, cudaStre
 // head over the last `head` rows into `logits` ([head][V], scaled and softcapped). Every product is the release's NVFP4
 // weights against bf16 activations (A16); an 8-bit pack's are its MXFP8 weights against those rows rounded to Q8_1.
 void Session::body(int rows, int head, float* logits, bool tree) {
+    if (g_.q4k) return body_q4k(rows, head, logits, tree);
     Shared& x = *x_;
     const int E = g_.n_embd;
     const int32_t* tok = x.io;

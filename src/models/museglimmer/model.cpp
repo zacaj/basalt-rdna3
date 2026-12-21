@@ -34,6 +34,7 @@ constexpr uint64_t kMiB = 1ull << 20;
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeNvfp4Planes = 45;
+constexpr int kTypeQ4K = 12;
 
 // --kv's word as the cache format (the adapter checked it: fp16, fp8, int8 or nvfp4)
 KvType kv_type_of(const std::string& kv) {
@@ -177,6 +178,23 @@ void* MuseGlimmerModel::device_buf(uint64_t bytes) {
 float* MuseGlimmerModel::norm(const std::string& name, bool centered, std::string& err) {
     const int64_t E = pack_.geo.n_embd;
     const TensorRef* t = pack_.find(name);
+    if (pack_.geo.q4k) {   // a Q4_K pack's norms are F32 factors already (the GGUF folds the 1 + w in)
+        if (!t || t->type != kTypeF32 || t->bytes != (uint64_t) E * 4) {
+            err = name + (t ? " is not F32 [n_embd]" : " is missing");
+            return nullptr;
+        }
+        std::vector<float> f((size_t) E);
+        if (!platform::pread_all(fd_, f.data(), t->bytes, t->offset)) {
+            err = "cannot read " + name;
+            return nullptr;
+        }
+        float* p = (float*) device_buf((uint64_t) E * 4);
+        if (!p || core::device_copy(p, f.data(), f.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "out of device memory loading " + name;
+            return nullptr;
+        }
+        return p;
+    }
     if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) E * 2) {
         err = name + (t ? " is not BF16 [n_embd]" : " is missing");
         return nullptr;
@@ -279,6 +297,33 @@ bool MuseGlimmerModel::mx8_mat(const std::string& name, int64_t rows, int64_t K,
     return true;
 }
 
+bool MuseGlimmerModel::q4_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Q4Mat& m, std::string& err) {
+    const TensorRef* t = pack_.find(name + ".weight");
+    const uint64_t want = (uint64_t) rows * (uint64_t) (K / 256) * 144;
+    if (!t || t->type != kTypeQ4K || K % 256 || t->bytes != want || t->shape.size() != 2 || (int64_t) t->shape[0] != K ||
+        (int64_t) t->shape[1] != rows) {
+        err = name + ".weight" + (t ? " is not Q4_K [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
+        return false;
+    }
+    void* p = device_buf(t->bytes);
+    if (!p) {
+        err = "out of device memory loading " + name;
+        return false;
+    }
+    core::LoadItem it;
+    it.file = file;
+    it.off = t->offset;
+    it.bytes = t->bytes;
+    it.dev = p;
+    it.device = load_dev_;
+    reads.add(it);
+    m.w = static_cast<uint8_t*>(p);
+    m.rows = rows;
+    m.K = K;
+    weight_bytes_ += t->bytes;
+    return true;
+}
+
 bool MuseGlimmerModel::proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
                                 Mat& nv, StqMat& stq, std::string& err) {
     const TensorRef* t = pack_.find(name + ".weight");
@@ -353,9 +398,13 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const int64_t E = g.n_embd, Vr = g.vocab_rows();
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
 
-    if (pack_.mx8 ? !mx8_mat("token_embd", Vr, E, reads, file, embd_, err) || !mx8_mat("output", Vr, E, reads, file, head_, err)
-                  : !mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err))
+    if (g.q4k) {
+        if (cut_.split()) return fail("a Q4_K pack does not run in gpu-mode split");
+        if (!q4_mat("token_embd", Vr, E, reads, file, q4_embd_, err) || !q4_mat("output", Vr, E, reads, file, q4_head_, err)) return fail(err);
+    } else if (pack_.mx8 ? !mx8_mat("token_embd", Vr, E, reads, file, embd_, err) || !mx8_mat("output", Vr, E, reads, file, head_, err)
+                         : !mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err)) {
         return fail(err);
+    }
     // [split] the final norm runs in the last layer's ffn_end: on that layer's card
     load_dev_ = device_of(card_of(g.n_layers - 1));
     if (!(output_norm_ = norm("output_norm.weight", false, err))) return fail(err);
@@ -436,7 +485,13 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             load_dev_ = device_of(card_of(l));
             w.rope = w.sh.window > 0 ? rope_swa_[(size_t) card_of(l)] : rope_full_;
             const uint64_t before = weight_bytes_;
-            if (pack_.mx8) {
+            if (g.q4k) {
+                if (!q4_mat(b + "attn_q", qd, E, layer_reads, layer_file, w.q4_q, err) || !q4_mat(b + "attn_k", kd, E, layer_reads, layer_file, w.q4_k, err) ||
+                    !q4_mat(b + "attn_v", kd, E, layer_reads, layer_file, w.q4_v, err) || !q4_mat(b + "attn_gate", qd, E, layer_reads, layer_file, w.q4_g, err) ||
+                    !q4_mat(b + "attn_output", E, qd, layer_reads, layer_file, w.q4_o, err) || !q4_mat(b + "ffn_gate", g.n_ff, E, layer_reads, layer_file, w.q4_gate, err) ||
+                    !q4_mat(b + "ffn_up", g.n_ff, E, layer_reads, layer_file, w.q4_up, err) || !q4_mat(b + "ffn_down", E, g.n_ff, layer_reads, layer_file, w.q4_down, err))
+                    return false;
+            } else if (pack_.mx8) {
                 if (!mx8_mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, layer_reads, layer_file, w.qgkv, err) ||
                     !mx8_mat(b + "attn_output", E, qd, layer_reads, layer_file, w.o, err) ||
                     !mx8_mat(b + "ffn_gate_up", 2 * (int64_t) g.n_ff, E, layer_reads, layer_file, w.gate_up, err) ||
@@ -462,6 +517,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             if (!w.attn_norm || !(w.post_attn = norm(b + "post_attention_norm.weight", true, err)) ||
                 !(w.ffn_norm = norm(b + "ffn_norm.weight", true, err)) || !(w.post_ffw = norm(b + "post_ffw_norm.weight", true, err)))
                 return false;
+            if (g.q4k) continue;   // no activation scales: the products read q8_1 rows
             if (pack_.mx8) continue;   // no static activation scales: the prompt path rounds an 8-bit pack's rows per block
             const bool need_gu_scale = !w.stq_gate.blob || !w.stq_up.blob;
             const bool need_down_scale = !w.stq_down.blob;
@@ -530,7 +586,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     ctx_ = want;
     basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s on the card (projections, embedding and head); context %lld x %llu sessions, %s KV",
                       (double) weight_bytes_ / (double) kGiB,
-                      pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4 as the release stores them", (long long) ctx_,
+                      g.q4k ? "Q4_K as the GGUF stores it" : pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4 as the release stores them", (long long) ctx_,
                       (unsigned long long) n_sess, kv_name(kv_));
     return {};
 }

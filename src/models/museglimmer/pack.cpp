@@ -72,6 +72,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         return j && j->is_number() ? j->num() : 0.0;
     };
     Geometry& g = p.geo;
+    if (const Json* w = meta.get("weights"); w && w->is_string() && w->s == "q4_k") g.q4k = true;
     g.n_layers = (int) num("block_count");
     g.n_embd = (int) num("embedding_length");
     g.n_ff = (int) num("feed_forward_length");
@@ -86,7 +87,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     g.rope_base = (float) num("rope.freq_base");
     g.out_mult = (float) num("output_multiplier");
     g.softcap = (float) num("final_logit_softcapping");
-    g.image_token = (int) num("image_token_id");
+    g.image_token = g.q4k ? -1 : (int) num("image_token_id");   // (a Q4_K pack is text only)
     g.context_length = (int64_t) num("context_length");
     if (const Json* t = kv->get("tokenizer.ggml.tokens")) g.n_vocab = (int) t->count;
     if (!missing.empty()) {

@@ -3,7 +3,7 @@ if(BASALT_BACKEND STREQUAL "HIP")
   # the dense STQ-Trellis kernels (and the block-scaled mxf8f6f4 MMA) have no RDNA3 form: stubs that refuse an STQ pack
   set(_glimmer_kernel_srcs src/models/museglimmer/kernels/attn.cu src/models/museglimmer/kernels/attn_mma.cu
     src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/glue.cu
-    src/models/museglimmer/kernels/stq_hip_stubs.cpp)
+    src/models/museglimmer/kernels/q4k_ops.cu src/models/museglimmer/kernels/stq_hip_stubs.cpp)
   add_library(museglimmer_kernels STATIC ${_glimmer_kernel_srcs})
   target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(museglimmer_kernels PUBLIC ${_gpu_runtime_target})
@@ -15,14 +15,14 @@ else()
   add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu src/models/museglimmer/kernels/attn_mma.cu
     src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/glue.cu
     src/models/museglimmer/kernels/stq_dense.cu src/models/museglimmer/kernels/stq_dense_ws.cu
-    src/models/museglimmer/kernels/stq_prompt.cu)
+    src/models/museglimmer/kernels/stq_prompt.cu src/models/museglimmer/kernels/q4k_ops.cu)
   set_target_properties(museglimmer_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # packed E2M1 KV decode
   target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(museglimmer_kernels PUBLIC museglimmer_stq_mxfp8 ${_gpu_runtime_target})
 endif()
 add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/models/museglimmer/pack.cpp src/models/museglimmer/model.cpp
   src/models/museglimmer/prompt.cpp src/models/museglimmer/session.cpp src/models/museglimmer/session_decode.cpp
-  src/models/museglimmer/session_forward.cpp src/models/museglimmer/session_prompt.cpp src/models/museglimmer/session_state.cpp
+  src/models/museglimmer/session_forward.cpp src/models/museglimmer/session_q4k.cpp src/models/museglimmer/session_prompt.cpp src/models/museglimmer/session_state.cpp
   src/models/museglimmer/drafter.cpp src/models/museglimmer/drafter_load.cpp
   src/models/museglimmer/batch_draft.cpp)
 target_include_directories(model_museglimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src

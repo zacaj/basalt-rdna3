@@ -2,6 +2,7 @@
 // own buffers, and make_session.
 #include "models/museglimmer/session_internal.hpp"
 #include "basalt/core/alloc_granule.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 
 namespace basalt::models::museglimmer {
 
@@ -22,6 +23,10 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     s.x = f(R * E), s.tmp = f(R * E), s.mlp = f(R * E), s.xn = f(R * E);
     s.qg = f(R * QG), s.qp = f(R * qd);
+    if (g.q4k) {
+        s.q4_g = f(R * g.n_ff), s.q4_u = f(R * g.n_ff);
+        s.q8 = a(basalt::kernels::native_q8_1_bytes((int) std::max<int64_t>(std::max<int64_t>(E, qd), g.n_ff), (int) R));
+    }
     s.act = a(wg::act_bytes(std::max<int64_t>(E, qd)));
     if (mx8) {
         s.mx_in = f(R * std::max<int64_t>(E, qd));

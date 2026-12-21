@@ -58,6 +58,12 @@ struct Mat {
     int64_t rows = 0, K = 0;
 };
 
+/// A Q4_K matrix [rows][K] as the GGUF stores it (144-byte blocks of 256 values per row), on the card.
+struct Q4Mat {
+    const uint8_t* w = nullptr;
+    int64_t rows = 0, K = 0;
+};
+
 struct LayerWeights {
     LayerShape sh;
     RopeTab rope;                         ///< the layer kind's rotary tables (a global layer's rotate nothing)
@@ -67,6 +73,7 @@ struct LayerWeights {
     Mat qgkv, o, gate, up, down;          ///< qgkv: rows q [n_head hd], gate [n_head hd], k [n_kv hd], v [n_kv hd]
     Mat gate_up;                          ///< an 8-bit pack's MLP input matrices as one: gate's n_ff rows, then up's
     StqMat stq_qgkv, stq_o, stq_gate, stq_up, stq_down;   ///< non-null blob when that projection is STQ_PAIR1
+    Q4Mat q4_q, q4_k, q4_v, q4_g, q4_o, q4_gate, q4_up, q4_down;   ///< a Q4_K pack's projections (g: the attention's output gate)
     /// the release's static activation scales of the MLP (device fp32 scalars), for the prompt path's W4A4 MLP: gate's
     /// (the release gives up the same one) and down's
     const float *in_gate_up = nullptr, *in_down = nullptr;
@@ -96,6 +103,8 @@ public:
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
     const Mat& embedding() const { return embd_; }            ///< [vocab_rows][n_embd], NVFP4 or MXFP8 (Pack::mx8)
     const Mat& head() const { return head_; }                 ///< [vocab_rows][n_embd], the same
+    const Q4Mat& embedding_q4() const { return q4_embd_; }    ///< a Q4_K pack's: [n_vocab][n_embd]
+    const Q4Mat& head_q4() const { return q4_head_; }
     const float* output_norm() const { return output_norm_; }
     KvType kv_type() const { return kv_; }
     /// The format layer `l`'s cells take (kernels.hpp layer_kv: --kv nvfp4 keeps the window layers fp16).
@@ -133,6 +142,7 @@ public:
 private:
     float* norm(const std::string& name, bool centered, std::string& err);
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
+    bool q4_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Q4Mat& m, std::string& err);
     bool proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& nv, StqMat& stq, std::string& err);
     bool mx8_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
@@ -160,6 +170,7 @@ private:
     std::vector<std::pair<int, void*>> dev_; ///< every device allocation and its device, freed with the model
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
+    Q4Mat q4_embd_, q4_head_;
     std::unique_ptr<DraftWeights> draft_;
     float* output_norm_ = nullptr;
     std::vector<RopeTab> rope_swa_;          ///< per card
