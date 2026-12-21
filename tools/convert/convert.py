@@ -356,6 +356,7 @@ def convert(a) -> None:
         if not arch.side_sections:
             arch.check(kv, own)
         arch.check_tensors({n: t for n, _, _, _, t in tensors})
+        arch.finish_kv(kv, tensors)
         for k, v in arch.sampling_kv.items():
             kv.setdefault(k, v)
         hf_meta = arch.hf_meta(hf_dir) if hf_dir else {}

@@ -76,6 +76,10 @@ class Arch:
     def check_tensors(self, tensors: dict) -> None:
         """Raise ConvertError when any source tensor's type or layout does not fit this architecture."""
 
+    def finish_kv(self, kv: dict, tensors: list) -> None:
+        """Rewrites `kv` in place before it is written as meta.gguf_kv: `tensors` are the source's (name, shard, offset, size,
+        info) rows, for a value only the weights hold."""
+
 
 REGISTRY: dict[str, Arch] = {}
 
@@ -87,5 +91,5 @@ def register(arch: Arch, *names: str) -> None:
 
 def for_architecture(name) -> Arch:
     """The rules for `general.architecture`; an architecture without its own entry is converted as Flash-Next."""
-    from . import qwen4exp, deepseek41, hy4flash, glm5next  # noqa: F401  (register themselves)
+    from . import qwen4exp, deepseek41, hy4flash, glm5next, museglimmer  # noqa: F401  (register themselves)
     return REGISTRY.get(name) or REGISTRY["qwen4exp"]
