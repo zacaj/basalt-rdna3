@@ -57,7 +57,7 @@ constexpr const char* kv_name(KvType t) {
 /// every layer.
 constexpr KvType layer_kv(KvType t, bool window) { return t == KvType::N4 && window ? KvType::F16 : t; }
 /// Bytes of one code (I8, F8) or value (F16).
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 __host__ __device__
 #endif
 constexpr int kv_elem_bytes(KvType t) { return t == KvType::F16 ? 2 : 1; }
@@ -66,7 +66,7 @@ constexpr int kKvGroup4 = 16;  ///< N4: channels an E4M3 scale
 /// Bytes of a cell (one position's keys, or values, of n_kv heads of hd): the codes [n_kv][hd], then for I8 the scales
 /// [n_kv][hd / kKvGroup] (fp16), padded to 16 bytes. N4: the packed codes [n_kv][hd / 2] (channel 2i in byte i's low
 /// nibble), then the scales [n_kv][hd / 16] (E4M3 bytes), padded to 16 bytes.
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 __host__ __device__
 #endif
 constexpr int64_t kv_cell_bytes(KvType t, int n_kv, int hd) {
@@ -87,7 +87,7 @@ struct SegKv {
 };
 /// Head `h`'s first element (of `eb` bytes) in cell `cell` of a cache of n_kv heads of `hd` elements, cells `cs` bytes apart
 /// (0: end to end).
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 __host__ __device__
 #endif
 inline int64_t kv_elem(int64_t cs, int64_t cell, int n_kv, int h, int hd, int eb) {
@@ -107,7 +107,7 @@ struct KvSegs {
 /// sit at their own positions.
 constexpr int kTreeSlots = 1 + 64;
 /// The cell position of key `key` of a row whose table is `t` (null: the key's own position).
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 __host__ __device__
 #endif
 inline int64_t tree_cell(const int32_t* t, int64_t key) {

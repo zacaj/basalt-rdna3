@@ -25,6 +25,9 @@ typedef hipblasLtMatmulHeuristicResult_t cublasLtMatmulHeuristicResult_t;
 #define cublasLtMatmul hipblasLtMatmul
 #define CUBLASLT_MATMUL_DESC_TRANSA HIPBLASLT_MATMUL_DESC_TRANSA
 #define CUBLASLT_MATMUL_DESC_TRANSB HIPBLASLT_MATMUL_DESC_TRANSB
+typedef hipblasLtPointerMode_t cublasLtPointerMode_t;
+#define CUBLASLT_MATMUL_DESC_POINTER_MODE HIPBLASLT_MATMUL_DESC_POINTER_MODE
+#define CUBLASLT_POINTER_MODE_DEVICE HIPBLASLT_POINTER_MODE_DEVICE
 #define CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES
 #define CUBLASLT_ALGO_CONFIG_SPLITK_NUM 0
 inline hipblasStatus_t cublasLtMatmulAlgoConfigGetAttribute(const cublasLtMatmulAlgo_t*, int, void*, size_t, size_t*) {

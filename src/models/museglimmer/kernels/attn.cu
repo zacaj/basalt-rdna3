@@ -10,6 +10,7 @@
 #include "stq_pair_common.cuh"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/ptx_compat.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -86,7 +87,7 @@ __device__ __forceinline__ void warm_keys(const Prep& p, int rows) {
         const int64_t cell = key % c.cap;
         const int64_t off = (int64_t) j * 128 < len ? (int64_t) j * 128 : len - 1;
         const uint8_t* a = static_cast<const uint8_t*>(kind ? c.v : c.k) + cell * (kind ? vs : ks) + off;
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(a));
+        bk::prefetch_l2(a);
     }
 }
 

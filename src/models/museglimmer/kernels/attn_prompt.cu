@@ -9,8 +9,20 @@
 // The m16n8k16 fragment use (the scores' accumulators reused as the probabilities' A fragments, keys and values through
 // ldmatrix) follows FlashAttention-2 as llama.cpp's fattn-mma-f16 lays it out (MIT). The softmax is online, in fp32,
 // base 2 (the hardware's ex2); a row's output is multiplied by sigmoid of its gate as it is stored.
-#include "basalt/kernels/pdl.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+
+#include <stdexcept>
+
+#if defined(__HIP_PLATFORM_AMD__)
+// The tensor-copy (TMA) producer ring has no RDNA3 form: a prompt chunk's attention on HIP runs through the decode attention's
+// kernels instead (hip-port/glimmer-q4k-plan.md), so this entry is never called there.
+namespace basalt::models::museglimmer {
+void attn_prompt(const AttnPrompt&, int, void*) {
+    throw std::runtime_error("museglimmer attn_prompt: the tensor-copy prompt attention is not ported to HIP");
+}
+}  // namespace basalt::models::museglimmer
+#else
+#include "basalt/kernels/pdl.hpp"
 #include "kv_fp4.cuh"
 
 #include <cuda.h>
@@ -204,7 +216,7 @@ struct Cfg {
 };
 
 template <int KF, int kKeys, int kStages, int kRawStages, bool kSlabs>
-__global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads, 1)
+__global__ void __launch_bounds__((Cfg<KF, kKeys, kStages, kRawStages>::kThreads), 1)
     attn_prompt_kernel(const __grid_constant__ PromptArgs a, int rows) {
     using C = Cfg<KF, kKeys, kStages, kRawStages>;
     static_assert(!kSlabs || C::kSelf);
@@ -660,3 +672,5 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
 }
 
 }  // namespace basalt::models::museglimmer
+
+#endif   // HIP
