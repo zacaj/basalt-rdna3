@@ -20,6 +20,7 @@
 #include "native_mmvq_wide_common.cuh"
 
 #include <atomic>
+#include <cstdint>
 #include <cstdlib>
 #include <mutex>
 #include <type_traits>
@@ -407,14 +408,18 @@ native_q4k_wmma_kernel(const WideQ4KBlock* __restrict__ w, const WideQ81Block* _
             for (int sb = 0; sb < 2; ++sb) {
                 const int sub = kb * 8 + 2 * j + sb;
                 WmmaV8 c = {0, 0, 0, 0, 0, 0, 0, 0};
-                const uint32_t dsw = have ? *reinterpret_cast<const uint32_t*>(&xf[sub].ds) : 0u;
+                uint32_t dsw = have ? *reinterpret_cast<const uint32_t*>(&xf[sub].ds) : 0u;
+                int isum = 0;   // this lane's column's exact byte sum (the one-column kernel's d2)
 #pragma unroll
                 for (int s = 0; s < 2; ++s) {
                     WmmaV4 a = {0, 0, 0, 0};
                     if (have) {
                         const int* qa = reinterpret_cast<const int*>(xf[sub].qs + 16 * s);
 #pragma unroll
-                        for (int e = 0; e < 4; ++e) a[e] = qa[e];
+                        for (int e = 0; e < 4; ++e) {
+                            a[e] = qa[e];
+                            isum = DP4A(0x01010101, a[e], isum);
+                        }
                     }
                     const int4 v = cur.q[2 * j + s];
                     WmmaV4 bw;
@@ -425,14 +430,14 @@ native_q4k_wmma_kernel(const WideQ4KBlock* __restrict__ w, const WideQ81Block* _
                     c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, false, bw, c, false);
                 }
                 const float fs = dm.x * float(sb ? sc1 : sc0), fm = dm.y * float(sb ? m1 : m0);
+                // d8 (half, low) and the exact byte sum (int16, high) of this lane's column travel in one word; column
+                // 2i + hk's is in lane 2i + hk (< 16)
+                dsw = (dsw & 0xffffu) | (uint32_t(isum) << 16);
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-{
-                        // column 2i + hk's scales sit in lane 2i + hk (< 16) of the fragment loads above
-                        const uint32_t dsb = __shfl(dsw, 2 * i + hk, 32);
-                        const float2 ds = __half22float2(*reinterpret_cast<const half2*>(&dsb));
-                        acc[i] += fs * ds.x * float(c[i]) - fm * ds.y;
-                    }
+                    const uint32_t dsb = __shfl(dsw, 2 * i + hk, 32);
+                    const float d8 = __half2float(__ushort_as_half(uint16_t(dsb)));
+                    acc[i] += d8 * (fs * float(c[i]) - fm * float(int(dsb) >> 16));
                 }
             }
         }
@@ -448,6 +453,140 @@ native_q4k_wmma_kernel(const WideQ4KBlock* __restrict__ w, const WideQ81Block* _
         const int col = c0 + 2 * i + hk;
         if (col < ncols) y[std::size_t(col) * n_out + row0 + n] = acc[i] + part[0][i][lane] + part[1][i][lane] + part[2][i][lane];
     }
+}
+
+// ---- RDNA3 Q4_K prompt GEMM: 64 rows x 64 columns a CTA, LDS-staged (the MMQ shape) -----------------------------------
+// 4 waves, each owning 32 rows x 32 columns (2x2 wmma tiles of the kernel above), all of K. Per 256-wide K step the CTA
+// holds its 64 rows' Q4_K blocks (9 KB) and its 64 columns' 8 Q8_1 blocks (18 KB) in LDS, raw as they lie in memory (a
+// column's row stride 73 dwords, odd, so a 16-lane fragment read of one dword a lane hits 16 distinct banks); every wave
+// reads its fragments from there, so one global load serves 2 wmma tiles of either operand. A step issues all its
+// 16-byte global loads, waits for the readers of the last step, then writes LDS (two barriers a step; other CTAs on the
+// SIMD cover the load latency: staging registers and the math's are never live together). Double-buffering the
+// staging through registers spilled (256 VGPRs, 336 B scratch, 2 waves a SIMD) and was no faster.
+// Needs 16-byte aligned weights and activations (the launcher checks). Scales are applied as in native_q4k_wmma_kernel.
+constexpr int kMmqXs = 73;   // dwords of one activation column in LDS: 8 Q8_1 blocks of 9 dwords + 1
+__global__ void __launch_bounds__(128)
+native_q4k_mmq_kernel(const WideQ4KBlock* __restrict__ w, const WideQ81Block* __restrict__ x, float* __restrict__ y,
+                      int n_in, int n_out, int ncols) {
+    __shared__ __attribute__((aligned(16))) uint32_t sw[64 * 36];       // [row][144 bytes]
+    __shared__ uint32_t sx[64 * kMmqXs];
+    __shared__ uint32_t sxs[4][256];                                    // [wave][column of its 32][sub]: d8 and the byte sum                                // [col][8 blocks of (ds, 8 qs dwords)]
+    const int tid = int(threadIdx.x), wp = tid >> 5, lane = tid & 31, n = lane & 15, hk = lane >> 4;
+    const int row0 = int(blockIdx.x) * 64, c0 = int(blockIdx.y) * 64;
+    const int nb = n_in / detail::kWideQK, x_stride = n_in / detail::kWideQ8K;
+    const int wr0 = (wp & 1) * 32, wc0 = (wp >> 1) * 32;
+    // this thread's share of a step's global-to-LDS copy: weights 576 chunks of 16 B, activations 1152 (addresses are
+    // recomputed from the chunk number: holding them in registers across the math cost 40 VGPRs and spilled)
+    uint4 rw[5], rx[9];
+    const WideQ4KBlock* wb = w + std::size_t(row0) * nb;
+    const WideQ81Block* xb0 = x + std::size_t(c0) * x_stride;
+    auto load = [&](int kb) {
+#pragma unroll
+        for (int q = 0; q < 5; ++q) {
+            const int id = tid + 128 * q, row = id / 9, cc = id - row * 9;
+            if (q < 4 || tid < 64) rw[q] = reinterpret_cast<const uint4*>(wb + std::size_t(row) * nb + kb)[cc];
+        }
+#pragma unroll
+        for (int q = 0; q < 9; ++q) {
+            const int id = tid + 128 * q, col = id / 18, cc = id - col * 18;
+            rx[q] = c0 + col < ncols ? reinterpret_cast<const uint4*>(xb0 + std::size_t(col) * x_stride + kb * 8)[cc] : uint4{0, 0, 0, 0};
+        }
+    };
+    auto store = [&]() {
+#pragma unroll
+        for (int q = 0; q < 5; ++q) {
+            const int id = tid + 128 * q, row = id / 9, cc = id - row * 9;
+            if (q < 4 || tid < 64) *reinterpret_cast<uint4*>(&sw[row * 36 + cc * 4]) = rw[q];
+        }
+#pragma unroll
+        for (int q = 0; q < 9; ++q) {
+            const int id = tid + 128 * q, col = id / 18, cc = id - col * 18, d = col * kMmqXs + cc * 4;
+            sx[d] = rx[q].x, sx[d + 1] = rx[q].y, sx[d + 2] = rx[q].z, sx[d + 3] = rx[q].w;
+        }
+    };
+    float acc[2][2][8];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 2; ++b)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[a][b][i] = 0.0f;
+    pdl_wait();
+    for (int kb = 0; kb < nb; ++kb) {
+        load(kb);              // the loads are in flight while the previous step's readers finish
+        __syncthreads();
+        store();
+        __syncthreads();
+        const uint32_t* cw = sw;
+        const uint32_t* cx = sx;
+        // this wave's 32 columns x 8 sub-blocks: d8 (half, low) and the exact byte sum of the 32 qs (int16, high) in one word
+        // (a wave's own LDS accesses stay in order: no barrier)
+        for (int p = lane; p < 256; p += 32) {
+            const uint32_t* bq = &cx[(wc0 + (p >> 3)) * kMmqXs + (p & 7) * 9];
+            int isum = 0;
+#pragma unroll
+            for (int e = 1; e < 9; ++e) isum = DP4A(0x01010101, int(bq[e]), isum);
+            sxs[wp][p] = (bq[0] & 0xffffu) | (uint32_t(isum) << 16);
+        }
+        asm volatile("" ::: "memory");
+        float2 dm[2];
+#pragma unroll
+        for (int rt = 0; rt < 2; ++rt) dm[rt] = __half22float2(*reinterpret_cast<const half2*>(&cw[(wr0 + 16 * rt + n) * 36]));
+#pragma unroll 1
+        for (int j = 0; j < 4; ++j) {
+            int sc0[2], sc1[2], m0[2], m1[2];
+#pragma unroll
+            for (int rt = 0; rt < 2; ++rt)
+                decode_q45_scales(reinterpret_cast<const uint8_t*>(&cw[(wr0 + 16 * rt + n) * 36 + 1]), j, sc0[rt], sc1[rt], m0[rt], m1[rt]);
+#pragma unroll 1
+            for (int sb = 0; sb < 2; ++sb) {
+                const int sub = 2 * j + sb;
+                WmmaV4 bw[2][2];   // [rt][s]
+#pragma unroll
+                for (int rt = 0; rt < 2; ++rt)
+#pragma unroll
+                    for (int s = 0; s < 2; ++s) {
+                        const int4 v = *reinterpret_cast<const int4*>(&cw[(wr0 + 16 * rt + n) * 36 + 4 + 8 * j + 4 * s]);
+                        bw[rt][s][0] = (v.x >> (4 * sb)) & 0x0f0f0f0f;
+                        bw[rt][s][1] = (v.y >> (4 * sb)) & 0x0f0f0f0f;
+                        bw[rt][s][2] = (v.z >> (4 * sb)) & 0x0f0f0f0f;
+                        bw[rt][s][3] = (v.w >> (4 * sb)) & 0x0f0f0f0f;
+                    }
+#pragma unroll
+                for (int ct = 0; ct < 2; ++ct) {
+                    WmmaV4 a[2];
+                    const uint32_t* xb = &cx[(wc0 + 16 * ct + n) * kMmqXs + sub * 9 + 1];
+#pragma unroll
+                    for (int s = 0; s < 2; ++s) a[s] = WmmaV4{int(xb[4 * s]), int(xb[4 * s + 1]), int(xb[4 * s + 2]), int(xb[4 * s + 3])};
+                    uint32_t dsw[8];
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) dsw[i] = sxs[wp][(16 * ct + 2 * i + hk) * 8 + sub];
+#pragma unroll
+                    for (int rt = 0; rt < 2; ++rt) {
+                        WmmaV8 c = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+                        for (int s = 0; s < 2; ++s)
+                            c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a[s], false, bw[rt][s], c, false);
+                        const float fs = dm[rt].x * float(sb ? sc1[rt] : sc0[rt]), fm = dm[rt].y * float(sb ? m1[rt] : m0[rt]);
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            const float d8 = __half2float(__ushort_as_half(uint16_t(dsw[i])));
+                            acc[rt][ct][i] += d8 * (fs * float(c[i]) - fm * float(int(dsw[i]) >> 16));
+                        }
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int ct = 0; ct < 2; ++ct)
+#pragma unroll
+        for (int rt = 0; rt < 2; ++rt)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int col = c0 + wc0 + 16 * ct + 2 * i + hk;
+                if (col < ncols) y[std::size_t(col) * n_out + row0 + wr0 + 16 * rt + n] = acc[rt][ct][i];
+            }
 }
 #endif
 
@@ -575,6 +714,15 @@ bool launch_kquant_wide(int ggml_type, const void* weights, const void* x_q8_1, 
 bool launch_q4k_wmma(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     static const bool off = [] { const char* e = std::getenv("BASALT_Q4K_WMMA"); return e && e[0] == '0'; }();
     if (off || ncols < 3 || n_out % 16 != 0 || n_in % 256 != 0) return false;
+    static const int mmq_min = [] { const char* e = std::getenv("BASALT_Q4K_MMQ_MIN"); return e ? std::atoi(e) : 64; }();
+    if (ncols >= mmq_min && n_out % 64 == 0 && reinterpret_cast<std::uintptr_t>(weights) % 16 == 0 &&
+        reinterpret_cast<std::uintptr_t>(x_q8_1) % 16 == 0) {
+        launch_pdl(native_q4k_mmq_kernel, dim3(unsigned(n_out / 64), unsigned((ncols + 63) / 64)), dim3(128), 0,
+                   static_cast<cudaStream_t>(stream), static_cast<const WideQ4KBlock*>(weights),
+                   static_cast<const WideQ81Block*>(x_q8_1), y, n_in, n_out, ncols);
+        wide_launch_check();
+        return true;
+    }
     launch_pdl(native_q4k_wmma_kernel, dim3(unsigned(n_out / 16), unsigned((ncols + 15) / 16)), dim3(128), 0,
                static_cast<cudaStream_t>(stream), static_cast<const WideQ4KBlock*>(weights),
                static_cast<const WideQ81Block*>(x_q8_1), y, n_in, n_out, ncols);

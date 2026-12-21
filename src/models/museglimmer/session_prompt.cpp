@@ -32,7 +32,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if (stop && !staged) break;
         const int64_t at = r.pos + t0;
         int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
-        if (g_.q4k) n = std::min(n, kRows);   // a Q4_K pack has no prompt path: every piece is a decode window
+        if (g_.q4k) n = std::min(n, kBatchRows);   // a Q4_K pack has no prompt path: every piece is a window of up to kBatchRows rows (the GEMM)
         if (!g_.q4k && (at + n - 1) % kChunk >= kRows) {   // the prompt path
             const int left = r.n_tokens - t0 - n;
             const int next = pipeline && !stop && left > kRows ? std::min(kChunk, left) : 0;
@@ -68,7 +68,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             ++windows;
         }
         t0 += n;
-        if (r.progress && (n > kRows || windows % 64 == 0 || t0 == r.n_tokens)) {
+        if (r.progress && (n > kRows || windows % 16 == 0 || t0 == r.n_tokens)) {
             cudaStreamSynchronize(stream_);
             r.progress(t0);
         }
