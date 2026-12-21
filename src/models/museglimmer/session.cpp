@@ -36,7 +36,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
         s.act_h = a(wg::act_bytes(g.n_ff));
     }
     s.attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, g.hd));   // (attn_rows' groups)
-    s.hraw = head ? f((g.q4k ? std::min<int64_t>(R, kRows) : R) * g.vocab_rows()) : nullptr;   // (a Q4_K pack's head runs over a decode window's rows)
+    s.hraw = head ? f((g.q4k ? std::min<int64_t>(R, kBatchRows) : R) * g.vocab_rows()) : nullptr;   // (a Q4_K pack's head runs over a batch window's rows at most, not a prompt window's)
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
     s.io = (int32_t*) a(2 * R * 4);
     s.tree = (int32_t*) a((size_t) kRows * (kTreeSlots + 1) * 4);
@@ -87,7 +87,7 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     {
         Shared s;
         lay_shared(s, g, g.q4k ? kQ4Rows : std::max(rows, window_rows(sessions)), sessions > 1, count, true, use_draft, pack.has_stq, pack.mx8);
-        if (sessions > 1) lay_shared(s, g, kRows, false, count, true, use_draft, pack.has_stq, pack.mx8);   // the side scratch
+        if (sessions > 1) lay_shared(s, g, g.q4k ? kQ4Rows : kRows, false, count, true, use_draft, pack.has_stq, pack.mx8);   // the side scratch
     }
     sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq, kv != KvType::F16 ? context : 0, pack.mx8));
     int32_t* pick = nullptr;
@@ -133,7 +133,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
     if (!prompt.init(m, err)) return false;
     if (m.sessions() > 1) {   // a slot's short prompt chunk beside the batch windows
         side = std::make_unique<Shared>();
-        if (!side->init(m, kRows, false, err)) return false;
+        if (!side->init(m, m.geo().q4k ? kQ4Rows : kRows, false, err)) return false;
     }
     return true;
 }
