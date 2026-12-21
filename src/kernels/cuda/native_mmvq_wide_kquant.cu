@@ -20,6 +20,7 @@
 #include "native_mmvq_wide_common.cuh"
 
 #include <atomic>
+#include <cstdlib>
 #include <mutex>
 #include <type_traits>
 
@@ -350,6 +351,88 @@ native_q45k_mma_wide_kernel(const std::conditional_t<IsQ5K, WideQ5KBlock, WideQ4
 #endif
 }
 
+
+#if defined(__HIP_PLATFORM_AMD__)
+// ---- RDNA3 Q4_K, 2..16 columns per CTA column-tile, on wmma_i32_16x16x16_iu8 ----------------------------------
+// One CTA = 16 weight rows x up to 16 columns, 4 waves splitting the K blocks. The activation fragment is the
+// builtin's A operand (row m = column, 16 k bytes per lane) and the unsigned nibbles are B (column n = weight row),
+// so the accumulator is transposed: lane l holds weight row l % 16 and columns 2i + l / 16 (i = 0..7), which makes
+// every per-row scale lane-local. One 16-byte load of qs feeds two sub-blocks (low / high nibbles). The min term uses
+// Q8_1's ds.y (d * sum), as upstream's vec_dot does: equal to the one-column kernel to float rounding, not bitwise.
+typedef int WmmaV4 __attribute__((ext_vector_type(4)));
+typedef int WmmaV8 __attribute__((ext_vector_type(8)));
+
+__global__ void __launch_bounds__(128)
+native_q4k_wmma_kernel(const WideQ4KBlock* __restrict__ w, const WideQ81Block* __restrict__ x, float* __restrict__ y,
+                       int n_in, int n_out, int ncols) {
+    __shared__ float part[3][8][32];
+    const int wp = int(threadIdx.x >> 5), lane = int(threadIdx.x & 31), n = lane & 15, hk = lane >> 4;
+    const int row0 = int(blockIdx.x) * 16, c0 = int(blockIdx.y) * 16;
+    const int nb = n_in / detail::kWideQK, x_stride = n_in / detail::kWideQ8K;
+    const WideQ4KBlock* wr = w + std::size_t(row0 + n) * nb;
+    const bool have = c0 + n < ncols;
+    const WideQ81Block* xf = x + std::size_t(have ? c0 + n : 0) * x_stride;   // this lane's activation fragment column
+    float acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+    pdl_wait();
+    for (int kb = wp; kb < nb; kb += 4) {
+        const WideQ4KBlock& b = wr[kb];
+        const float2 dm = __half22float2(b.dm);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int sc0, sc1, m0, m1;
+            decode_q45_scales(b.scales, j, sc0, sc1, m0, m1);
+            WmmaV4 lo[2], hi[2];
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                const int* q = reinterpret_cast<const int*>(b.qs + 32 * j + 16 * s);
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    lo[s][e] = q[e] & 0x0f0f0f0f;
+                    hi[s][e] = (q[e] >> 4) & 0x0f0f0f0f;
+                }
+            }
+#pragma unroll
+            for (int sb = 0; sb < 2; ++sb) {
+                const int sub = kb * 8 + 2 * j + sb;
+                WmmaV8 c = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+                for (int s = 0; s < 2; ++s) {
+                    WmmaV4 a = {0, 0, 0, 0};
+                    if (have) {
+                        const int* qa = reinterpret_cast<const int*>(xf[sub].qs + 16 * s);
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) a[e] = qa[e];
+                    }
+                    c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, false, sb ? hi[s] : lo[s], c, false);
+                }
+                const int sc = sb ? sc1 : sc0, mn = sb ? m1 : m0;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int col = 2 * i + hk;
+                    if (c0 + col < ncols) {
+                        const float2 ds = __half22float2(x[std::size_t(c0 + col) * x_stride + sub].ds);
+                        acc[i] += dm.x * float(sc) * ds.x * float(c[i]) - dm.y * float(mn) * ds.y;
+                    }
+                }
+            }
+        }
+    }
+    if (wp > 0) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) part[wp - 1][i][lane] = acc[i];
+    }
+    __syncthreads();
+    if (wp > 0) return;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int col = c0 + 2 * i + hk;
+        if (col < ncols) y[std::size_t(col) * n_out + row0 + n] = acc[i] + part[0][i][lane] + part[1][i][lane] + part[2][i][lane];
+    }
+}
+#endif
+
 // ---- Capability cache & dispatch ---------------------------------------------------------------
 
 std::mutex& kquant_wide_mutex() {
@@ -468,6 +551,19 @@ bool launch_kquant_wide(int ggml_type, const void* weights, const void* x_q8_1, 
     if (ggml_type == 12) return launch_q45k<false>(weights, x_q8_1, y, n_in, n_out, ncols, sms, cap, s);
     return false;
 }
+
+
+#if defined(__HIP_PLATFORM_AMD__)
+bool launch_q4k_wmma(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    static const bool off = [] { const char* e = std::getenv("BASALT_Q4K_WMMA"); return e && e[0] == '0'; }();
+    if (off || ncols < 5 || n_out % 16 != 0 || n_in % 256 != 0) return false;
+    launch_pdl(native_q4k_wmma_kernel, dim3(unsigned(n_out / 16), unsigned((ncols + 15) / 16)), dim3(128), 0,
+               static_cast<cudaStream_t>(stream), static_cast<const WideQ4KBlock*>(weights),
+               static_cast<const WideQ81Block*>(x_q8_1), y, n_in, n_out, ncols);
+    wide_launch_check();
+    return true;
+}
+#endif
 
 }  // namespace detail
 }  // namespace basalt::kernels

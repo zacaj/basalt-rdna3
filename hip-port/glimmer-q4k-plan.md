@@ -74,3 +74,10 @@ GPU busy ~60 ms per draft+verify round (plain step ~31 ms). Share of decode GPU 
 - 24%: `native_mmvq_multi_kernel<Q4KTraits,8,4,1>` (drafter, block 16 = 2 tiles of 8 cols, each tile re-reads the weights) 252 us/call, ~15 ms/round
 - 4%: attention mma, 3%: 1-col mmvq (head), rest small (rms/add_norm/ffn_end ~5%); BF16 selector (`mx_mmvq` type 30) only ~1.5%.
 Levers: speed up the multi-col Q4_K kernel (verify), run the drafter's 16 columns in one weight pass.
+
+### Q4_K wmma kernel (RDNA3, 5+ columns) - `native_q4k_wmma_kernel` in `native_mmvq_wide_kquant.cu`
+- 16 weight rows x 16 columns a CTA, 4 waves split the K blocks, `wmma_i32_16x16x16_iu8` with the activations as the builtin's A operand (so the accumulator is transposed and every row scale is lane-local); one 16-byte qs load feeds two sub-blocks. Min term from Q8_1 `ds.y` (upstream's way): ~1e-3 of the column max off the one-column kernel (not bitwise; `q4k_wmma_test`). `BASALT_Q4K_WMMA=0` turns it off.
+- Streaming from VRAM (`q4k_wmma_test`, weights rotated over 600 MB): 6656x19968 at 16 columns 924 -> 318 us, 8 columns 461 -> 234 us, 5 columns 309 -> 216 us; 2-4 columns no gain (~195 us, 2x the memory floor; latency-bound), so it only takes ncols >= 5.
+- End to end (dflash pack, `--spec N`, int8 KV, 250 tokens, temperature 0): plain 32.3 tok/s; spec 8: 44.5 (prose) / 65.2 (code); spec 16: 39.9 / 69.5; spec 3: 37.2 / 42.0. llama.cpp with the same drafter: 46 / 61. Prompt read 97 -> ~205 tok/s (16-column windows). Logit check unchanged (KLD 5.4e-4 / 5e-5, top-1 155/156). Greedy outputs differ from the pre-wmma ones at a near-tie (rounding), spec on/off differ the same way.
+- Caveat for A/B runs: a stale server on :3021 (a rocprofv3 wrapper kept the socket) answered runs for ~40 minutes of this session; check `ss -ltnp | grep 3021` and the log for "port in use".
+- Open: 2-4 column verify (55% of a spec-3 round) still ~2x its memory floor; default `--spec` (16) vs 8 for this pack (prose prefers 8, code 16).

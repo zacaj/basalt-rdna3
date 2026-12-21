@@ -399,6 +399,12 @@ target_include_directories(hip_unported_fault_test PRIVATE ${_gpu_include_direct
 target_link_libraries(hip_unported_fault_test PRIVATE ${_gpu_runtime_target})
 basalt_gpu_test(NAME hip_unported_fault_test COMMAND hip_unported_fault_test)
 endif()
+if(BASALT_BACKEND STREQUAL "HIP")   # RDNA3 Q4_K wmma kernel (native_mmvq_wide_kquant.cu): error vs the one-column kernel + timing
+add_executable(q4k_wmma_test tests/kernels/q4k_wmma_test.cpp)
+target_include_directories(q4k_wmma_test PRIVATE ${_gpu_include_directories})
+target_link_libraries(q4k_wmma_test PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME q4k_wmma_test COMMAND q4k_wmma_test)
+endif()
 add_executable(mmvq_wide_parity tests/kernels/mmvq_wide_parity.cpp)
 target_include_directories(mmvq_wide_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(mmvq_wide_parity PRIVATE kernels ${_gpu_runtime_target})

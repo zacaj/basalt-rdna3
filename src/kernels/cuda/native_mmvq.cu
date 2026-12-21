@@ -705,6 +705,10 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     if (ggml_type == kNativeI8Row) return native_i8row_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
     if (ggml_type == 46) return native_mxfp8_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
     if (ggml_type == 30) return native_bf16_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+#if defined(__HIP_PLATFORM_AMD__)
+    if (ggml_type == 12 && ncols >= 5 && weights && x_q8_1 && y && stream &&
+        detail::launch_q4k_wmma(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;
+#endif
     const bool tiled = ncols > MAX_NCOLS && ggml_type != 7 && ggml_type != 16 && ggml_type != 17 && ggml_type != 18 &&
                        ggml_type != 21 && ggml_type != 22 && ggml_type != 29;
     if (tiled) {
