@@ -47,3 +47,15 @@ post_attention_norm, post_ffw_norm, attn_q_norm, attn_k_norm, output_norm). No v
 - Q4_K route works (Dec 20): `basalt serve Muse-Glimmer-1.5-30B-Q4K.basalt` answers "The capital of France is" with " Paris. The capital of France is Paris..." like llama.cpp and writes a coherent 200-token story.
   Fixes it needed: the GGUF's q/k rows are in llama.cpp's adjacent-pair rope layout (permuted back to the checkpoint's order as q4_mat reads them), the wide K-quant MMA kernels trap on HIP (off), the GGUF's norms are F32 `1 + w`.
   Numbers (7900 XT, int8 KV, 8K ctx): decode 32.6 tok/s single stream (llama.cpp 36), prompt 97 tok/s (decode windows); 4 requests at once 18 tok/s each, 72 tok/s together (2.8x a single stream; wall 11.3 s for 800 tokens vs 7.9 s for 200).
+
+## Logits check (Dec 20)
+`hip-port/glimmer_q4k_logits.py` (llama-server one prefix a request vs the engine's `score=` teacher-forced mode, top-64 each, run under the GPU lock):
+156 positions over a prose and a code text: top-1 agrees at 155 of 156; mean KLD 5.4e-4 (prose, 93 tokens, worst 0.0058) and 5e-5 (code, 63 tokens, worst 0.0008).
+That is the q8_1 activation rounding's size. (The script's nll columns are not comparable; its KLD and top-1 are.)
+
+## Drafting (Meta's DFlash 2 drafter) - findings
+- A drafter GGUF exists: `/var/mnt/3TB-D/models/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K-meta-models.gguf` (1.9 GB, arch `dflash`, 5 layers, block 16, conv kernel 2 / group 16, selector rank 256 / top-k 16, window 2048, target layers [2,14,26,38,50] = taps after layers 1,13,25,37,49 as basalt's kTapLayers, 8 kv heads).
+  Tensors: Q4_K attn q/k/v/o and MLP gate/up/down per layer, one stacked Q4_K `fc.weight` [33280][6656] (5 taps x 6656 rows), BF16 conv projections (`attn_conv_proj`, `ffn_conv_proj` [6656][1664]), F32 conv bases, norms, selector (BF16 hidden [6656][256], predecessor/successor [256][202048]).
+- The drafter's passes are shared and already run on HIP for Qwen 4 (`spec/dflash2_block.hpp`: the model supplies an `Ops` struct for its products). Glimmer's `DraftOps` is NVFP4 window-gemm; the Q4_K drafter needs `DraftOps` over `native_mmvq` (type 12) and BF16 products.
+- Expected gain (RTX 5090, NVFP4 pack, docs/models/museglimmer.md): 91 -> 292 tok/s conversation, 89 -> 999 structured, 90 -> 199 prose. Decode here is weight-bandwidth bound like there, so the drafter should pay off; the drafter pass reads ~1.9 GB against the target's 14.6 GB.
+- Work: (1) converter: add the drafter GGUF as `dflash.*` tensors + `museglimmer.dflash.*` keys (`convert.py --drafter GGUF` for this arch); (2) loader `DraftWeights` with Q4 matrices (fc split by tap, q/k rope-order permutation check against llama.cpp's dflash graph); (3) `DraftOps` on Q4_K + BF16 products; (4) `body_q4k` taps (`drafter_tap` after layers 1/13/25/37/49, the anchor/mask embedding rows without the norm) and the prompt windows' `draft_commit`; (5) parity: greedy output with and without the drafter identical; speed A/B.
