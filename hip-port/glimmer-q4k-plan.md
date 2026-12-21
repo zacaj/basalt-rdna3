@@ -59,3 +59,10 @@ That is the q8_1 activation rounding's size. (The script's nll columns are not c
 - The drafter's passes are shared and already run on HIP for Qwen 4 (`spec/dflash2_block.hpp`: the model supplies an `Ops` struct for its products). Glimmer's `DraftOps` is NVFP4 window-gemm; the Q4_K drafter needs `DraftOps` over `native_mmvq` (type 12) and BF16 products.
 - Expected gain (RTX 5090, NVFP4 pack, docs/models/museglimmer.md): 91 -> 292 tok/s conversation, 89 -> 999 structured, 90 -> 199 prose. Decode here is weight-bandwidth bound like there, so the drafter should pay off; the drafter pass reads ~1.9 GB against the target's 14.6 GB.
 - Work: (1) converter: add the drafter GGUF as `dflash.*` tensors + `museglimmer.dflash.*` keys (`convert.py --drafter GGUF` for this arch); (2) loader `DraftWeights` with Q4 matrices (fc split by tap, q/k rope-order permutation check against llama.cpp's dflash graph); (3) `DraftOps` on Q4_K + BF16 products; (4) `body_q4k` taps (`drafter_tap` after layers 1/13/25/37/49, the anchor/mask embedding rows without the norm) and the prompt windows' `draft_commit`; (5) parity: greedy output with and without the drafter identical; speed A/B.
+
+## Drafter (DFlash 2) results
+
+- `adapter.cpp draft_block()` now reads `dflash.block_size` from the `dspark/gguf` section (Q4_K packs have no `museglimmer.dflash.*` kv).
+- Greedy output with `--spec 15` identical to `--spec 0` on both test prompts; with `--spec 3` the prose prompt flips a near-tie at token 2 (batched verify rounds differently), code identical.
+- Quality matches llama.cpp (`--spec-type draft-dflash2`, depth 3): accepted per round conv 1.24 (llama) vs ~1.1 (basalt), code 1.9 vs 2.3.
+- Speed is the gap: basalt 17.9/29.5 tok/s (spec 15), 29.7/36.2 (spec 3) vs 32.4 plain; llama.cpp 46/61. A basalt window costs ~2.3x a plain step (drafter 5 layers + 2x BF16 256x202048 selector tables + verify). Next: profile the window (selector reads ~200 MB, mmvq BF16 path, head), default depth 3.
