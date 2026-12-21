@@ -66,3 +66,11 @@ That is the q8_1 activation rounding's size. (The script's nll columns are not c
 - Greedy output with `--spec 15` identical to `--spec 0` on both test prompts; with `--spec 3` the prose prompt flips a near-tie at token 2 (batched verify rounds differently), code identical.
 - Quality matches llama.cpp (`--spec-type draft-dflash2`, depth 3): accepted per round conv 1.24 (llama) vs ~1.1 (basalt), code 1.9 vs 2.3.
 - Speed is the gap: basalt 17.9/29.5 tok/s (spec 15), 29.7/36.2 (spec 3) vs 32.4 plain; llama.cpp 46/61. A basalt window costs ~2.3x a plain step (drafter 5 layers + 2x BF16 256x202048 selector tables + verify). Next: profile the window (selector reads ~200 MB, mmvq BF16 path, head), default depth 3.
+
+### Drafter window profile (rocprofv3 kernel trace, `--spec 3`, code prompt, decode phase only)
+
+GPU busy ~60 ms per draft+verify round (plain step ~31 ms). Share of decode GPU time:
+- 55%: `native_mmvq_multi_kernel<Q4KTraits,3,4,1>` (target verify, 4 cols) 86 us/call vs 54 us for the 1-col kernel (1.6x for 4 cols; ideal ~1.1x)
+- 24%: `native_mmvq_multi_kernel<Q4KTraits,8,4,1>` (drafter, block 16 = 2 tiles of 8 cols, each tile re-reads the weights) 252 us/call, ~15 ms/round
+- 4%: attention mma, 3%: 1-col mmvq (head), rest small (rms/add_norm/ffn_end ~5%); BF16 selector (`mx_mmvq` type 30) only ~1.5%.
+Levers: speed up the multi-col Q4_K kernel (verify), run the drafter's 16 columns in one weight pass.
