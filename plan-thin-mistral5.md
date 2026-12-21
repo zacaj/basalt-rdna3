@@ -195,11 +195,22 @@ the drafter's token embeddings go through `Session::embed_plain` (the Q4_K table
 Decode 43-56 tok/s with `--spec 4` and 43-56 tok/s with `--spec 0`: **no speed-up** on this card, because a 5-row window reads more
 experts from RAM than a 1-row one and the RAM tier is the limit.
 
-**The test "same greedy tokens at `--spec 4` and `--spec 0`" does not hold, here or on the official pack.** The thin pack's six
-outputs differ between the two, each after 130-400 characters; the official MXFP4 pack's differ too (4 of the 5 prompts that
-completed; one request got a 503 while the machine was paging). A verify window computes the products for 5 rows at once, the
-decode for 1, and the sums differ in the last bits, which flips a near-tie. Not measured: the logprob gap at each flip (the
-server's logprob tokens could not be lined up with the text offsets). So what is claimed: drafting works and is verified by the
-window (acceptance above); the output is greedy for the window's numerics, not bit-equal across window shapes.
+**"Same greedy tokens at `--spec 4` and `--spec 0`" does not hold bit for bit, and the cause is not the drafter.** Findings (thin pack,
+6 chat prompts, 160 tokens, temperature 0, RTX 5060 Ti; the official MXFP4 pack behaves the same way):
+- The trunk is row-count invariant: a token's residual streams after all 44 blocks are bit-equal in a 1-row, a 4-row and a 16-row window
+  (`BASALT_M5_TRACE=1 BASALT_M5_NOGRAPH=1`, per-row hashes; two fresh launches also agree on all 152 windows of a 150-token run).
+  PDL and graph replay are not the cause either: `--spec 0` equals itself and a no-PDL run on all six prompts.
+- A routed expert on the card (GPU kernel) and the same expert in RAM (CPU pool) agree to float summation order only (the contract of
+  `native_expert_parity_cpu`; `docs/architecture/continuous.md` says the same for spilled tiers). Where each expert runs changes the
+  low bits: the same prompt with a 62-expert VRAM tier instead of 153 differs from the first MoE block of the first window.
+- `--spec 4` loads the drafter (its weights, a 29th expert layer), so its VRAM tier is smaller (153 experts a layer against 167 at
+  `--spec 0`): a different placement from the first prompt token (the position-30 residuals differ at block 6), then near-ties flip.
+- With the tier frozen (`--diag-tier-frozen`) and the same size, `--spec 2`, `3` and `4` agree on 5 of 6 prompts each (0 of 6
+  before). The rest is run-to-run noise: frozen `--spec 4` against a repeat of itself also differs on 2 of 6 (when the initial copies
+  land; not traced further).
+So the claim: drafting is correct (acceptance 75-90 %, the window verifies every token) and the output is greedy for the placement
+that run had; equal output needs equal expert placement. An earlier note here blamed the 5-row window's summation order: wrong.
+Debugging aids kept: `BASALT_M5_TRACE=1` (per-block stream hashes by position, and the head's hidden-state and logits hashes),
+`BASALT_M5_NOGRAPH=1` (every window direct, so the trace sees them all).
 
 **Limits:** CUDA only; a thin pack needs a draft vocabulary list; no vision.

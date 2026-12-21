@@ -110,6 +110,12 @@ the prompts run through the decode windows.
   the layout (the bytes equal the official pack's MTP experts), and `mtp.head`, its BF16 output matrix. The engine drafts with
   `--spec 2` or more. Its draft head is the rows of `mtp.head` for the draft vocabulary (`data/draft-vocab/mistral5-mtp.txt`, or
   `--draft-vocab FILE`; a thin pack needs a list), scored whole: no 2-bit screen, no spare rows for tokens the list lacks.
+- **Same output with and without drafting?** Not bit for bit, as with any model whose experts spill: an expert on the card and the
+  same expert on the CPU agree to float summation order only, and `--spec 2` or more loads the drafter, which leaves the VRAM tier
+  smaller, so other experts run on the CPU. The trunk itself gives the same bits in a window of any row count. With the tier frozen
+  (`--diag-tier-frozen`) and the same size, drafts of different depth give the same text on most prompts. Debugging aids:
+  `BASALT_M5_TRACE=1` logs hashes of each block's streams and of the head's rows by position, `BASALT_M5_NOGRAPH=1` runs every window
+  direct so the trace sees them all.
 - **Not yet**: vision.
 
 What `--verify` checks (it writes nothing): the shard's size and header fingerprint, the tensor table against a new plan made from the

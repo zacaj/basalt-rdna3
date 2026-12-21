@@ -48,11 +48,14 @@ bool Session::check(std::string& err) {
     return true;
 }
 
+static int64_t g_trace_pos0 = 0;   // the traced window's first position (BASALT_M5_TRACE)
+
 // A window of `rows` rows at pos0 (rows <= w_.R): its graph by shape, launched once its staging is out. `embeds`
 // (device rows) stand in for the tokens' embeddings, launched direct.
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead) {
     TierExperts* ex = m_.experts();
     if (!ex->begin_window(stream_, err) || !ex->launch_peers(rows, err)) return false;
+    g_trace_pos0 = pos0;
     stage(w_, tokens, rows, pos0);
     const int64_t keys = keys_of(pos0 + rows - 1);
     lookups_ += (int64_t) rows * g_.n_used * g_.n_moe;
@@ -64,8 +67,12 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             body(w_, rows, head, keys, true, -1, vhead);
         } else {
             const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows, vhead);
+            static const bool no_graph = std::getenv("BASALT_M5_NOGRAPH") != nullptr;   // a debugging aid (with BASALT_M5_TRACE): every window direct
             auto it = graphs_.find(key);
-            if (it != graphs_.end()) {
+            if (no_graph) {
+                embed(w_, w_.io, rows, w_.streams);
+                body(w_, rows, head, keys, true);
+            } else if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
             } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
                 embed(w_, w_.io, rows, w_.streams);
@@ -465,7 +472,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         return cudaStreamIsCapturing(stream_, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone;
     };
     const auto dump = [&](size_t bi) {
-        if (!trace || prompt_rows(rows) || capturing()) return;
+        if (!trace || w.prompt_rows(rows) || capturing()) return;
         step({}, {}, 0);
         cudaStreamSynchronize(stream_);
         std::vector<float> h((size_t) rows * kStreams * E);
@@ -477,11 +484,29 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             else mx = std::max(mx, (double) std::fabs(h[i]));
         }
         for (int i = 0; i < E; ++i) n0 += (double) h[(size_t) i] * h[(size_t) i];
-        basalt::log::info("m5trace", "after block %zu (sublayer %d, moe %d): %zu non-finite, absmax %.4f, row0/stream0 norm %.4f first %.5g %.5g %.5g %.5g",
-                          bi, blocks[bi].b.layer, blocks[bi].b.moe, bad, mx, std::sqrt(n0), (double) h[0], (double) h[1], (double) h[2], (double) h[3]);
+        std::string hashes;   // every row's bit pattern: two runs' rows are equal when the hashes are
+        for (int r = 0; r < rows; ++r) {
+            uint64_t x = 1469598103934665603ull;
+            const unsigned char* c = reinterpret_cast<const unsigned char*>(h.data() + (size_t) r * kStreams * E);
+            for (size_t i = 0; i < (size_t) kStreams * E * 4; ++i) x = (x ^ c[i]) * 1099511628211ull;
+            char b[24];
+            std::snprintf(b, sizeof b, " %016llx", (unsigned long long) x);
+            hashes += b;
+        }
+        basalt::log::info("m5trace", "after block %zu pos0 %lld (sublayer %d, moe %d): %zu non-finite, absmax %.4f, row0/stream0 norm %.4f first %.5g %.5g %.5g %.5g hashes%s",
+                          bi, (long long) g_trace_pos0, blocks[bi].b.layer, blocks[bi].b.moe, bad, mx, std::sqrt(n0), (double) h[0], (double) h[1], (double) h[2], (double) h[3], hashes.c_str());
     };
     for (size_t bi = first; bi < end; ++bi) {
         if (progress) progress(bi);
+        if (bi == first && trace && !w.prompt_rows(rows) && only_block < 0 && !capturing()) {   // the embedding itself
+            cudaStreamSynchronize(stream_);
+            std::vector<float> h(4);
+            double n0 = 0;
+            std::vector<float> row((size_t) E);
+            cudaMemcpy(row.data(), w.streams, (size_t) E * 4, cudaMemcpyDeviceToHost);
+            for (float v : row) n0 += (double) v * v;
+            basalt::log::info("m5trace", "embedding row0/stream0 norm %.4f first %.5g %.5g %.5g %.5g", std::sqrt(n0), (double) row[0], (double) row[1], (double) row[2], (double) row[3]);
+        }
         const BlockWeights& b = blocks[bi];
         if (b.b.kind == Kind::Mlp) {
             ffn(b, b.up, b.down);
@@ -565,11 +590,36 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     const float* x = hn + (size_t) (rows - head) * E;
     if (!vhead) {
         mx8(w, m_.head(), x, head, logits_);
-        return;
+    } else {
+        bk::native_quantize_q8_1(x, w.xq, E, head, stream_);
+        bk::mx_vhead(m_.vproxy(), m_.head().w, w.xq, logits_, E, (int) m_.head().rows, head, m_.vhead_scratch(), stream_,
+                     nullptr, 0, vhead > 1 ? kVheadDepth : 0.0f);
     }
-    bk::native_quantize_q8_1(x, w.xq, E, head, stream_);
-    bk::mx_vhead(m_.vproxy(), m_.head().w, w.xq, logits_, E, (int) m_.head().rows, head, m_.vhead_scratch(), stream_,
-                 nullptr, 0, vhead > 1 ? kVheadDepth : 0.0f);
+    if (trace && head > 0 && !w.prompt_rows(rows) && !capturing()) {   // the final state and the logits of the head's rows, by position
+        cudaStreamSynchronize(stream_);
+        const size_t V = (size_t) g_.n_vocab;
+        std::vector<float> hn_host((size_t) rows * E), lg((size_t) head * V);
+        cudaMemcpy(hn_host.data(), hn, hn_host.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(lg.data(), logits_, lg.size() * 4, cudaMemcpyDeviceToHost);
+        const auto fnv = [](const float* p, size_t n) {
+            uint64_t x = 1469598103934665603ull;
+            const unsigned char* c = reinterpret_cast<const unsigned char*>(p);
+            for (size_t i = 0; i < n * 4; ++i) x = (x ^ c[i]) * 1099511628211ull;
+            return x;
+        };
+        std::string o;
+        for (int r = 0; r < head; ++r) {
+            const float* row = lg.data() + (size_t) r * V;
+            size_t best = 0;
+            for (size_t i = 1; i < V; ++i) if (row[i] > row[best]) best = i;
+            char b[96];
+            std::snprintf(b, sizeof b, " [pos %lld hn %016llx lg %016llx top %zu]", (long long) (g_trace_pos0 + rows - head + r),
+                          (unsigned long long) fnv(hn_host.data() + (size_t) (rows - head + r) * E, (size_t) E),
+                          (unsigned long long) fnv(row, V), best);
+            o += b;
+        }
+        basalt::log::info("m5trace", "head pos0 %lld rows %d head %d%s", (long long) g_trace_pos0, rows, head, o.c_str());
+    }
 }
 
 bool Session::ensure_exact_logits(std::string& err) {
