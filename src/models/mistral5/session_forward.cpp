@@ -140,6 +140,11 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y) {
     bk::native_mxfp8_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
 }
 
+void Session::embed_plain(const int32_t* ids, int rows, float* out) {
+    if (m_.embedding_type() == 30) embed_rows(m_.embedding(), ids, rows, g_.n_embd, out, stream_);
+    else bk::iq_embed_rows(m_.embedding_type(), m_.embedding(), (size_t) m_.embedding_row_bytes(), ids, rows, g_.n_embd, out, stream_);
+}
+
 void Session::embed(Work& w, const int32_t* ids, int rows, float* streams) {
     if (m_.embedding_type() == 30) {
         embed_streams(m_.embedding(), ids, rows, g_.n_embd, streams, stream_);

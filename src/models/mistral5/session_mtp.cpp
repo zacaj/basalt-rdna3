@@ -30,7 +30,7 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
         const int n = std::min(w.R, rows - r0);
         if (chunk) prompt_->stage(next + r0, n, pos0 + r0, stream_);
         else stage(w, next + r0, n, pos0 + r0);
-        embed_rows(m_.embedding(), w.io, n, E, w.xr, stream_);
+        embed_plain(w.io, n, w.xr);
         mtp_concat(w.xr, h + (size_t) r0 * E, mt.enorm, mt.hnorm, g_.rms_eps, n, E, w.proj, stream_);   // proj: 2 E a row and more
         mx8(w, mt.eh, w.proj, n, w.xf);
         bk::rms_norm_rows(w.xf, mt.attn_norm, n, E, g_.rms_eps, w.xa, stream_);
@@ -54,7 +54,7 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         const int32_t* pos = b.dr.io + (size_t) j * S;
         const int32_t* tok = b.dr.io + (size_t) (kMaxDrafts + j) * S;
         int32_t* pick = b.dr.io + (size_t) (kMaxDrafts + 1 + j) * S;
-        embed_rows(m_.embedding(), tok, rows, E, w.xa, stream_);
+        embed_plain(tok, rows, w.xa);
         mtp_concat(w.xa, j == 0 ? b.dr.hin : w.hn, mt.enorm, mt.hnorm, eps, rows, E, b.dr.cat, stream_);
         mx8(w, mt.eh, b.dr.cat, rows, b.dr.x);
         bk::rms_norm_rows(b.dr.x, mt.moe.norm, rows, E, eps, w.xr, stream_);
@@ -156,7 +156,7 @@ void Session::draft_chain(int n, int64_t keys) {
     for (int j = 0; j < n; ++j) {
         const int32_t* pos = ds_.io + j;
         const int32_t* tok = ds_.io + kMaxDrafts + j;
-        embed_rows(m_.embedding(), tok, 1, E, w.xa, stream_);
+        embed_plain(tok, 1, w.xa);
         mtp_concat(w.xa, j == 0 ? ds_.hin : w.hn, mt.enorm, mt.hnorm, eps, 1, E, ds_.cat, stream_);
         mx8(w, mt.eh, ds_.cat, 1, ds_.x);
         bk::rms_norm_rows(ds_.x, mt.moe.norm, 1, E, eps, w.xr, stream_);
@@ -180,6 +180,12 @@ void Session::draft_chain(int n, int64_t keys) {
         // map (as sample_greedy_top_prob leaves it), else its log probability (as row_logprobs)
         const Mx8& head = m_.draft_head();
         float* lp = ds_.lp + (size_t) j * bk::kLogprobStride;
+        if (m_.thin()) {   // the small BF16 head scored whole: its pick through the draft map, its probability
+            mx8(w, head, w.hn, 1, ds_.logits);
+            if (!bk::sample_greedy_top_prob(ds_.logits, 1, (int) head.rows, m_.draft_map(), ds_.io + kMaxDrafts + 1 + j, lp, stream_))
+                throw std::runtime_error("the draft head's pick needs thread-block clusters");
+            continue;
+        }
         bk::native_quantize_q8_1(w.hn, w.xq, E, 1, stream_);
         bk::mx_screen_top1(m_.head_screen(), head.w, w.xq, E, head.rows, m_.draft_map(), ds_.screen, ds_.io + kMaxDrafts + 1 + j,
                            m_.draft_map() ? lp : nullptr, m_.draft_map() ? nullptr : lp, stream_);

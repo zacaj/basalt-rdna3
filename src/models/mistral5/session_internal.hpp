@@ -300,6 +300,8 @@ private:
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y);
     /// `rows` tokens' embeddings onto the residual streams (a thin pack's quantized table through w.hn).
     void embed(Work& w, const int32_t* ids, int rows, float* streams);
+    /// `rows` tokens' embeddings as rows into `out` (the drafter's inputs); a thin pack's quantized table too.
+    void embed_plain(const int32_t* ids, int rows, float* out);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
     void bf16(const Work& work, const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
     void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1, int vhead = 0,

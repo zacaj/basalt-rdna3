@@ -213,7 +213,11 @@ uint64_t draft_head_bytes(const Geometry& g, size_t ids) {
     return sum;
 }
 
-bool Mistral5Model::draft_vocab(std::string& err) {
+bool Mistral5Model::draft_vocab(core::LoadPlan& reads, int file, std::string& err) {
+    if (draft_vocab_file() == "none" && pack_.thin) {
+        err = "a thin pack's drafter takes the draft vocabulary's rows only (its head is the GGUF's whole BF16 matrix): no --draft-vocab none";
+        return false;
+    }
     const int V = (int) pack_.geo.n_vocab;
     std::vector<int32_t> ids;
     std::string path, note;
@@ -221,11 +225,16 @@ bool Mistral5Model::draft_vocab(std::string& err) {
         err = e;
         return false;
     }
+    if (ids.empty() && pack_.thin) {
+        err = "a thin pack's drafter needs a draft vocabulary (--draft-vocab FILE): " + path + " gave none";
+        return false;
+    }
     if (ids.empty()) {
         basalt::log::info("basalt mistral5", "draft head: the whole vocabulary%s%s", note.empty() ? "" : " (the list is ",
                           note.empty() ? "" : (note + ")").c_str());
         return true;
     }
+    if (pack_.thin) return thin_draft_head(ids, reads, file, err);
     // spare rows after the list's: a request's tokens the list lacks (draft_ctx). Until given a token they repeat the
     // list's last row and token, which ties lose to the row itself.
     dbase_ = (int64_t) ids.size();
@@ -247,6 +256,46 @@ bool Mistral5Model::draft_vocab(std::string& err) {
     dmap_[0] = map;
     basalt::log::info("basalt mistral5", "draft head: %lld of %d tokens (%s, %.0f MiB)", (long long) n, V, path.c_str(),
                       (double) mx8_bytes(n, K) / 1048576.0);
+    return true;
+}
+
+// A thin pack's draft head: the list's rows of the drafter's own BF16 output matrix (the pack's mtp.head, in the drafter's GGUF),
+// each read from the file into the card's copy. No spare rows (draft_ctx stays off): a token the list lacks is not drafted.
+bool Mistral5Model::thin_draft_head(const std::vector<int32_t>& ids, core::LoadPlan& reads, int file, std::string& err) {
+    (void) file;
+    const int64_t V = pack_.geo.n_vocab, E = pack_.geo.n_embd, n = (int64_t) ids.size(), rb = E * 2;
+    const TensorRef* t = pack_.find("mtp.head");
+    if (!t || t->type != kTypeBF16 || t->parts.size() != 1 || t->parts[0].steps > 0 || t->bytes != (uint64_t) V * (uint64_t) rb) {
+        err = std::string("mtp.head is ") + (t ? "not one BF16 [" + std::to_string(V) + "][" + std::to_string(E) + "] part" : "missing");
+        return false;
+    }
+    for (int32_t id : ids)
+        if (id < 0 || id >= V) {
+            err = "the draft vocabulary names token " + std::to_string(id) + ", outside the vocabulary of " + std::to_string(V);
+            return false;
+        }
+    auto* w = static_cast<uint8_t*>(device_buf((uint64_t) n * (uint64_t) rb));
+    auto* map = static_cast<int32_t*>(device_buf((uint64_t) n * 4));
+    if (!w || !map || cudaMemcpy(map, ids.data(), (size_t) n * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "out of device memory for the draft head";
+        return false;
+    }
+    const TensorPart& p = t->parts[0];
+    const int rf = reads.file(pack_.shards[(size_t) p.shard]);
+    for (int64_t i = 0; i < n; ++i) {
+        core::LoadItem it;
+        it.file = rf;
+        it.off = p.offset + (uint64_t) ids[(size_t) i] * (uint64_t) rb;
+        it.bytes = (uint64_t) rb;
+        it.dev = w + i * rb;
+        it.device = device_;
+        reads.add(it);
+    }
+    dhead_[0] = {w, n, E, kTypeBF16};
+    dmap_[0] = map;
+    weight_bytes_ += (uint64_t) n * (uint64_t) rb;
+    basalt::log::info("basalt mistral5", "draft head: %lld of %lld tokens, BF16 rows of the drafter's GGUF (%.1f MiB)", (long long) n,
+                      (long long) V, (double) n * (double) rb / 1048576.0);
     return true;
 }
 
@@ -469,8 +518,6 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     // the MTP block's experts are the pack's last layer: without the drafter nothing reads them, so the tier leaves them out
     // (idea from #3131 by Amekn)
     if (pack_.geo.mtp_layers == 0 || req.spec < 2) pack_.experts.resize((size_t) pack_.geo.n_moe);
-    if (pack_.thin && pack_.geo.mtp_layers > 0 && req.spec >= 2)
-        return {model::Status::Error, "mistral5: a thin pack has no MTP drafter yet (--spec 0 or 1)"};
     cudaGetDevice(&device_);
     kv_ = req.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
     const Geometry& g = pack_.geo;
@@ -574,14 +621,17 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             return fail(err);
         mtp_ = true;
         drafts_ = std::min({req.spec - 1, g.mtp_depth, kMaxDrafts});
-        if (!draft_vocab(err)) return fail(err);
+        if (!draft_vocab(reads, file, err)) return fail(err);
         // the drafts pick from the draft head through a 2-bit copy of its rows: the rows near the copy's best scored exactly
+        // (a thin pack's draft head is small and BF16: its rows are scored all)
         const int64_t dv = dmap_[0] ? dhead_[0].rows : V;
-        if (!basalt::kernels::mx_screen_supported((int) E) ||
-            !(head_screen_[0] = (uint8_t*) device_buf(basalt::kernels::mx_screen_bytes((int) E, dv))))
-            return fail("the draft head's 2-bit copy: " + std::to_string(basalt::kernels::mx_screen_bytes((int) E, dv) >> 20) + " MiB");
-        basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
-                          (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
+        if (!pack_.thin) {
+            if (!basalt::kernels::mx_screen_supported((int) E) ||
+                !(head_screen_[0] = (uint8_t*) device_buf(basalt::kernels::mx_screen_bytes((int) E, dv))))
+                return fail("the draft head's 2-bit copy: " + std::to_string(basalt::kernels::mx_screen_bytes((int) E, dv) >> 20) + " MiB");
+            basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
+                              (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
+        }
     }
     for (const ExpertLayer& el : pack_.experts) {
         if (!pack_.thin) {
@@ -813,7 +863,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
                           (double) prompt_reserve_bytes_ / 1048576.0, max_off, max_off == 1 ? "" : "s");
     }
     (void) req;
-    if (dmap_[0]) {   // the head's rows are on the card now
+    if (dmap_[0] && !pack_.thin) {   // the head's rows are on the card now
         kernels::gather_rows(head_[0].w, (int64_t) mx8_bytes(1, head_[0].K), dmap_[0], dhead_[0].rows,
                              const_cast<uint8_t*>(dhead_[0].w), nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's rows did not copy"};

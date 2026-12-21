@@ -44,13 +44,14 @@ from model_file import TENSOR_ALIGN  # noqa: E402
 
 ARCH = "mistral5"
 SOURCE_ARCH = "nemochonk"
-TYPE_IDS = {"F32": 0, "BF16": 30, "Q3_K": 11, "Q4_K": 12, "Q5_K": 13, "Q6_K": 14, "IQ3_XXS": 18}
+TYPE_IDS = {"F32": 0, "BF16": 30, "Q3_K": 11, "Q4_K": 12, "Q5_K": 13, "Q6_K": 14, "IQ3_XXS": 18, "MXFP4": 39}
 IDS_TYPE = {v: k for k, v in TYPE_IDS.items()}
 # not in the GGUF's metadata: constants of the architecture, equal to the MXFP4 release's (tools/mistral5_gguf_check.py)
 MAX_FORGET = 0.1
 ACTIVATION_CLAMP = 16.0
 LOGIT_CLAMP = 30.0
 EXPERT_FF = 4096
+NEXTN_DEPTH = 3   # drafts the official pack allows in a chain
 
 
 def die_if(cond: bool, msg: str) -> None:
@@ -123,8 +124,9 @@ class Source:
 class Plan:
     """Every tensor of the pack: in-pack ones with their bytes made on demand, external ones as part lists."""
 
-    def __init__(self, src: Source):
+    def __init__(self, src: Source, mtp: "Source | None" = None):
         self.src = src
+        self.mtp = mtp        # the drafter's GGUF (one block, shard 1): its tensors become mtp.*
         kv = src.g.metadata
         A = SOURCE_ARCH + "."
         self.kv = kv
@@ -138,6 +140,8 @@ class Plan:
         self.moe_blocks: list[int] = []
         self.pattern = ""
         self._build(kv[A + "block_count"])
+        if mtp is not None:
+            self._build_mtp(mtp)
 
     # ---- item makers
     def mem(self, name, type_name, shape, fn):
@@ -146,9 +150,9 @@ class Plan:
     def f32(self, name, fn, shape):
         self.mem(name, "F32", shape, lambda: np.ascontiguousarray(fn(), dtype="<f4").tobytes())
 
-    def ext(self, name, sources):
+    def ext(self, name, sources, src=None, shard=0):
         """sources: [(GGUF tensor, reorder or None)] concatenated by rows; one quantization type among them."""
-        s = self.src
+        s = src or self.src
         types = {s.info(n).type_name for n, _ in sources}
         die_if(len(types) != 1, f"{name}: parts of different types {sorted(types)}")
         ne0 = {s.info(n).shape[0] for n, _ in sources}
@@ -157,7 +161,7 @@ class Plan:
         for n, ro in sources:
             t = s.info(n)
             rows, rb = s.rows(n)
-            part = {"shard": 0, "offset": s.g.data_start + t.offset, "bytes": rows * rb, "rows": rows}
+            part = {"shard": shard, "offset": s.g.data_start + t.offset, "bytes": rows * rb, "rows": rows}
             if ro:
                 part["reorder"] = {"steps": ro[0], "heads": ro[1], "rows_per": ro[2]}
                 die_if(rows != ro[0] * ro[1] * ro[2], f"{n}: {rows} rows are not {ro[0]} x {ro[1]} x {ro[2]}")
@@ -251,15 +255,67 @@ class Plan:
         self.ext("token_embd", [("token_embd.weight", None)])
         self.ext("output", [("output.weight", None)])
 
+    def _build_mtp(self, m: Source) -> None:
+        """The drafter's block (the GGUF's last, with nextn.* tensors) under the names the official pack gives it. Read in place from
+        shard 1; its router, indexer key rows and norms are recomputed like the trunk's."""
+        eh = [n for n in m.T if n.endswith("nextn.eh_proj.weight")]
+        die_if(len(eh) != 1, f"{m.path.name}: no single nextn.eh_proj.weight (is this the drafter's GGUF?)")
+        p, H = eh[0][:-len("nextn.eh_proj.weight")], self.H
+        self.mtp_prefix = p
+
+        def e(name, parts):
+            self.ext("mtp." + name, [(p + n, None) for n in parts], src=m, shard=1)
+
+        def v(name, key):
+            self.f32("mtp." + name, lambda: m.vec(p + key), [m.info(p + key).shape[0]])
+
+        v("enorm", "nextn.enorm.weight")
+        v("hnorm", "nextn.hnorm.weight")
+        v("norm", "nextn.shared_head_norm.weight")
+        e("eh_proj", ["nextn.eh_proj.weight"])
+        v("attn_norm", "attn_norm.weight")
+        e("attn_qkv", ["attn_q.weight", "attn_k.weight", "attn_v.weight"])
+        e("attn_out", ["attn_output.weight"])
+        die_if(m.info(p + "indexer.attn_q_b.weight").type_name != "BF16", f"{p}indexer.attn_q_b is not BF16")
+        self.mem("mtp.idx_q", "BF16", list(m.info(p + "indexer.attn_q_b.weight").shape[:2]),
+                 lambda: m.bytes2d(p + "indexer.attn_q_b.weight").tobytes())
+
+        def kw():
+            k = m.bytes2d(p + "indexer.attn_k.weight")
+            w = np.frombuffer(bf16_bytes(m.f32(p + "indexer.proj.weight")), dtype=np.uint8).reshape(self.idx_heads, -1)
+            return np.concatenate([k, w, np.zeros((16 - self.idx_heads, k.shape[1]), dtype=np.uint8)], 0).tobytes()
+        self.mem("mtp.idx_kw", "BF16", [H, m.info(p + "indexer.attn_k.weight").shape[1] + 16], kw)
+        for n_, g_ in (("idx_q_norm", "q_norm"), ("idx_k_norm", "k_norm")):
+            v(n_, f"indexer.{g_}.weight")
+            v(n_ + "_b", f"indexer.{g_}.bias")
+        v("ffn_norm", "ffn_norm.weight")
+        v("moe_norm", "ffn_pre_exp_norm.weight")
+        n_exp = m.info(p + "ffn_gate_inp.weight").shape[1]
+        self.mem("mtp.moe_router", "BF16", [H, n_exp], lambda: bf16_bytes(m.f32(p + "ffn_gate_inp.weight")))
+        v("moe_router_bias", "exp_probs_b.bias")
+        e("moe_lat_down", ["ffn_latent_down.weight"])
+        v("moe_lat_norm", "ffn_routed_norm.weight")
+        e("moe_lat_up", ["ffn_latent_up.weight"])
+        e("shexp_up", ["ffn_up_shexp.weight"])
+        e("shexp_down", ["ffn_down_shexp.weight"])
+        # the draft head: the drafter's own BF16 output matrix, whose rows the engine takes for the draft vocabulary only
+        self.ext("mtp.head", [("output.weight", None)], src=m, shard=1)
+
     # ---- the experts
     def expert_layers(self):
-        """[(layout row, up tensor info, down tensor info)] with the per-layer geometry checked."""
+        """[(layout row, up tensor info, down tensor info, shard)] with the per-layer geometry checked: the trunk's MoE layers, then
+        the drafter's."""
         s, out = self.src, []
         for row, gb in enumerate(self.moe_blocks):
             up, dn = s.info(f"blk.{gb}.ffn_up_exps.weight"), s.info(f"blk.{gb}.ffn_down_exps.weight")
             die_if(up.shape[2] != dn.shape[2], f"blk.{gb}: experts of different counts")
             die_if(up.shape[1] != EXPERT_FF or dn.shape[0] != EXPERT_FF, f"blk.{gb}: expert width is not {EXPERT_FF}")
-            out.append((row, up, dn))
+            out.append((row, up, dn, 0))
+        if self.mtp is not None:
+            p = self.mtp_prefix
+            up, dn = self.mtp.info(p + "ffn_up_exps.weight"), self.mtp.info(p + "ffn_down_exps.weight")
+            die_if(up.shape[2] != dn.shape[2] or up.shape[1] != EXPERT_FF or dn.shape[0] != EXPERT_FF, f"{p}: the drafter's experts do not fit")
+            out.append((len(out), up, dn, 1))
         return out
 
 
@@ -300,8 +356,8 @@ def model_kv(src: Source, plan: Plan, name: str) -> dict:
         M + "expert_weights_scale": m[A + "expert_weights_scale"],
         M + "expert_layer_count": len(plan.moe_blocks),
         M + "activation_clamp": ACTIVATION_CLAMP,
-        M + "nextn_predict_layers": 0,   # the drafter is in the other GGUF (not read yet)
-        M + "nextn_depth": 0,
+        M + "nextn_predict_layers": 1 if plan.mtp is not None else 0,   # the drafter is in the other GGUF (shard 1)
+        M + "nextn_depth": NEXTN_DEPTH if plan.mtp is not None else 0,
     })
     for k, v in m.items():
         if k.startswith("tokenizer."):
@@ -313,7 +369,7 @@ def model_kv(src: Source, plan: Plan, name: str) -> dict:
 def layout_text(plan: Plan) -> bytes:
     rows, off = [], 0
     n_exp = plan.kv[SOURCE_ARCH + ".expert_count"]
-    for row, up, dn in plan.expert_layers():
+    for row, up, dn, _ in plan.expert_layers():
         blob = up.expected_bytes() // up.shape[2] + dn.expected_bytes() // dn.shape[2]
         rows.append(f"{row} {up.type_id} {dn.type_id} {off} {blob}\n")
         off += blob * n_exp
@@ -321,18 +377,32 @@ def layout_text(plan: Plan) -> bytes:
     return (head + "".join(rows)).encode()
 
 
-def external_meta(src: Source, plan: Plan, out: pathlib.Path, relative: bool) -> dict:
+def shard_entry(src: Source, out: pathlib.Path, relative: bool) -> dict:
     with open(src.path, "rb") as f:
         head = f.read(src.g.data_start)
     given = os.path.relpath(os.path.abspath(src.path), os.path.abspath(out.parent)) if relative else os.path.abspath(src.path)
+    return {"path": given, "bytes": src.path.stat().st_size, "header_bytes": src.g.data_start, "header_fnv1a64": S.fnv1a64(head)}
+
+
+def external_meta(plan: Plan, out: pathlib.Path, relative: bool) -> dict:
+    srcs = [plan.src] + ([plan.mtp] if plan.mtp is not None else [])
     layers = {}
-    for row, up, dn in plan.expert_layers():
+    for row, up, dn, shard in plan.expert_layers():
         # [gate, up, down] as in format 1; the experts have no gate: its role is all zeros
-        layers[str(row)] = [[0, 0, 0, 0]] + [[0, src.g.data_start + t.offset, t.expected_bytes(), t.type_id] for t in (up, dn)]
-    return {"kind": "gguf", "format": 2,
-            "shards": [{"path": given, "bytes": src.path.stat().st_size, "header_bytes": src.g.data_start,
-                        "header_fnv1a64": S.fnv1a64(head)}],
+        base = srcs[shard].g.data_start
+        layers[str(row)] = [[0, 0, 0, 0]] + [[shard, base + t.offset, t.expected_bytes(), t.type_id] for t in (up, dn)]
+    return {"kind": "gguf", "format": 2, "shards": [shard_entry(x, out, relative) for x in srcs],
             "experts": {"n_expert": plan.kv[SOURCE_ARCH + ".expert_count"], "layers": layers}}
+
+
+def split_sources(paths: list) -> tuple:
+    """(trunk Source, drafter Source or None) of one or two GGUF paths: the drafter's has the nextn.* tensors and no trunk."""
+    srcs = [Source(p) for p in paths]
+    die_if(len(srcs) not in (1, 2), "one NemoChonk GGUF, or it and the drafter's (two)")
+    drafters = [x for x in srcs if any(n.endswith("nextn.eh_proj.weight") for n in x.T)]
+    trunks = [x for x in srcs if x not in drafters]
+    die_if(len(trunks) != 1 or len(drafters) > 1, "give the trunk GGUF and, optionally, the drafter's GGUF (which has nextn.* tensors)")
+    return trunks[0], (drafters[0] if drafters else None)
 
 
 def build(a, Job, fingerprint, die) -> None:
@@ -342,12 +412,12 @@ def build(a, Job, fingerprint, die) -> None:
         die(f"{out} exists (use --force to overwrite)")
     try:
         paths = S.expand_shards(pathlib.Path(a.gguf[0])) if len(a.gguf) == 1 else [pathlib.Path(p) for p in a.gguf]
-        die_if(len(paths) != 1, "a split NemoChonk GGUF is not handled (one file)")
-        src = Source(paths[0])
-        plan = Plan(src)
+        die_if(len(paths) not in (1, 2), "a split NemoChonk GGUF is not handled (the trunk's one file, and the drafter's)")
+        src, mtp = split_sources(paths)
+        plan = Plan(src, mtp)
         name = a.name or str(src.g.metadata.get("general.name", "NemoChonk"))
         kv = model_kv(src, plan, name)
-        ext = external_meta(src, plan, out, a.external_path == "relative")
+        ext = external_meta(plan, out, a.external_path == "relative")
     except S.ConvertError as e:
         die(str(e))
     partial, w = S.stage_pack(out)
@@ -382,8 +452,8 @@ def build(a, Job, fingerprint, die) -> None:
         meta = {
             "format": "basalt", "version": 2, "name": name, "arch": ARCH,
             "converter": {"tool": "tools/convert/convert.py"},
-            "sources": [{"path": src.path.name, "size": src.path.stat().st_size,
-                         "fingerprint_sha256_first_last_64mib_and_size": fingerprint(src.path)}],
+            "sources": [{"path": x.path.name, "size": x.path.stat().st_size,
+                         "fingerprint_sha256_first_last_64mib_and_size": fingerprint(x.path)} for x in [src] + ([mtp] if mtp else [])],
             "gguf_kv": kv, "tensors": tens, "external": ext,
             "license": {"name": "Mistral 5 Ecosystem Open-Weight License"},
             "thin": {"source_arch": SOURCE_ARCH,
@@ -420,22 +490,24 @@ def verify(pack: str, gguf: list) -> bool:
 
     if meta.get("arch") != ARCH or meta.get("external", {}).get("format") != 2:
         raise S.ConvertError(f"{pack}: not a thin {SOURCE_ARCH} pack (arch {meta.get('arch')!r}, external {meta.get('external', {}).get('format')!r})")
-    src = Source(pathlib.Path(gguf[0]))
-    plan = Plan(src)
+    src, mtp = split_sources([pathlib.Path(g) for g in gguf])
+    plan = Plan(src, mtp)
     ext = meta["external"]
     sh = ext["shards"]
-    if len(sh) != 1:
-        bad(f"{len(sh)} shards, expected 1")
+    srcs = [src] + ([mtp] if mtp else [])
+    if len(sh) != len(srcs):
+        bad(f"{len(sh)} shards, expected {len(srcs)}")
     else:
-        given = sh[0]["path"]
-        path = given if os.path.isabs(given) else os.path.join(os.path.dirname(os.path.abspath(pack)), given)
-        if os.path.abspath(path) != os.path.abspath(src.path):
-            bad(f"the pack names {path}, checked against {src.path}")
-        with open(src.path, "rb") as f:
-            head = f.read(src.g.data_start)
-        if sh[0]["bytes"] != src.path.stat().st_size or sh[0]["header_bytes"] != src.g.data_start or sh[0]["header_fnv1a64"] != S.fnv1a64(head):
-            bad("the shard's size or header fingerprint differs from the GGUF's")
-    expect_ext = external_meta(src, plan, pathlib.Path(pack), not os.path.isabs(sh[0]["path"]) if sh else False)
+        for x, e in zip(srcs, sh):
+            given = e["path"]
+            path = given if os.path.isabs(given) else os.path.join(os.path.dirname(os.path.abspath(pack)), given)
+            if os.path.abspath(path) != os.path.abspath(x.path):
+                bad(f"the pack names {path}, checked against {x.path}")
+            with open(x.path, "rb") as f:
+                head = f.read(x.g.data_start)
+            if e["bytes"] != x.path.stat().st_size or e["header_bytes"] != x.g.data_start or e["header_fnv1a64"] != S.fnv1a64(head):
+                bad(f"the shard {x.path.name}: size or header fingerprint differs from the GGUF's")
+    expect_ext = external_meta(plan, pathlib.Path(pack), not os.path.isabs(sh[0]["path"]) if sh else False)
     if ext["experts"] != expect_ext["experts"]:
         bad("meta.external.experts differs from the GGUF's expert tensors")
     if mf.read("experts.layout") != layout_text(plan):
@@ -470,7 +542,7 @@ def verify(pack: str, gguf: list) -> bool:
             n_ext += 1
             if t.get("external") != it[4] or t["bytes"] != it[5]:
                 bad(f"{n}: parts differ from the GGUF's")
-            elif any(p["offset"] + p["bytes"] > src.path.stat().st_size for p in t["external"]):
+            elif any(p["offset"] + p["bytes"] > srcs[p.get("shard", 0)].path.stat().st_size for p in t["external"]):
                 bad(f"{n}: a part runs past the end of the GGUF")
     print(f"verify: {n_mem} tensors held in the pack match the GGUF, {n_ext} external ones name its bytes, "
           f"{len(plan.moe_blocks)} expert layers; {len(problems)} problem(s)")

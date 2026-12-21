@@ -227,7 +227,8 @@ private:
     bool moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);
     void* device_buf(uint64_t bytes, int rank = 0);
     bool pack_paired_downs(int rank, std::string& err);
-    bool draft_vocab(std::string& err);
+    bool draft_vocab(core::LoadPlan& reads, int file, std::string& err);
+    bool thin_draft_head(const std::vector<int32_t>& ids, core::LoadPlan& reads, int file, std::string& err);
     bool open_tier(const model::LoadRequest& req, const Sizing& sizing, core::LoadPlan& reads, std::string& err);
 
     // model_tp2.cpp: --gpu-mode tensor

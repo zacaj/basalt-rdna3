@@ -78,15 +78,16 @@ small synthetic release and shows that a flipped byte in any section kind is ref
 ## Thin pack from a NemoChonk GGUF
 
 ```sh
-python3 tools/convert/convert.py --gguf NemoChonk-Nano-95B-A7B-....gguf --thin --no-vision --out NemoChonk-thin.basalt [--external-path abs|relative]
-python3 tools/convert/convert.py --verify NemoChonk-thin.basalt --gguf NemoChonk-Nano-95B-A7B-....gguf
+python3 tools/convert/convert.py --gguf NemoChonk-Nano-95B-A7B-....gguf [--gguf mtp-NemoChonk-....gguf] --thin --no-vision --out NemoChonk-thin.basalt [--external-path abs|relative]
+python3 tools/convert/convert.py --verify NemoChonk-thin.basalt --gguf NemoChonk-Nano-95B-A7B-....gguf [--gguf mtp-NemoChonk-....gguf]
 ```
 
 A GGUF of architecture `nemochonk` (a community quantization of this model: Q3_K, Q4_K, Q5_K, Q6_K and IQ3_XXS) is turned into a pack
 that reads the GGUF in place, as [Qwen4's thin packs](../model-file.md#thin-packs-read-the-gguf-in-place) do. The pack holds the
 tokenizer, `experts.layout`, a `gguf` section of the small tensors the converter has to compute, and `meta`: 0.18 GiB for the 95B
-model (measured on the Windows build; the conversion takes about 3 s). It has no `experts` section. The engine does not load
-these packs yet; the converter and `--verify` are what exists.
+model (measured on the Windows build; the conversion takes about 3 s). It has no `experts` section. The engine loads these packs
+(`basalt serve --model NemoChonk-thin.basalt`): the trunk and the experts are read from the GGUF into the card and the RAM tier,
+the prompts run through the decode windows.
 
 - **In the pack** (F32 or BF16): norms, the residual ports, the convolution, `A_log`, `dt_bias`, the router (rounded to BF16), the
   indexer (`idx_*`) and the BF16 `gdp_ab`. They are made from the GGUF as follows. The GGUF stores the ports after their
@@ -104,7 +105,12 @@ these packs yet; the converter and `--verify` are what exists.
 - **Tokenizer**: from the GGUF's own tokens and merges, with `tokenizer.ggml.pre` set to `mistral5` (the GGUF says `tekken-num3`).
   It tokenizes 307 test strings (several languages, digits, emoji, code, random text) to the same ids as the MXFP4 pack's.
 - **Constants** the GGUF lacks: `max_forget` 0.1, `activation_clamp` 16, the expert width 4096.
-- **Not yet**: the MTP drafter (a second GGUF), vision.
+- **MTP drafter**: give the drafter's GGUF as a second `--gguf` (the one with `nextn.*` tensors; one block, BF16 projections, MXFP4
+  experts) and the pack names it as shard 1: its block as `mtp.*` (the names of the official pack), its experts as the last row of
+  the layout (the bytes equal the official pack's MTP experts), and `mtp.head`, its BF16 output matrix. The engine drafts with
+  `--spec 2` or more. Its draft head is the rows of `mtp.head` for the draft vocabulary (`data/draft-vocab/mistral5-mtp.txt`, or
+  `--draft-vocab FILE`; a thin pack needs a list), scored whole: no 2-bit screen, no spare rows for tokens the list lacks.
+- **Not yet**: vision.
 
 What `--verify` checks (it writes nothing): the shard's size and header fingerprint, the tensor table against a new plan made from the
 GGUF, every part, the bytes the pack holds (recomputed from the GGUF and compared), the experts' places and layout, and `gguf_kv`.

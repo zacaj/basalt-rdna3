@@ -179,3 +179,27 @@ answers the same question correctly. Converter tests: 7 ok. Not run: the full `p
 - No MTP / `--spec>=2` (Phase 5), no head screen or draft head for thin packs.
 - Prompt speed is decode-window speed (16 rows per window), not tensor-core speed.
 - CUDA only; the HIP port is Phase 6.
+
+## Phase 5 result: MTP from the drafter's GGUF
+
+`convert.py --gguf TRUNK --gguf mtp-....gguf --thin` makes `NemoChonk-thin-mtp.basalt` (0.19 GiB, 11 s; `--verify` with both GGUFs: 0 problems).
+The drafter's GGUF is shard 1: its block is `mtp.*` (the official pack's names, BF16 projections read in place), its MXFP4 experts the
+last row of the layout (raw bytes equal the official pack's MTP experts: checked on experts 0, 7, 300), and `mtp.head` its BF16 output
+matrix. `basalt serve --model NemoChonk-thin-mtp.basalt --spec 4` loads (29 expert layers, 38.5 GiB RAM tier) and drafts.
+
+**Engine:** the refusal of `--spec>=2` for thin packs is gone; the draft head is the 2064-row list of `mistral5-mtp.txt` read from
+`mtp.head` into a 12 MiB BF16 copy and scored whole through `native_mmvq` (no 2-bit screen, no spare rows, so no `draft_ctx`);
+the drafter's token embeddings go through `Session::embed_plain` (the Q4_K table).
+
+**Measured** (RTX 5060 Ti 16 GB, 6 chat prompts, 160 tokens, temperature 0): drafts accepted 38-49 of 47-57 per request (about 75-90 %).
+Decode 43-56 tok/s with `--spec 4` and 43-56 tok/s with `--spec 0`: **no speed-up** on this card, because a 5-row window reads more
+experts from RAM than a 1-row one and the RAM tier is the limit.
+
+**The test "same greedy tokens at `--spec 4` and `--spec 0`" does not hold, here or on the official pack.** The thin pack's six
+outputs differ between the two, each after 130-400 characters; the official MXFP4 pack's differ too (4 of the 5 prompts that
+completed; one request got a 503 while the machine was paging). A verify window computes the products for 5 rows at once, the
+decode for 1, and the sums differ in the last bits, which flips a near-tie. Not measured: the logprob gap at each flip (the
+server's logprob tokens could not be lined up with the text offsets). So what is claimed: drafting works and is verified by the
+window (acceptance above); the output is greedy for the window's numerics, not bit-equal across window shapes.
+
+**Limits:** CUDA only; a thin pack needs a draft vocabulary list; no vision.
