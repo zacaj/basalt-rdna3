@@ -100,7 +100,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.lat = fit ? (w.upd ? w.upd + logits : nullptr) : f(latent);
     w.latn = overlay && fit ? w.xr : share ? w.lat : f(latent);
     w.ids = (int32_t*) a((size_t) P * 4);
-    w.exq = a(q8_bytes(R, g.n_latent));
+    w.exq = a(q8_bytes(R, g.thin ? std::max<int64_t>(g.n_latent, E) : g.n_latent));   // a thin pack's latent projection takes the layer's input here
     w.ex_ptr = (unsigned long long*) a((size_t) P * 8);
     w.ex_start = (int32_t*) a((size_t) (P + 2) * 4);
     w.ex_ng = (int32_t*) a(4);
@@ -381,8 +381,10 @@ bool Mistral5Model::shared_init(std::string& err) {
         err = "cannot create an event";
         return false;
     }
-    prompt_ = std::make_unique<PromptPath>(*this);
-    if (!prompt_->init(err)) return false;
+    if (!pack_.thin) {   // a thin pack's prompts run through the decode windows: the tensor-core planes take MXFP8 and MXFP4 only
+        prompt_ = std::make_unique<PromptPath>(*this);
+        if (!prompt_->init(err)) return false;
+    }
     batch_[0] = std::make_unique<BatchScratch>();
     return batch_init(*batch_[0], geo(), batch_rows_, verify_rows_, ctx_, slots_, mtp_, err);
 }
@@ -459,7 +461,7 @@ bool Session::init(std::string& err) {
         bool k = true;
         return alloc(bytes, k);
     });
-    prompt_ = &m_.prompt();
+    prompt_ = m_.prompt();
     if (cudaStreamSynchronize(stream_) != cudaSuccess) {
         err = "the session's setup failed";
         return false;

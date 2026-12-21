@@ -123,6 +123,9 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         err = path + ": a vision tower this engine does not run";
         return false;
     }
+    p.thin = meta.get("external") != nullptr;
+    g.thin = p.thin;
+    if (p.thin && !p.file.external_experts(p.shards, p.shard_bytes, p.gather, err)) return false;
     for (const auto& [name, t] : tj->members) {
         TensorRef r;
         r.name = name;
@@ -130,6 +133,44 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         if (const Json* sh = t.get("shape"))
             for (const Json& dd : sh->items) r.shape.push_back(dd.u64());
         r.bytes = t.get("bytes") ? (uint64_t) t.get("bytes")->num() : 0;
+        if (const Json* ext = t.get("external")) {   // quantized, left in the source GGUF
+            uint64_t total = 0;
+            if (!p.thin || !ext->is_array() || ext->items.empty()) {
+                err = path + ": tensor " + name + " names source parts in a pack that is not thin";
+                return false;
+            }
+            for (const Json& j : ext->items) {
+                TensorPart tp;
+                const Json *sh = j.get("shard"), *off = j.get("offset"), *by = j.get("bytes"), *rows = j.get("rows");
+                if (!sh || !off || !by || !rows) {
+                    err = path + ": tensor " + name + " has a part without shard, offset, bytes and rows";
+                    return false;
+                }
+                tp.shard = (int) sh->u64(), tp.offset = off->u64(), tp.bytes = by->u64(), tp.rows = rows->u64();
+                if (const Json* ro = j.get("reorder")) {
+                    tp.steps = (int) ro->get("steps")->u64(), tp.heads = (int) ro->get("heads")->u64(),
+                    tp.rows_per = (int) ro->get("rows_per")->u64();
+                    if ((uint64_t) tp.steps * tp.heads * tp.rows_per != tp.rows) {
+                        err = path + ": tensor " + name + ": a reorder that is not its part's rows";
+                        return false;
+                    }
+                }
+                if (tp.shard < 0 || (size_t) tp.shard >= p.shard_bytes.size() || tp.offset > p.shard_bytes[(size_t) tp.shard] ||
+                    tp.bytes > p.shard_bytes[(size_t) tp.shard] - tp.offset) {
+                    err = path + ": tensor " + name + " runs past the end of its source GGUF";
+                    return false;
+                }
+                total += tp.bytes;
+                r.parts.push_back(tp);
+            }
+            if (total != r.bytes) {
+                err = path + ": tensor " + name + "'s parts are " + std::to_string((unsigned long long) total) + " B, not " +
+                      std::to_string((unsigned long long) r.bytes);
+                return false;
+            }
+            p.tensors.emplace(name, std::move(r));
+            continue;
+        }
         const core::ModelFile::Section* sec = p.file.find("gguf");
         if (!sec || !t.get("offset")) {
             err = path + ": tensor " + name + " has no place in the gguf section";
@@ -139,7 +180,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         p.tensors.emplace(name, std::move(r));
     }
 
-    p.experts_range = p.file.range("experts");
+    if (!p.thin) p.experts_range = p.file.range("experts");
     std::vector<uint8_t> text;
     if (!p.file.read("experts.layout", text, err)) return false;
     std::istringstream in(std::string(text.begin(), text.end()));
@@ -152,8 +193,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         std::istringstream ls(line);
         long long l, gu, dt;
         unsigned long long off, by;
-        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] || gu != kTypeMxfp4 ||
-            dt != kTypeMxfp4) {
+        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] ||
+            (!p.thin && (gu != kTypeMxfp4 || dt != kTypeMxfp4))) {   // a thin pack's experts keep the GGUF's own types
             err = "experts.layout: bad line '" + line + "'";
             return false;
         }

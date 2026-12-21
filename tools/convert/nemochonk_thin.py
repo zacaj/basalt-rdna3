@@ -8,7 +8,8 @@ Format (`meta.external.format` 2; Qwen4's thin packs are format 1 and unchanged)
 `gguf` section of the tensors computed here, and `meta`. No `experts` section.
 
   meta.external = {"kind": "gguf", "format": 2, "shards": [{path, bytes, header_bytes, header_fnv1a64}],
-                   "experts": {"n_expert": N, "layers": {"<layout row>": [[shard, offset, bytes, ggml type] for up, down]}}}
+                   "experts": {"n_expert": N, "layers": {"<layout row>": [[shard, offset, bytes, ggml type] for gate, up, down]}}}
+                   (the gate role is [0, 0, 0, 0]: the experts are gateless, their blob is [up | down])
 
   meta.tensors[name] is the pack's name for the tensor (the same names as the MXFP4 release's pack), one of
     in the pack:  {type, type_id, shape, bytes, offset}                  offset into the `gguf` section; F32 or BF16
@@ -326,7 +327,8 @@ def external_meta(src: Source, plan: Plan, out: pathlib.Path, relative: bool) ->
     given = os.path.relpath(os.path.abspath(src.path), os.path.abspath(out.parent)) if relative else os.path.abspath(src.path)
     layers = {}
     for row, up, dn in plan.expert_layers():
-        layers[str(row)] = [[0, src.g.data_start + t.offset, t.expected_bytes(), t.type_id] for t in (up, dn)]
+        # [gate, up, down] as in format 1; the experts have no gate: its role is all zeros
+        layers[str(row)] = [[0, 0, 0, 0]] + [[0, src.g.data_start + t.offset, t.expected_bytes(), t.type_id] for t in (up, dn)]
     return {"kind": "gguf", "format": 2,
             "shards": [{"path": given, "bytes": src.path.stat().st_size, "header_bytes": src.g.data_start,
                         "header_fnv1a64": S.fnv1a64(head)}],

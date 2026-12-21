@@ -149,3 +149,33 @@ covers the pure helpers. `thin_external` moved from convert.py to convert_source
 2. `model.cpp`: projections must accept Q3_K/Q4_K/Q5_K/Q6_K (now MXFP8 only), token_embd Q4_K (BF16 only), output Q6_K, idx_q BF16,
    latent down/up and shexp K-quants (BF16 / MXFP8 only). The reorder rule is applied while the host gathers the rows for the upload.
 3. Per-layer expert blob type and size (Q3_K vs IQ3_XXS), from `experts.layout`; the gateless grouped kernel already takes both.
+
+## Phase 4 result: the engine runs the thin pack (K-quant trunk, Q3_K / IQ3_XXS experts)
+
+`bin/basalt serve --model NemoChonk-thin.basalt --kv int8 --max-context 8192 --spec 0` loads the 36.7 GiB of experts in ~14-20 s
+(RAM tier: 512 of 512 experts per layer; 167 per layer also on the 16 GB card) and answers coherently at ~42-58 tok/s decode.
+
+**What changed**
+- `pack.cpp` reads `external` tensor parts and `meta.external.experts`; `Geometry::thin` marks such a pack.
+- `model.cpp`: `Mx8` carries a type; projections, latent down/up, shared experts, token_embd (Q4_K) and output (Q6_K) take K-quants
+  through `native_mmvq`; k/v rows are reordered on the device (`gather_rows`) instead of by the host.
+- Expert tier: thin gather mode (the up/down slices of an expert are read from the shard files into the RAM places); a
+  `NativeExpertLayout` per layer (`TierExperts::layout`), because the layers differ in type.
+- Prompts run through the decode windows (the tensor-core prompt path takes MXFP8/MXFP4 only).
+
+**Bugs found on the way** (all fixed)
+- Three `embed_streams` call sites read the Q4_K table as BF16 (all outputs `<unk>`): one `Session::embed` now.
+- A synchronizing trace broke graph capture: `BASALT_M5_TRACE=1` (per-block stream norms on the log) skips while capturing.
+- `ExpertTier::learn` read the host copy of the previous window's expert choices without waiting for it. Decode never showed it (the
+  host waits for each token's pick), but a thin prompt is back-to-back windows: "router returned a bad expert id (1536 ...)".
+  Now an event after the read-back (`log_ev`) is waited on, and the device log starts at -1. Reproduced by three one-token completions
+  then a chat request; it passed with the trace on (the trace synchronizes), which is what gave the race away.
+
+**Validation** (RTX 5060 Ti 16 GB, 64 GB RAM): trunk, embeddings and experts against the CPU float reference to ~1% per block;
+12-prompt chat stress (918-token prompt included) ok twice; the one-token + chat repro ok; the official MXFP4 pack still loads and
+answers the same question correctly. Converter tests: 7 ok. Not run: the full `python tools/check` / ctest suite.
+
+**Limits (for later phases)**
+- No MTP / `--spec>=2` (Phase 5), no head screen or draft head for thin packs.
+- Prompt speed is decode-window speed (16 rows per window), not tensor-core speed.
+- CUDA only; the HIP port is Phase 6.

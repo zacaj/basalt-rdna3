@@ -9,6 +9,7 @@
 #include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/log.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -18,6 +19,8 @@
 #include "models/mistral5/residency.hpp"
 
 #include <cmath>
+#include <cstdlib>
+#include <vector>
 #include <utility>
 
 namespace basalt::models::mistral5 {
@@ -65,7 +68,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
             } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
-                embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+                embed(w_, w_.io, rows, w_.streams);
                 body(w_, rows, head, keys, true, -1, vhead);
             } else {
                 // Keep only the active keys bucket's captured graphs so dead past buckets never pin VRAM.
@@ -76,7 +79,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                 core::CapturedGraph gr;
                 ok = gr.begin(stream_, err);
                 if (ok) {
-                    embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+                    embed(w_, w_.io, rows, w_.streams);
                     body(w_, rows, head, keys, true, -1, vhead);
                     using Priority = core::CapturedGraph::Priority;
                     ok = gr.end(stream_, err, ex->peer() ? Priority::Launch : Priority::Captured) && gr.launch(stream_, err);
@@ -89,7 +92,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                     (void) cudaStreamSynchronize(stream_);
                     evict_graphs();
                     nocapture_.insert(key);
-                    embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+                    embed(w_, w_.io, rows, w_.streams);
                     body(w_, rows, head, keys, true, -1, vhead);
                     ok = true;
                 }
@@ -117,6 +120,10 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y) {
         return;
     }
     if (x) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
+    if (m.type != 46) {   // a thin pack's K-quants, IQ3_XXS, BF16
+        bk::native_mmvq(m.type, m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
+        return;
+    }
     if (rows == 32 && bk::native_mxfp8_full32(m.w, w.xq, y, (int) m.K, (int) m.rows, m.paired, w.scores,
                                               (size_t) w.score_cap * sizeof(float), stream_))
         return;
@@ -131,6 +138,15 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y) {
         return;
     }
     bk::native_mxfp8_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
+}
+
+void Session::embed(Work& w, const int32_t* ids, int rows, float* streams) {
+    if (m_.embedding_type() == 30) {
+        embed_streams(m_.embedding(), ids, rows, g_.n_embd, streams, stream_);
+        return;
+    }
+    bk::iq_embed_rows(m_.embedding_type(), m_.embedding(), (size_t) m_.embedding_row_bytes(), ids, rows, g_.n_embd, w.hn, stream_);
+    replicate_streams(w.hn, rows, g_.n_embd, streams, stream_);
 }
 
 void Session::bf16(const Work& work, const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y) {
@@ -322,11 +338,16 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     if (!w.prompt_rows(rows) && ring && m_.experts()->off_card())
         m_.experts()->merge(mw.layer, rows, w.ex_rows, stream_, warm ? warm->w : nullptr,
-                            warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
+                            warm ? (size_t) mat_bytes(warm->type, warm->rows, warm->K) : 0);
     else if (!w.prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
-    bf16(w, mw.lat_up.w, E, LT, w.latn, rows, out, E);
+    if (mw.lat_up_q.w) {   // w.xq is free here: the shared expert is done
+        bk::native_quantize_q8_1(w.latn, w.xq, LT, rows, stream_);
+        bk::native_mmvq(mw.lat_up_q.type, mw.lat_up_q.w, w.xq, out, LT, E, rows, stream_);
+    } else {
+        bf16(w, mw.lat_up.w, E, LT, w.latn, rows, out, E);
+    }
 }
 
 // A window's routed experts: the router, the latent projection and what leaves the card (the doorbell), then the card's own
@@ -340,7 +361,11 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
     TierExperts& ex = *m_.experts();
     const bool off = ex.off_card() && ring;
     int32_t* ids = off ? ex.choices(mw.layer, rows) : w.ids;
-    if (!w.prompt_rows(rows) && bk::router_select_latent_rows(rows) && k == 10 && LT == 768 && E == 3072 &&
+    if (mw.lat_down_q.w) {   // a thin pack's quantized latent projection; w.exq, which the expert side stream owns, not w.xq
+        bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, ids, w.rw, stream_);
+        bk::native_quantize_q8_1(x, w.exq, E, rows, stream_);
+        bk::native_mmvq(mw.lat_down_q.type, mw.lat_down_q.w, w.exq, w.lat, E, LT, rows, stream_);
+    } else if (!w.prompt_rows(rows) && bk::router_select_latent_rows(rows) && k == 10 && LT == 768 && E == 3072 &&
         g_.n_expert == 512 && !(reinterpret_cast<uintptr_t>(x) & 7u) && !(reinterpret_cast<uintptr_t>(mw.lat_down.w) & 3u)) {
         if (ring && rows <= 4 && m_.slots() == 1 && m_.batch_rows() == 0 && !(reinterpret_cast<uintptr_t>(x) & 15u) &&
             !(reinterpret_cast<uintptr_t>(mw.router.w) & 7u))
@@ -370,8 +395,7 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t*
         bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);   // the card's own: after the doorbell, which the CPU waits on
         bk::moe_plan(ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
     }
-    bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
-    bk::native_expert_gateless(L, g_.clamp);
+    bk::NativeExpertLayout L = ex.layout(mw.layer);
     L.colmajor_down = m_.tier() && m_.tier()->sparse_down();
     L.down_sectors = m_.tier() && m_.tier()->fmt(mw.layer).down_sectors;
     const int pairs = rows * k;
@@ -429,6 +453,28 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     const auto& blocks = m_.blocks();
     const size_t first = only_block < 0 ? 0 : (size_t) only_block;
     const size_t end = only_block < 0 ? blocks.size() : first + 1;
+    // BASALT_M5_TRACE=1: after each block, the streams' size on the log (row 0, stream 0 first) - a debugging aid, off otherwise
+    static const bool trace = std::getenv("BASALT_M5_TRACE") != nullptr;
+    const auto capturing = [&] {   // a synchronizing trace would break a window's graph capture: direct windows only
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        return cudaStreamIsCapturing(stream_, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone;
+    };
+    const auto dump = [&](size_t bi) {
+        if (!trace || prompt_rows(rows) || capturing()) return;
+        step({}, {}, 0);
+        cudaStreamSynchronize(stream_);
+        std::vector<float> h((size_t) rows * kStreams * E);
+        cudaMemcpy(h.data(), w.streams, h.size() * 4, cudaMemcpyDeviceToHost);
+        size_t bad = 0;
+        double mx = 0, n0 = 0;
+        for (size_t i = 0; i < h.size(); ++i) {
+            if (!std::isfinite(h[i])) ++bad;
+            else mx = std::max(mx, (double) std::fabs(h[i]));
+        }
+        for (int i = 0; i < E; ++i) n0 += (double) h[(size_t) i] * h[(size_t) i];
+        basalt::log::info("m5trace", "after block %zu (sublayer %d, moe %d): %zu non-finite, absmax %.4f, row0/stream0 norm %.4f first %.5g %.5g %.5g %.5g",
+                          bi, blocks[bi].b.layer, blocks[bi].b.moe, bad, mx, std::sqrt(n0), (double) h[0], (double) h[1], (double) h[2], (double) h[3]);
+    };
     for (size_t bi = first; bi < end; ++bi) {
         if (progress) progress(bi);
         const BlockWeights& b = blocks[bi];
@@ -497,6 +543,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         }
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
     }
+    if (end > first) dump(end - 1);
     if (only_block >= 0) {
         step({}, {}, 0);   // commit the pending residual before another chunk reuses the scratch
         return;

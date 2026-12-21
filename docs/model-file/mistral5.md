@@ -97,7 +97,8 @@ these packs yet; the converter and `--verify` are what exists.
 - **In the GGUF** (`meta.tensors[name].external`): every quantized tensor, as a list of parts, each a run of whole rows of one source
   tensor (`shard`, absolute `offset`, `bytes`, `rows`; `reorder` where the rows are step-major). Concatenated projections
   (`gdp_in` = q, k, v, gate; `attn_qkv`) are several parts of one type; the GGUF uses one type per group in every layer.
-- **Experts**: `meta.external.experts.layers[row]` is `[[shard, offset, bytes, type] for up, down]`, the GGUF's two 3-D tensors. An
+- **Experts**: `meta.external.experts.layers[row]` is `[[shard, offset, bytes, type] for gate, up, down]` as in format 1, with the gate role all zeros;
+  up and down are the GGUF's two 3-D tensors. An
   expert's blob is its up rows then its down rows (`[up | down]`, no gate), as in the MXFP4 pack. Types per layer here: Q3_K in 12
   layers, IQ3_XXS in 16.
 - **Tokenizer**: from the GGUF's own tokens and merges, with `tokenizer.ggml.pre` set to `mistral5` (the GGUF says `tekken-num3`).

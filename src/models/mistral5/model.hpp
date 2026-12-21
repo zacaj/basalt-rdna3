@@ -39,12 +39,17 @@ constexpr int kMaxDrafts = 3;
 // are given rows kDraftCtxMin at a time
 constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin = 4;
 
-/// An MXFP8 matrix (type 46) [rows][K] on the card.
+/// A matrix [rows][K] of weight rows on the card: MXFP8 (type 46) as released, or in a thin pack a ggml type the shared products
+/// take (Q3_K .. Q6_K, BF16): then every product runs native_mmvq(type) on q8_1 activations.
 struct Mx8 {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
     bool paired = false;
+    int type = 46;   // 46: MXFP8; else the ggml type of a thin pack's rows (native_mmvq)
 };
+/// The bytes of a [rows][K] matrix of `type` (46: MXFP8 rows of 128-value blocks), or 0 when this engine has no product for the type
+/// at these sizes.
+uint64_t mat_bytes(int type, int64_t rows, int64_t K);
 /// A BF16 matrix [rows][K] on the card.
 struct Bf16 {
     const uint16_t* w = nullptr;
@@ -69,6 +74,7 @@ struct MoeWeights {
     int layer = -1;   ///< the experts' layer (the tier's index)
     const float *read = nullptr, *norm = nullptr, *bias = nullptr, *lat_norm = nullptr;
     Bf16 router, lat_down, lat_up;
+    Mx8 lat_down_q, lat_up_q;   ///< a thin pack's latent projections in the GGUF's quant (w null: lat_down / lat_up above are used)
     Mx8 sh_up, sh_down;
 };
 struct BlockWeights {
@@ -120,6 +126,11 @@ public:
     const uint16_t* embedding() const { return embd_dev_; }
     const uint16_t* embedding_host() const { return embd_host_; }   ///< null when the table is in VRAM
     const Mx8& head(int rank = 0) const { return head_[rank]; }
+    int embedding_type() const { return embd_type_; }              ///< 30: BF16 rows; else the ggml type of the quantized rows
+    uint64_t embedding_row_bytes() const { return embd_row_bytes_; }
+    /// A pack that reads its source GGUF in place: every product takes the shared kernels (no tensor-core prompt path yet: a
+    /// prompt runs through the decode windows).
+    bool thin() const { return pack_.thin; }
     /// The MTP block's head: the rows of the draft vocabulary's tokens (draft_map: a row's token), else the whole head
     /// (draft_map null).
     const Mx8& draft_head(int rank = 0) const { return dmap_[rank] ? dhead_[rank] : head_[rank]; }
@@ -166,7 +177,7 @@ public:
     cudaStream_t side(int rank = 0) const { return side_[rank]; }
     cudaEvent_t fork_ev(int rank = 0) const { return fork_ev_[rank]; }
     cudaEvent_t join_ev(int rank = 0) const { return join_ev_[rank]; }
-    PromptPath& prompt() const { return *prompt_; }
+    PromptPath* prompt() const { return prompt_.get(); }   ///< null for a thin pack and in --gpu-mode tensor
     /// --gpu-mode tensor: the pair's prompt path (prompt() is not made).
     TpPromptPath& tp_prompt() const { return *tp_prompt_; }
     BatchScratch& batch(int rank = 0) const { return *batch_[rank]; }
@@ -207,6 +218,9 @@ private:
 
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
     bool mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m, std::string& err);
+    /// Plans the reads of `t` into `dev`: its bytes in the pack, or its parts from the source GGUF (a part with a reorder lands in a
+    /// scratch and its rows are placed once every read has landed).
+    bool load_tensor(const TensorRef& t, void* dev, core::LoadPlan& reads, int file, std::string& err);
     bool bf16(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Bf16& m, std::string& err);
     bool ports(const std::string& b, const char* port, core::LoadPlan& reads, int file, Ports& p, std::string& err);
     bool sdsa(const std::string& b, core::LoadPlan& reads, int file, SdsaWeights& w, std::string& err);
@@ -270,6 +284,8 @@ private:
     std::vector<void*> dev_[2];
     uint16_t* embd_host_ = nullptr;
     uint16_t* embd_dev_ = nullptr;
+    int embd_type_ = 30;
+    uint64_t embd_row_bytes_ = 0;
     Mx8 head_[2];
     Mx8 dhead_[2];
     int32_t* dmap_[2] = {};

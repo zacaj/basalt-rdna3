@@ -130,6 +130,11 @@ public:
     std::vector<std::string> gguf_paths() const { return gguf_paths_.empty() ? std::vector<std::string>{path_} : gguf_paths_; }
     /// After register_gguf_view: where a thin pack's experts lie (empty for a pack with an `experts` section).
     const ExpertGather& expert_gather() const { return gather_; }
+    /// A thin pack's shards and expert places for a loader that reads the pack's tensors itself (mistral5): `paths` the shards resolved and
+    /// checked (present, size, header fingerprint: a mismatch is an error naming the file), `shard_bytes` their sizes, `gather` the
+    /// places of meta.external.experts. Any meta.external format; the tensors' own `external` parts are the model's to read.
+    bool external_experts(std::vector<std::string>& paths, std::vector<uint64_t>& shard_bytes, ExpertGather& gather,
+                          std::string& err) const;
 
 private:
     mutable std::vector<std::string> gguf_paths_;

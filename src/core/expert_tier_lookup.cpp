@@ -158,7 +158,8 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             continue;
         }
         if (e < 0 || e >= n_expert_) {
-            err = s_.name + ": router returned a bad expert id";
+            err = s_.name + ": router returned a bad expert id (" + std::to_string(e) + " at position " + std::to_string(i) + " of " +
+                  std::to_string(k) + ", layer " + std::to_string(layer) + ")";
             return false;
         }
         const size_t idx = (size_t) layer * n_expert_ + e;

@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 
 namespace basalt::models::mistral5 {
@@ -60,7 +61,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 cudaMemcpyAsync(w.hn, embeds + (size_t) s * R * E, (size_t) n_of(s) * E * 4, cudaMemcpyHostToDevice, stream_);
                 replicate_streams(w.hn, n_of(s), E, w.streams, stream_);
             } else {
-                embed_streams(m_.embedding(), w.io, n_of(s), E, w.streams, stream_);
+                embed(w, w.io, n_of(s), w.streams);
             }
         }
         prompt_->start(stream_);
@@ -139,12 +140,13 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 }
 
 // The prompt path's room back to the tier, before windows decode.
-bool Session::prompt_end(std::string& err) { return m_.tp2() ? tp_prompt_->end(err) : prompt_->end(stream_, err); }
+bool Session::prompt_end(std::string& err) { return m_.tp2() ? tp_prompt_->end(err) : !prompt_ || prompt_->end(stream_, err); }
 
 // The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
 // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
 int Session::chunk_from() const {
     constexpr int kCopiedFrom = 320;
+    if (m_.thin()) return std::numeric_limits<int>::max();   // always windows
     return m_.experts_off() ? kCopiedFrom : 2 * kRows;
 }
 

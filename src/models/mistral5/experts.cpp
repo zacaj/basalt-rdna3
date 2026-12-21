@@ -82,7 +82,7 @@ struct TierExperts::Impl {
     std::vector<int32_t> uniq;           // [pairs] a layer's distinct choices
     std::vector<cpu::ExpertJobMulti> jobs;
     std::vector<int> job_of;
-    kernels::NativeExpertLayout layout{};   // the card's experts' kernels, which a second card runs too (same bits)
+    std::vector<kernels::NativeExpertLayout> layouts;   // [layer] the card's experts' kernels, which a second card runs too (same bits)
     std::vector<int32_t> kind;              // [pairs] a visit's pairs the second card computes (2)
     std::vector<uint8_t> peer_ran;          // [card] a launch of this visit is outstanding on it
     std::thread server;
@@ -142,7 +142,7 @@ struct TierExperts::Impl {
             }
             if (!any) continue;
             std::string err;
-            if (!ps[c]->launch_layout(layer, layout, x_m, ids_m, rows, k, kind.data(), err, out_m)) {
+            if (!ps[c]->launch_layout(layer, layouts[(size_t) layer], x_m, ids_m, rows, k, kind.data(), err, out_m)) {
                 fail("the second card: " + err);
                 return;
             }
@@ -409,8 +409,11 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.on_peer.assign(tab_n, 0);
     p.peer_card.assign(tab_n, -1);
     p.peer_ran.assign(tier.peers().size(), 0);
-    p.layout = kernels::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
-    kernels::native_expert_gateless(p.layout, g.clamp);
+    for (int l = 0; l < n_layers; ++l) {
+        const ExpertLayer& el = m.pack().experts[(size_t) l];
+        p.layouts.push_back(kernels::native_expert_layout(el.gu_type, el.d_type, g.n_latent, g.n_ff_exp));
+        kernels::native_expert_gateless(p.layouts.back(), g.clamp);
+    }
     p.blob.assign(tab_n, nullptr);
     p.jobs.resize((size_t) p.pairs);
     p.job_of.assign((size_t) g.n_expert, -1);
@@ -438,6 +441,11 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     // disk-backed reads start immediately after layer 0 and overlap all but the final layer.
     p.learn_layers = g.n_moe;
     p.layers_per_event = tier.peers().empty() && !tier.reads_open() ? 4 : 1;
+    // -1: no choice (learn skips it)
+    if (cudaMemset(p.d_log, 0xff, (size_t) p.n_layers * p.log_stride(p.rows_cap) * sizeof(int32_t)) != cudaSuccess) {
+        err = "mistral5: cannot set up the experts' choice log";
+        return nullptr;
+    }
     p.done_ev.assign((size_t) ((p.learn_layers + p.layers_per_event - 1) / p.layers_per_event), nullptr);
     for (cudaEvent_t& e : p.done_ev)
         if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
@@ -482,6 +490,8 @@ int32_t* TierExperts::choices(int l, int rows) const {
     const Impl& p = *impl_;
     return p.d_log + (size_t) l * p.log_stride(l < p.learn_layers ? rows : p.rows_cap);
 }
+
+const kernels::NativeExpertLayout& TierExperts::layout(int l) const { return impl_->layouts[(size_t) l]; }
 
 bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft) {
     Impl& p = *impl_;

@@ -233,6 +233,26 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     // every expert's blob: into its RAM place, and onto the card that is its home, in the start's pass (the file's
     // share is not read)
     const int experts_file = plan.file_fd(s_.fd);
+    // a thin pack's blob is its two tensors' slices, up then down, read from the source GGUF
+    const auto add = [&](core::LoadItem it, int l, int e) {
+        if (s_.gather.empty()) {
+            plan.add(it);
+            return;
+        }
+        uint64_t at = 0;
+        for (int r = 1; r < 3; ++r) {
+            const core::ExpertGatherRole& t = s_.gather.layers[(size_t) l][(size_t) r];
+            const uint64_t per = t.bytes / (uint64_t) n_expert_;
+            core::LoadItem p = it;
+            p.file = plan.file(t.path);
+            p.off = t.off + (uint64_t) e * per;
+            p.bytes = per;
+            if (p.host) p.host += at;
+            if (p.dev) p.dev = static_cast<uint8_t*>(p.dev) + at;
+            plan.add(p);
+            at += per;
+        }
+    };
     int main_device = 0;
     if (cudaGetDevice(&main_device) != cudaSuccess) main_device = 0;
     for (int l = 0; l < n_layers_; ++l) {
@@ -244,7 +264,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             it.bytes = blob_bytes_at(l, e);
             if (ram_idx_[idx] >= 0) {
                 it.host = ram_ptr(l, e);
-                plan.add(it);
+                add(it, l, e);
                 it.host = nullptr;
             }
             if (!device_home.empty() && device_home[idx] >= 0) {
@@ -257,7 +277,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                     it.dev = pc->slot_ptr(home);
                     it.device = pc->device();
                 }
-                plan.add(it);
+                add(it, l, e);
             }
         }
     }

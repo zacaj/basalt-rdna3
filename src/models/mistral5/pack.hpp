@@ -27,6 +27,7 @@ struct Geometry {
     std::string pattern;
     std::vector<Block> blocks;
     int n_embd = 0, n_ff = 0, n_vocab = 0;
+    bool thin = false;   ///< the pack reads its source GGUF in place (Pack::thin)
     int64_t context_length = 0;
     float rms_eps = 1e-5f;
     // SDSA
@@ -59,12 +60,21 @@ struct Geometry {
     }
 };
 
+/// A run of whole rows of a source GGUF tensor (a thin pack): `bytes` at the absolute `offset` of shard `shard`. With `steps` > 0
+/// the source's rows are [step][head][row] and the tensor's [head][step][row] (steps x heads x rows_per rows).
+struct TensorPart {
+    int shard = 0;
+    uint64_t offset = 0, bytes = 0, rows = 0;
+    int steps = 0, heads = 0, rows_per = 0;
+};
+
 struct TensorRef {
     std::string name;
     int type = 0;
     std::vector<uint64_t> shape;     ///< GGUF order, innermost first
-    uint64_t offset = 0;             ///< absolute file offset
+    uint64_t offset = 0;             ///< absolute file offset (a tensor of the pack itself)
     uint64_t bytes = 0;
+    std::vector<TensorPart> parts;   ///< a thin pack's quantized tensor: its rows come from the source GGUF, `offset` unused
 };
 
 struct ExpertLayer {
@@ -78,6 +88,12 @@ struct Pack {
     std::map<std::string, TensorRef> tensors;
     std::vector<ExpertLayer> experts;      ///< per MoE layer, the MTP block's last when it has one
     core::FileRange experts_range;
+    /// A thin pack (meta.external): the source GGUF shards (resolved and checked) and where the experts lie in them. The experts
+    /// section is absent; the layers' blobs are [up | down] slices of those tensors.
+    bool thin = false;
+    std::vector<std::string> shards;
+    std::vector<uint64_t> shard_bytes;
+    core::ExpertGather gather;
 
     const TensorRef* find(const std::string& n) const {
         auto it = tensors.find(n);

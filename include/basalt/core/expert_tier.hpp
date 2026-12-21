@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/expert_gather.hpp"
 #include "basalt/core/expert_map.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/loader.hpp"
@@ -69,6 +70,9 @@ struct ExpertTierSpec {
     std::string path;           ///< the pack
     int fd = -1;                ///< a descriptor of it
     FileRange range;            ///< the experts section
+    /// A thin pack's experts (no `range`): where each layer's [gate (none) | up | down] tensors lie in the source GGUF; the RAM
+    /// load reads each expert's slices from there. Every expert must then be held in RAM or on a card (none stays in a file).
+    ExpertGather gather;
     /// The cards the load received: in gpu-mode peer the cards after the main one are the second cards, each holding a
     /// block of layers, dealt by model::PeerHooks.
     model::GpuCards gpus;

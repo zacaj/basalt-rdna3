@@ -99,6 +99,24 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     device_ = dev;
     n_layers_ = s_.n_layers;
     n_expert_ = s_.n_expert;
+    if (!s_.gather.empty()) {   // a thin pack: each layer's tensors are exactly its blobs (up then down)
+        if (s_.gather.n_expert != n_expert_ || (int) s_.gather.layers.size() < n_layers_) {
+            err = s_.name + ": the thin pack's expert places do not match the layers";
+            return false;
+        }
+        for (int l = 0; l < n_layers_; ++l) {
+            const auto& roles = s_.gather.layers[(size_t) l];
+            const ExpertTierSpec::Layer& e = s_.layers[(size_t) l];
+            const bool ok = roles[0].bytes == 0 && roles[1].bytes % (uint64_t) n_expert_ == 0 && roles[2].bytes % (uint64_t) n_expert_ == 0 &&
+                            (int) roles[1].type == e.gu_type && (int) roles[2].type == e.d_type && !e.has_per_expert() &&
+                            (roles[1].bytes + roles[2].bytes) / (uint64_t) n_expert_ == e.blob_bytes;
+            if (!ok) {
+                err = s_.name + ": thin pack layer " + std::to_string(l) + ": the up and down tensors are not " + std::to_string(n_expert_) +
+                      " blobs of " + std::to_string((unsigned long long) e.blob_bytes) + " B of the layout's types";
+                return false;
+            }
+        }
+    }
     uint64_t one_each = 0, one_each_ram = 0, max_blob = 0;   // bytes of one slot in every layer, of one RAM place in every layer
     bool any_per_expert = false;
     uint64_t compact_ram_total = 0;
@@ -565,6 +583,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             for (int r = 0; r < n_expert_; ++r)
                 if (core::policy::place_of_rank(homes_, (int) base_n(l), r) == core::policy::Place::Ram)
                     ram_home_[(size_t) l * n_expert_ + (size_t) ranked(l, r)] = 1;
+    }
+    if (!s_.gather.empty() && homes_.file > 0) {   // there is no file range to read an expert from later
+        err = s_.name + ": a thin pack holds every expert in RAM or on a card; " + std::to_string(homes_.file) + " of " +
+              std::to_string(n_expert_) + " experts a layer would have no place (free RAM, or use the pack with an experts section)";
+        return false;
     }
     res_.assign((size_t) n_layers_ * n_expert_, -1);
     stamp_.assign((size_t) n_layers_ * n_expert_, 0);

@@ -105,6 +105,20 @@ uint64_t vhead_bytes(const Geometry& g, const std::vector<ExpertLayer>& experts,
     return free >= room + reserve + bytes ? bytes : 0;
 }
 
+uint64_t mat_bytes(int type, int64_t rows, int64_t K) {
+    if (rows <= 0 || K <= 0) return 0;
+    if (type == kTypeMxfp8) return K % 128 || rows % 16 ? 0 : mx8_bytes(rows, K);
+    if (type == kTypeBF16) return K % 32 ? 0 : (uint64_t) rows * (uint64_t) K * 2;
+    // the K-quants and IQ3_XXS of a thin pack: 256-value blocks, products on q8_1 activations
+    if (type != 11 && type != 12 && type != 13 && type != 14 && type != 18) return 0;
+    if (K % 256 || !basalt::kernels::native_mmvq_supported(type)) return 0;
+    try {
+        return basalt::kernels::native_mmvq_weight_bytes(type, (int) K, (int) rows);
+    } catch (...) {
+        return 0;
+    }
+}
+
 Mistral5Model::Mistral5Model() = default;
 
 Mistral5Model::~Mistral5Model() {
@@ -300,11 +314,76 @@ float* Mistral5Model::small(const std::string& name, uint64_t floats, core::Load
     return static_cast<float*>(p);
 }
 
+bool Mistral5Model::load_tensor(const TensorRef& t, void* dev, core::LoadPlan& reads, int file, std::string& err) {
+    if (t.parts.empty()) {
+        core::LoadItem it;
+        it.file = file;
+        it.off = t.offset;
+        it.bytes = t.bytes;
+        it.dev = dev;
+        it.device = device_;
+        reads.add(it);
+        return true;
+    }
+    uint64_t at = 0;
+    for (const TensorPart& p : t.parts) {
+        core::LoadItem it;
+        it.file = reads.file(pack_.shards[(size_t) p.shard]);
+        it.off = p.offset;
+        it.bytes = p.bytes;
+        it.device = device_;
+        if (p.steps <= 0) {
+            it.dev = static_cast<uint8_t*>(dev) + at;
+            reads.add(it);
+            at += p.bytes;
+            continue;
+        }
+        // the source's rows are [step][head][row] and the tensor's [head][step][row]: read into a scratch, then place each row
+        void *tmp = nullptr, *ids = nullptr;
+        std::vector<int32_t> map((size_t) p.rows);
+        const int64_t per = p.rows_per, span = (int64_t) p.steps * per;
+        for (int64_t d = 0; d < (int64_t) p.rows; ++d) {
+            const int64_t h = d / span, rem = d % span, s = rem / per, r = rem % per;
+            map[(size_t) d] = (int32_t) ((s * p.heads + h) * per + r);
+        }
+        if (cudaMalloc(&tmp, p.bytes) != cudaSuccess || cudaMalloc(&ids, map.size() * 4) != cudaSuccess ||
+            cudaMemcpy(ids, map.data(), map.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaGetLastError();
+            if (tmp) cudaFree(tmp);
+            err = "out of device memory loading " + t.name;
+            return false;
+        }
+        it.dev = tmp;
+        reads.add(it);
+        uint8_t* dst = static_cast<uint8_t*>(dev) + at;
+        const int64_t rb = (int64_t) (p.bytes / p.rows), n = (int64_t) p.rows;
+        const int device = device_;
+        reads.after_reads([=](std::string& e) {
+            cudaSetDevice(device);
+            kernels::gather_rows(static_cast<const uint8_t*>(tmp), rb, static_cast<const int32_t*>(ids), n, dst, nullptr);
+            const cudaError_t st = cudaDeviceSynchronize();
+            cudaFree(tmp);
+            cudaFree(ids);
+            if (st != cudaSuccess) {
+                e = "a thin pack's rows did not reorder";
+                return false;
+            }
+            return true;
+        });
+        at += p.bytes;
+    }
+    return true;
+}
+
 bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m,
                         std::string& err) {
     const TensorRef* t = pack_.find(name);
-    if (!t || t->type != kTypeMxfp8 || K % 128 || rows % 16 || t->bytes != mx8_bytes(rows, K)) {
-        err = name + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
+    const uint64_t want = t ? mat_bytes(t->type, rows, K) : 0;
+    if (!t || want == 0 || t->bytes != want || (!pack_.thin && t->type != kTypeMxfp8)) {
+        err = name + (!t ? " is missing"
+                         : pack_.thin ? " is not a [" + std::to_string(rows) + "][" + std::to_string(K) +
+                                            "] matrix of a type this engine runs (ggml type " + std::to_string(t->type) + ")"
+                                      : " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]");
         return false;
     }
     void* p = device_buf(t->bytes);
@@ -312,14 +391,8 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
         err = "out of device memory loading " + name;
         return false;
     }
-    core::LoadItem it;
-    it.file = file;
-    it.off = t->offset;
-    it.bytes = t->bytes;
-    it.dev = p;
-    it.device = device_;
-    reads.add(it);
-    m = {static_cast<const uint8_t*>(p), rows, K};
+    if (!load_tensor(*t, p, reads, file, err)) return false;
+    m = {static_cast<const uint8_t*>(p), rows, K, t->type};
     weight_bytes_ += t->bytes;
     return true;
 }
@@ -373,11 +446,16 @@ bool Mistral5Model::moe(const std::string& b, int layer, core::LoadPlan& reads, 
     w.layer = layer;
     const TensorRef* up = pack_.find(b + "shexp_up");
     const int64_t sf = up && up->shape.size() == 2 ? (int64_t) up->shape[1] : 0;
+    const TensorRef* ld = pack_.find(b + "moe_lat_down");
+    const bool quant_lat = ld && !ld->parts.empty();   // a thin pack's latent projections stay in the GGUF's quant
     return (w.norm = small(b + "moe_norm", (uint64_t) E, reads, file, err)) &&
            (w.bias = small(b + "moe_router_bias", (uint64_t) g.n_expert, reads, file, err)) &&
            (w.lat_norm = small(b + "moe_lat_norm", (uint64_t) LT, reads, file, err)) &&
            bf16(b + "moe_router", g.n_expert, E, reads, file, w.router, err) &&
-           bf16(b + "moe_lat_down", LT, E, reads, file, w.lat_down, err) && bf16(b + "moe_lat_up", E, LT, reads, file, w.lat_up, err) &&
+           (quant_lat ? mx8(b + "moe_lat_down", LT, E, reads, file, w.lat_down_q, err) &&
+                            mx8(b + "moe_lat_up", E, LT, reads, file, w.lat_up_q, err)
+                      : bf16(b + "moe_lat_down", LT, E, reads, file, w.lat_down, err) &&
+                            bf16(b + "moe_lat_up", E, LT, reads, file, w.lat_up, err)) &&
            mx8(b + "shexp_up", sf, E, reads, file, w.sh_up, err) && mx8(b + "shexp_down", E, sf, reads, file, w.sh_down, err);
 }
 
@@ -391,6 +469,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     // the MTP block's experts are the pack's last layer: without the drafter nothing reads them, so the tier leaves them out
     // (idea from #3131 by Amekn)
     if (pack_.geo.mtp_layers == 0 || req.spec < 2) pack_.experts.resize((size_t) pack_.geo.n_moe);
+    if (pack_.thin && pack_.geo.mtp_layers > 0 && req.spec >= 2)
+        return {model::Status::Error, "mistral5: a thin pack has no MTP drafter yet (--spec 0 or 1)"};
     cudaGetDevice(&device_);
     kv_ = req.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
     const Geometry& g = pack_.geo;
@@ -418,14 +498,23 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     if (tensor) return plan_tp2(req, reads, file);
     const int64_t E = g.n_embd, V = g.n_vocab;
 
-    // the token embedding: BF16 rows in mapped host memory, gathered by the card (in VRAM when host pinning fails)
+    // the token embedding: BF16 rows (a thin pack's: the GGUF's quantized rows) in mapped host memory, gathered by the card (in
+    // VRAM when host pinning fails)
     {
         const TensorRef* t = pack_.find("token_embd");
-        if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) V * E * 2) return fail("token_embd is not BF16 [n_vocab][n_embd]");
+        const bool quant = t && !t->parts.empty();
+        if (!t || (quant ? t->parts.size() != 1 || t->parts[0].steps > 0 || t->type == kTypeBF16 || mat_bytes(t->type, V, E) != t->bytes
+                         : t->type != kTypeBF16 || t->bytes != (uint64_t) V * E * 2))
+            return fail(pack_.thin ? "token_embd is not a [n_vocab][n_embd] table of a type this engine runs"
+                                   : "token_embd is not BF16 [n_vocab][n_embd]");
         core::LoadItem it;
-        it.file = file;
-        it.off = t->offset;
+        it.file = quant ? reads.file(pack_.shards[(size_t) t->parts[0].shard]) : file;
+        it.off = quant ? t->parts[0].offset : t->offset;
         it.bytes = t->bytes;
+        if (quant) {
+            embd_type_ = t->type;
+            embd_row_bytes_ = t->bytes / (uint64_t) V;
+        }
         core::MappedTable embd;
         if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt mistral5", "the token embedding",
                                         [&](uint64_t b) { return device_buf(b); }, embd, err))
@@ -494,9 +583,19 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
                           (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
     }
-    for (const ExpertLayer& el : pack_.experts)
-        if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
-            return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
+    for (const ExpertLayer& el : pack_.experts) {
+        if (!pack_.thin) {
+            if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
+                return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
+            continue;
+        }
+        // a thin pack's experts: the types the grouped kernels and the CPU pool take, the blob exactly [up rows | down rows]
+        basalt::kernels::NativeExpertLayout L = basalt::kernels::native_expert_layout(el.gu_type, el.d_type, g.n_latent, g.n_ff_exp);
+        basalt::kernels::native_expert_gateless(L, g.clamp);
+        if (!basalt::kernels::native_expert_supported(el.gu_type, el.d_type, g.n_latent, g.n_ff_exp) || L.bytes != el.blob_bytes)
+            return fail("experts.layout: ggml types " + std::to_string(el.gu_type) + " / " + std::to_string(el.d_type) +
+                        " are not experts of this geometry this engine runs");
+    }
 
     // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
     if (req.vision) {
@@ -548,9 +647,9 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     uint64_t on_card = 0;
     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
     const int layers = (int) pack_.experts.size();
-    basalt::log::info("basalt mistral5", "weights: %.2f GiB on the card, experts (MXFP4) %.2f GiB on the cards (%lld of %d a layer), "
+    basalt::log::info("basalt mistral5", "weights: %.2f GiB on the card, experts (%s) %.2f GiB on the cards (%lld of %d a layer), "
                       "%.2f GiB in RAM, embedding %.2f GiB in %s; context %lld, %s KV%s",
-                      (double) weight_bytes_ / (double) kGiB, (double) on_card / (double) kGiB,
+                      (double) weight_bytes_ / (double) kGiB, pack_.thin ? "read from the GGUF" : "MXFP4", (double) on_card / (double) kGiB,
                       (long long) (tier_->gpu_slots() / layers), g.n_expert, (double) tier_->ram_bytes() / (double) kGiB,
                       (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM", (long long) ctx_,
                       kv_ == KvFmt::Fp8 ? "fp8" : "int8", mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");
@@ -585,6 +684,10 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.path = req.paths.front();
     s.fd = fd_;
     s.range = pack_.experts_range;
+    if (pack_.thin) {   // the experts are read from the source GGUF, where the tier holds them all in RAM or on the cards
+        s.gather = pack_.gather;
+        s.gather.layers.resize((size_t) layers);
+    }
     s.gpus = req.gpus;
     s.diag_tier_ram = req.diag_tier_ram;
     s.diag_tier_vram = req.diag_tier_vram;
@@ -616,7 +719,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.lead_copies = true;
     if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last
         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + layers);
-    if (g.mtp_layers > 0 && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops
+    if ((g.mtp_layers > 0 || pack_.thin) && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops
         s.profile_layers = g.n_moe + 1;
         s.profile_layer_lo = 0;
     }

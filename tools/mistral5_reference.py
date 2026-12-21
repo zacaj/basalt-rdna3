@@ -238,7 +238,7 @@ class ThinPackWeights(PackWeights):
 
     def expert(self, layer: int, e: int, latent: int, ff: int):
         out = []
-        for (shard, off, nbytes, type_id), rows, cols in zip(self.places[str(layer)], (ff, latent), (latent, ff)):
+        for (shard, off, nbytes, type_id), rows, cols in zip(self.places[str(layer)][1:], (ff, latent), (latent, ff)):   # [gate (none), up, down]
             per = nbytes // self.n_expert
             b = np.asarray(self.shards[shard][off + e * per:off + (e + 1) * per]).reshape(rows, -1)
             out.append(self._dequant(b, type_id, cols))

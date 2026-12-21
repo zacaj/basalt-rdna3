@@ -41,6 +41,8 @@ public:
     bool draft_ram_step0() const;
     /// Layer l's device table: n_expert blob addresses on the card, 0 off it.
     const unsigned long long* tab(int l) const;
+    /// Layer l's experts as the card's kernels take them (the layers of a thin pack differ in type): gateless, [up | down].
+    const kernels::NativeExpertLayout& layout(int l) const;
 
     /// The off-card tier's choice log doubles as the window router's output, rows * k IDs per layer.
     int32_t* choices(int l, int rows) const;
