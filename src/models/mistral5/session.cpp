@@ -381,7 +381,7 @@ bool Mistral5Model::shared_init(std::string& err) {
         err = "cannot create an event";
         return false;
     }
-    if (!pack_.thin) {   // a thin pack's prompts run through the decode windows: the tensor-core planes take MXFP8 and MXFP4 only
+    {
         prompt_ = std::make_unique<PromptPath>(*this);
         if (!prompt_->init(err)) return false;
     }

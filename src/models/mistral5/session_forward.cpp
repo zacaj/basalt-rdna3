@@ -181,7 +181,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     const int stride = rows > kRows ? kSoloRows : kRows;
     float* ab = window && !batch ? rec_ab_ + (size_t) b.state * stride * abw : w.ab;
     const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();   // a prompt slice's rows keep their inner products after the decays
-    if (w.prompt_rows(rows)) {
+    if (w.prompt_rows(rows) && !m_.thin()) {
         prompt_->gdp_input(b.gdp, reinterpret_cast<const uint16_t*>(w.xa), rows, w.proj, ab, lab, stream_);
     } else {
         mx8(w, b.gdp.in, xq ? nullptr : w.xa, rows, w.proj);
@@ -210,9 +210,11 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
     }
     const bool chunk = w.prompt_rows(rows);
-    gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, nullptr,
-                  chunk ? prompt_->input_planes() : w.xq, chunk ? GdpCodes::MXFP8 : GdpCodes::Q8_1, stream_);
-    mx8(w, b.gdp.out, nullptr, rows, w.upd);
+    float* norm = chunk && m_.thin() ? prompt_->thin_rows() : nullptr;   // MMQ quantizes from FP32 rows
+    gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, norm,
+                  norm ? prompt_->thin_codes() : chunk ? prompt_->input_planes() : w.xq,
+                  chunk && !norm ? GdpCodes::MXFP8 : GdpCodes::Q8_1, stream_);
+    mx8(w, b.gdp.out, norm, rows, w.upd);
 }
 
 const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {
@@ -337,7 +339,8 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
     if (w.prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores, every expert on the card or staged
-        prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
+        prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_,
+                       mw.lat_down_q.w ? &mw.lat_down_q : nullptr);
         prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
     } else {
         const int32_t* ids = moe_route(w, mw, x, rows, ring);
@@ -354,7 +357,9 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
     else if (!w.prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
-    if (mw.lat_up_q.w) {   // w.exq, not w.xq: this can run on the expert side stream while the mixer beside it uses w.xq
+    if (mw.lat_up_q.w && w.prompt_rows(rows)) {
+        mx8(w, mw.lat_up_q, w.latn, rows, out);
+    } else if (mw.lat_up_q.w) {   // w.exq, not w.xq: this can run on the expert side stream while the mixer beside it uses w.xq
         bk::native_quantize_q8_1(w.latn, w.exq, LT, rows, stream_);
         bk::native_mmvq(mw.lat_up_q.type, mw.lat_up_q.w, w.exq, out, LT, E, rows, stream_);
     } else {
@@ -457,6 +462,9 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (xq) {
             step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
             window_mlp(w, up, down, rows, true);
+        } else if (m_.thin()) {
+            step({b.ffn.read, b.ffn_norm, w.xf, nullptr}, {}, 1);
+            prompt_->mlp_thin(up, down, w.xf, rows, w.upd, stream_);
         } else {
             step({b.ffn.read, b.ffn_norm, nullptr, nullptr, prompt_->input_planes()}, {}, 1);
             prompt_->mlp(up, down, rows, w.upd, stream_);
@@ -526,7 +534,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             moe_finish(w, b.moe, rows, true, w.routed, &warm);
         };
         StreamRead attn{b.attn.read, b.attn_norm, w.xa, xq};
-        if (!fork && b.b.kind == Kind::Gdp) {
+        if (!fork && b.b.kind == Kind::Gdp && !m_.thin()) {
             // Both projections read after the routed branch has used the prompt's own input planes.
             // The BF16 rows and the MXFP8 planes (33 bytes per 32 values) fit in the FP32 rows.
             attn.out = nullptr;

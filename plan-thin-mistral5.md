@@ -232,3 +232,21 @@ Debugging aids kept: `BASALT_M5_TRACE=1` (per-block stream hashes by position, a
   each block's norm against a run with few experts on the card (`--expert-cache 320`).
 - After the fix, full tier: blocks within 0.8 % of that baseline; four prompts give the same text at `--spec 0` and `4`;
   decode ~103 tok/s at spec 0, ~137-148 at spec 4 (53-67 % accepted), ~410 tok/s prompt.
+
+## Chunked prompt path for thin packs (2026-12-22)
+
+Thin packs now use `PromptPath` (they read prompts in 16-row decode windows before). Chunking, passes and the staging of
+off-card experts are shared with the MXFP4 path; the products go through llama.cpp's MMQ (`prompt.cpp`: `mmq_dense`,
+`mlp_thin`, `experts_thin`). H is held in slices: 2,048 rows for the dense MLPs, 16,384 (row, expert) pairs for experts.
+
+`BASALT_M5_CHUNK=N` caps the chunk (default 16384), for comparing sizes. code-25k on the 7900 XT, two runs each:
+
+| Read | tok/s |
+|---|---|
+| decode windows (before) | 384 |
+| 4k chunks | 1646-1660 |
+| 8k chunks | 1690-1734 |
+| 16k chunks | 1825-1840 |
+
+Checked against the window path: code-25k and a 22k-token chat give identical greedy text; follow-up turns reuse the cache
+and recall their facts. Not checked: pictures, `--parallel` > 1, MXFP4 packs, the repo's tests.

@@ -146,7 +146,6 @@ bool Session::prompt_end(std::string& err) { return m_.tp2() ? tp_prompt_->end(e
 // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
 int Session::chunk_from() const {
     constexpr int kCopiedFrom = 320;
-    if (m_.thin()) return std::numeric_limits<int>::max();   // always windows
     return m_.experts_off() ? kCopiedFrom : 2 * kRows;
 }
 

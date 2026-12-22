@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 
 namespace basalt::kernels {
@@ -121,13 +122,20 @@ public:
     /// y [rows][down.rows] = relu2(x . up^T) . down^T (the squared ReLU with the model's soft clamp): H goes from the up
     /// product's epilogue to MXFP8 planes, never to FP32 rows.
     void mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st);
+    // A thin pack's chunk (GGUF quants): llama.cpp's MMQ in place of the tensor cores, its activations read as FP32 rows.
+    /// The same from FP32 inputs x [rows][up.K], the rows in slices so that H stays small.
+    void mlp_thin(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st);
+    /// FP32 rows [rows][out] and q8_1 scratch for a kernel that writes both (the gated norm).
+    float* thin_rows() { return tf_; }
+    void* thin_codes() { return tq_; }
     /// y [rows][ld_y] = x [rows][K] . w^T (w BF16 [n_out][K], K at most the model width) on the BF16 tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y, cudaStream_t st);
     /// The router and the latent projection of the rows' normed inputs `x` [rows][n_embd]: x rounded to BF16 once for
     /// both products (lat [rows][n_latent] = x . lat_down^T); the router's scores from x's BF16 split hi + lo (two
     /// products, near-FP32), then its choice (ids, rw) as kernels::router_select makes it.
     void route(const float* x, int rows, const uint16_t* router, const float* bias, const basalt::kernels::RouterArgs& ra,
-               const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st);
+               const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st,
+               const Mx8* lat_down_q = nullptr);
     /// Round the latent rows `lat` [rows][n_latent] to MXFP8 input planes and run MoE layer `l` for choices `ids` [rows][k] into
     /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the next layer using that bank.
     void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
@@ -141,6 +149,12 @@ private:
                  bool accumulate, cudaStream_t st);
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
+    static constexpr int kThinSlice = 2048;    // rows of a dense MLP's H at once
+    static constexpr int kThinPairs = 16384;   // (row, expert) pairs of one group of experts at once (>= a chunk's rows)
+    static size_t thin_bytes(const Geometry& g, int rows);
+    // y [rows][n_out] = x [rows][K] . w^T through MMQ
+    void mmq_dense(const uint8_t* w, int type, int64_t n_out, int64_t K, const float* x, int rows, float* y, cudaStream_t st);
+    void experts_thin(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
     void issue(int l, int rows);
     size_t staging_bytes() const { return banks_ * (size_t) stage_n_ * m_.stage_slot() + 4096; }
     cudaError_t alloc_all();
@@ -148,6 +162,10 @@ private:
     uint64_t work_bytes(int R) const;
 
     Mistral5Model& m_;
+    std::unique_ptr<prefill::mmq::Context> mmq_;
+    void *tq_ = nullptr, *thq_ = nullptr, *tl_ = nullptr, *tls_ = nullptr, *teq_ = nullptr;   // q8: dense inputs, MLP H, latent rows, sorted latent, expert H
+    float *tf_ = nullptr, *th_ = nullptr, *te_ = nullptr;   // gated norm's rows, MLP H, experts' H
+    int32_t *tb_ = nullptr, *ti_ = nullptr;                  // bounds, an identity table
     std::unique_ptr<Work> w_;
     cudaStream_t copy_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
