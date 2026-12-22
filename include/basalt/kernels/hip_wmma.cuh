@@ -177,7 +177,8 @@ __device__ __forceinline__ void mma_m16n8k32_u8s8(int d[4], unsigned a0, unsigne
 }
 
 #if defined(__GFX11__)
-template <typename VecT, bool IsBf16>
+// NativeC: d stays as the WMMA leaves it (lane l, register i = B column 2 i + (l >> 4), A row l & 15), no shuffles.
+template <typename VecT, bool IsBf16, bool NativeC = false>
 __device__ __forceinline__ void mma_m16n8k16_fp16_impl(float d[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
                                                        unsigned b0, unsigned b1) {
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -204,7 +205,12 @@ __device__ __forceinline__ void mma_m16n8k16_fp16_impl(float d[4], unsigned a0, 
     } else {
         wC = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(wA, wB, wC);
     }
-    accumulate_transposed_c(d, wC, lane);
+    if constexpr (NativeC) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) d[i] += wC[i];
+    } else {
+        accumulate_transposed_c(d, wC, lane);
+    }
 }
 #else
 template <typename VecT, bool IsBf16>
@@ -244,6 +250,14 @@ __device__ __forceinline__ void mma_m16n8k16_f16(float d[4], unsigned a0, unsign
                                                  unsigned b0, unsigned b1) {
     mma_m16n8k16_fp16_impl<F16VecT, false>(d, a0, a1, a2, a3, b0, b1);
 }
+
+#if defined(__GFX11__)
+// mma_m16n8k16_f16 with d in the WMMA's own C layout: lane l's d[i] is (row l & 15, column 2 i + (l >> 4)).
+__device__ __forceinline__ void mma_m16n8k16_f16_native_c(float d[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+                                                          unsigned b0, unsigned b1) {
+    mma_m16n8k16_fp16_impl<F16VecT, false, true>(d, a0, a1, a2, a3, b0, b1);
+}
+#endif
 
 __device__ __forceinline__ void mma_m16n8k16_f16_h(unsigned c[2], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
                                                    unsigned b0, unsigned b1) {
