@@ -354,9 +354,9 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
     else if (!w.prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
-    if (mw.lat_up_q.w) {   // w.xq is free here: the shared expert is done
-        bk::native_quantize_q8_1(w.latn, w.xq, LT, rows, stream_);
-        bk::native_mmvq(mw.lat_up_q.type, mw.lat_up_q.w, w.xq, out, LT, E, rows, stream_);
+    if (mw.lat_up_q.w) {   // w.exq, not w.xq: this can run on the expert side stream while the mixer beside it uses w.xq
+        bk::native_quantize_q8_1(w.latn, w.exq, LT, rows, stream_);
+        bk::native_mmvq(mw.lat_up_q.type, mw.lat_up_q.w, w.exq, out, LT, E, rows, stream_);
     } else {
         bf16(w, mw.lat_up.w, E, LT, w.latn, rows, out, E);
     }

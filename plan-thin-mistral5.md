@@ -214,3 +214,21 @@ Debugging aids kept: `BASALT_M5_TRACE=1` (per-block stream hashes by position, a
 `BASALT_M5_NOGRAPH=1` (every window direct, so the trace sees them all).
 
 **Limits:** CUDA only; a thin pack needs a draft vocabulary list; no vision.
+
+## Phase 6 first run (7900 XT) - 2026-12-22
+
+- Pack and GGUFs: `/mnt/S980-A/export/models/NemoChonk-thin-mtp.basalt`; config `~/bin/basalt/configs/basalt-nemochonk.json`.
+- Fixed: SIGSEGV at start (`Mistral5Model::prompt_room` read the prompt path a thin pack does not have). `restore_tier` moved
+  from `PromptPath` to the model; `began()` calls guarded.
+- `--spec 0` works: capital-of-France reasoning matches the CPU reference, four test prompts correct, decode ~96-104 tok/s,
+  2290-token prompt 419 tok/s, load ~10 s with the GGUF in page cache (~90 s cold).
+- Fixed: `--spec 4` exited after the first token (`the draft head's pick needs thread-block clusters`; the server's log shows
+  only teardown lines, the cause is the protocol's `ERR` line). New `sample_greedy_top_prob_block` (one block per token), used
+  by Mistral 5 when the cluster kernel cannot run. No parity test for it yet.
+- Fixed: corrupted output (worst at `--spec 4`, also silently wrong at `--spec 0`). A race on `w.xq`: `moe_finish` quantized a
+  thin pack's latent up-projection into it, on the expert side stream, while the mixer on the main stream used it. It now uses
+  `w.exq`, as the down-projection already did. The experts themselves were right (every GPU and CPU pair checked). The code
+  is shared with CUDA, so the NAS likely had it too (not tested). How it was found: `BASALT_M5_TRACE=1 BASALT_M5_NOGRAPH=1`,
+  each block's norm against a run with few experts on the card (`--expert-cache 320`).
+- After the fix, full tier: blocks within 0.8 % of that baseline; four prompts give the same text at `--spec 0` and `4`;
+  decode ~103 tok/s at spec 0, ~137-148 at spec 4 (53-67 % accepted), ~410 tok/s prompt.
