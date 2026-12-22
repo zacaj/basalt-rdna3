@@ -496,7 +496,8 @@ __device__ __forceinline__ FlV16 fl_frag(const void* p) {   // 16 halves from 16
     return __builtin_bit_cast(FlV16, w);
 }
 
-template <int KF>
+// LO: the scores also take what rounding the queries to fp16 left out, as attn_mma_kernel's do (decode rows)
+template <int KF, bool LO>
 __global__ void __launch_bounds__(kFlRows * 32) attn_flash_kernel(MmaArgs a, int rows) {
     __shared__ __attribute__((aligned(16))) __half sk[kFlKeys * kFlKLd];
     __shared__ __attribute__((aligned(16))) __half sv[2][HD * kFlVLd];   // [16-key tile][d][slot]
@@ -521,6 +522,7 @@ __global__ void __launch_bounds__(kFlRows * 32) attn_flash_kernel(MmaArgs a, int
     const SegKv cache = a.kv.c[0];
     const int head = h * G + n;
     FlV16 qb[HD / 16];   // the queries as B fragments: column = head n, 16 dims a step
+    FlV16 ql[LO ? HD / 16 : 1];
 #pragma unroll
     for (int ks = 0; ks < HD / 16; ++ks) {
         const float4* src = reinterpret_cast<const float4*>(a.q + ((size_t) r * sh.n_head + head) * HD + ks * 16);
@@ -528,6 +530,11 @@ __global__ void __launch_bounds__(kFlRows * 32) attn_flash_kernel(MmaArgs a, int
         for (int e = 0; e < 4; ++e) {
             const float4 v = src[e];
             qb[ks][4 * e] = (_Float16) v.x, qb[ks][4 * e + 1] = (_Float16) v.y, qb[ks][4 * e + 2] = (_Float16) v.z, qb[ks][4 * e + 3] = (_Float16) v.w;
+            if constexpr (LO) {
+                const float f[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+                for (int c = 0; c < 4; ++c) ql[ks][4 * e + c] = (_Float16) (f[c] - (float) qb[ks][4 * e + c]);
+            }
         }
     }
     FlV8 o[HD / 16];
@@ -580,8 +587,11 @@ __global__ void __launch_bounds__(kFlRows * 32) attn_flash_kernel(MmaArgs a, int
             if (kt < wlo / 16 || kt > whi / 16) continue;
             FlV8 sc = {0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
-            for (int ks = 0; ks < HD / 16; ++ks)
-                sc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fl_frag(&sk[(sub * 16 + n) * kFlKLd + ks * 16]), qb[ks], sc);
+            for (int ks = 0; ks < HD / 16; ++ks) {
+                const FlV16 kb = fl_frag(&sk[(sub * 16 + n) * kFlKLd + ks * 16]);
+                sc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kb, qb[ks], sc);
+                if constexpr (LO) sc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kb, ql[ks], sc);
+            }
             float v[8], mx = -INFINITY;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -632,7 +642,8 @@ __global__ void __launch_bounds__(kFlRows * 32) attn_flash_kernel(MmaArgs a, int
 
 template <int KF>
 void launch_flash(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
-    bk::launch_pdl(attn_flash_kernel<KF>, grid, dim3(kFlRows * 32), 0, st, a, rows);
+    if (a.lo_q) bk::launch_pdl(attn_flash_kernel<KF, true>, grid, dim3(kFlRows * 32), 0, st, a, rows);
+    else bk::launch_pdl(attn_flash_kernel<KF, false>, grid, dim3(kFlRows * 32), 0, st, a, rows);
 }
 #endif
 
@@ -654,7 +665,6 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
 #if defined(__HIP_PLATFORM_AMD__)
     if (d.flash && !d.tree && d.kv.at.n == 0 && d.sh.n_head == 16 * d.sh.n_kv &&
         (d.kv_type == KvType::F16 || d.kv_type == KvType::I8)) {
-        a.lo_q = false;
         const dim3 fgrid((unsigned) chunk_bound(keys, d.chunk_min), (unsigned) ((rows + kFlRows - 1) / kFlRows * d.sh.n_kv));
         if (d.kv_type == KvType::I8) launch_flash<(int) KvType::I8>(a, rows, fgrid, st);
         else launch_flash<(int) KvType::F16>(a, rows, fgrid, st);

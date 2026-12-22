@@ -58,9 +58,13 @@ void Session::body_q4k(int rows, int head, int64_t full_keys, float* logits, boo
         a.scratch = x.attn_scr;
         a.act = x.act;   // the gated output as bf16 rows
         a.tree = p.tree;
-        // a prompt window's rows (more than a decode window's): 128-key chunks (the decode split's 32-key chunks are all setup;
-        // 256 and up leave the SMs idle) and the scores on one fp16 term of the queries, as llama.cpp's f16 attention does
-        if (rows > kRows) a.chunk_min = 128, a.lo_q = false, a.flash = !getenv("BASALT_NO_FLASH");
+        // HIP: the native-WMMA flash kernel (attn_mma.cu) where it covers the cache, with 128-key chunks. A prompt window's rows
+        // (more than a decode window's) also take the chunks on the other kernels (the decode split's 32-key chunks are all
+        // setup; 256 and up leave the SMs idle) and score on one fp16 term of the queries, as llama.cpp's f16 attention does
+        a.flash = !getenv("BASALT_NO_FLASH");
+        const bool is_prompt = rows > kRows;
+        if (is_prompt || (a.flash && !a.tree && (a.kv_type == KvType::F16 || a.kv_type == KvType::I8))) a.chunk_min = 128;
+        if (is_prompt) a.lo_q = false;
         attn_rows(a, qd, rows, st);
         widen_bf16(static_cast<const uint16_t*>(x.act), x.mlp, (int64_t) rows * qd, st);
         quantize(x.mlp, x.q8, qd, rows, st);
