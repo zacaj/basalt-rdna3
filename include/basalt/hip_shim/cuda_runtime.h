@@ -225,9 +225,13 @@ __device__ __forceinline__ size_t __cvta_generic_to_shared(const void* p) {
 
 // CUDA's unsigned overload: the bytes are unsigned (the signed one above would read a byte >= 128 as negative).
 __device__ __forceinline__ unsigned __dp4a(unsigned a, unsigned b, unsigned c) {
+#if defined(__GFX11__)
+    return __builtin_amdgcn_udot4(a, b, c, false);   // v_dot4_u32_u8
+#else
     unsigned res = c;
     for (int i = 0; i < 4; ++i) res += ((a >> (8 * i)) & 0xffu) * ((b >> (8 * i)) & 0xffu);
     return res;
+#endif
 }
 
 // gfx12 uses v_dot4_i32_iu8 (sudot4); sdot4 is not supported on RDNA4.
