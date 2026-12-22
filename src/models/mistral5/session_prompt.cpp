@@ -274,7 +274,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
         const uint64_t required = room + (boundary >= 0 ? 0 : tier->free_floor());
         if (status != cudaSuccess || free_b < required) {
             if (status != cudaSuccess) (void) cudaGetLastError();
-            if (!prompt_->restore_tier(stream_, err, boundary)) return {model::Status::Error, "mistral5: " + err};
+            if (!m_.restore_tier(stream_, err, boundary)) return {model::Status::Error, "mistral5: " + err};
             if (status != cudaSuccess) return {model::Status::Error, "mistral5: cannot query free memory for the image encoder"};
             return {model::Status::Error, "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) +
                                               " MiB, " + std::to_string(free_b >> 20) + " MiB free)"};
@@ -284,7 +284,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     const bool encoded = enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, grid.w, grid.h, err);
     if (borrow) {
         std::string rerr;
-        if (!prompt_->restore_tier(stream_, rerr, boundary)) return {model::Status::Error, "mistral5: " + rerr};
+        if (!m_.restore_tier(stream_, rerr, boundary)) return {model::Status::Error, "mistral5: " + rerr};
     }
     if (!encoded) return {model::Status::Error, "mistral5: " + err};
     return {};

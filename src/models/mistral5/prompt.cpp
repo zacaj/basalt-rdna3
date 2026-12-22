@@ -225,7 +225,7 @@ void PromptPath::free_all() {
     hold_ = false;
 }
 
-int PromptPath::pass_limit() const { return kPassChunks; }
+int PromptPath::pass_limit() { return kPassChunks; }
 
 void PromptPath::use(int s) {
     const bool tail = s >= pass_cap();   // the short last chunk's
@@ -251,7 +251,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     tier->settle();
     const auto fallback = [&] {
         free_all();
-        if (!restore_tier(st, err, boundary_)) return false;
+        if (!m_.restore_tier(st, err, boundary_)) return false;
         basalt::log::warn("basalt mistral5", "no room for prompt buffers and staging, reading in decode windows");
         windows = true;
         return true;
@@ -499,32 +499,12 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
     began_ = false;
     cudaStreamSynchronize(st);
     free_all();
-    return restore_tier(st, err, boundary_);
+    return m_.restore_tier(st, err, boundary_);
 }
 
 uint64_t PromptPath::held_bytes() const {
     if (!began_) return 0;
     return work_bytes(rows_) + (staging_ ? staging_bytes() : 0);
-}
-
-bool PromptPath::restore_tier(cudaStream_t st, std::string& err, int64_t boundary) {
-    core::ExpertTier* tier = m_.tier();
-    if (boundary >= 0) {
-        if (!tier->reclaim_to(boundary, err)) return false;
-    } else {
-        // Only a capacity shortfall can leave the copies lent. Decode windows can still read the experts from RAM.
-        bool no_room = false;
-        if (!tier->reclaim(err, true, &no_room)) {
-            if (!no_room) return false;
-            basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", err.c_str());
-            err.clear();
-        }
-        tier->grow();
-    }
-    if (!m_.experts()->prompt_begin(st, err)) return false;
-    if (cudaStreamSynchronize(st) == cudaSuccess) return true;
-    err = "cannot restore the expert tables after the prompt";
-    return false;
 }
 
 void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {

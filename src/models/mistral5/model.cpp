@@ -888,6 +888,26 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     return {};
 }
 
+bool Mistral5Model::restore_tier(cudaStream_t st, std::string& err, int64_t boundary) {
+    core::ExpertTier* tier = tier();
+    if (boundary >= 0) {
+        if (!tier->reclaim_to(boundary, err)) return false;
+    } else {
+        // Only a capacity shortfall can leave the copies lent. Decode windows can still read the experts from RAM.
+        bool no_room = false;
+        if (!tier->reclaim(err, true, &no_room)) {
+            if (!no_room) return false;
+            basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", err.c_str());
+            err.clear();
+        }
+        tier->grow();
+    }
+    if (!experts()->prompt_begin(st, err)) return false;
+    if (cudaStreamSynchronize(st) == cudaSuccess) return true;
+    err = "cannot restore the expert tables after the prompt";
+    return false;
+}
+
 uint64_t Mistral5Model::prompt_room() const {
     if (!prompt_) return 0;   // tensor mode: the pair's prompt path keeps no reserve of its own
     const uint64_t held = prompt_->held_bytes();

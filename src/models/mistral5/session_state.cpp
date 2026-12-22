@@ -62,7 +62,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             pool_short = pk_.growth(positions) > pool.pool.free();
         }
         if (pool_short || !pk_.usable()) {   // the pool is short (refused), or a map failed for another reason than room
-            if (st.needs_restore() && !prompt_->restore_tier(stream_, err)) return false;
+            if (st.needs_restore() && !m_.restore_tier(stream_, err)) return false;
             refused = pool_short;
             err = "the caches cannot grow to " + std::to_string(positions) + " positions: " + e;
             return false;
@@ -73,7 +73,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             continue;
         }
         if (step == KvEnsureStep::Refuse) {
-            if (st.needs_restore() && !prompt_->restore_tier(stream_, err)) return false;
+            if (st.needs_restore() && !m_.restore_tier(stream_, err)) return false;
             refused = true;
             size_t fr = 0, tot = 0;
             if (core::gpu_mem_info(&fr, &tot) != cudaSuccess) (void) cudaGetLastError();
@@ -101,7 +101,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         if (!m_.experts()->prompt_begin(stream_, err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
     }
     backed_ = positions;
-    return !st.needs_restore() || prompt_->restore_tier(stream_, err);
+    return !st.needs_restore() || m_.restore_tier(stream_, err);
 }
 
 model::Result Session::ensured(int64_t positions) {
@@ -114,7 +114,7 @@ model::Result Session::ensured(int64_t positions) {
 model::Result Session::kv_back(int64_t positions) { return ensured(positions); }
 
 uint64_t Session::kv_room_wanted(int64_t positions) {
-    if (m_.tp2() ? tp_prompt_->began() : prompt_->began()) return 0;
+    if (m_.tp2() ? tp_prompt_->began() : prompt_ && prompt_->began()) return 0;
     if (m_.tp2()) {
         TpExpertStore* const ex = m_.tp_experts();
         if (!ex) return 0;
@@ -211,7 +211,7 @@ bool Session::evict_graphs(int64_t keep_keys) {
 }
 
 void Session::kv_room_take() {
-    if (m_.tp2() ? tp_prompt_->began() : prompt_->began()) return;
+    if (m_.tp2() ? tp_prompt_->began() : prompt_ && prompt_->began()) return;
     if (m_.tp2()) {
         TpExpertStore* const ex = m_.tp_experts();
         if (!ex || ex->closed_wanted(0, 0) == 0) return;
@@ -250,7 +250,7 @@ void Session::kv_room_take() {
     const core::OnDevice on(m_.device());
     cudaDeviceSynchronize();
     std::string e;
-    if (!prompt_->restore_tier(stream_, e)) basalt::log::warn("basalt mistral5", "VRAM expert tier stays closed: %s", e.c_str());
+    if (!m_.restore_tier(stream_, e)) basalt::log::warn("basalt mistral5", "VRAM expert tier stays closed: %s", e.c_str());
 }
 
 std::string Session::kv_pool_line() const {

@@ -191,6 +191,9 @@ public:
     /// staging of the experts off the card, less what the open prompt path already holds; 0 when the card holds only
     /// copies, which a prompt borrows instead. KV growth drops this down to free_floor() before refusing a conversation.
     uint64_t prompt_room() const;
+    /// Reopens the VRAM expert copies a lend or shrink closed (with or without a prompt path). A nested loan restores only
+    /// the arena mapped when that specific operation began (`boundary` >= 0).
+    bool restore_tier(cudaStream_t st, std::string& err, int64_t boundary = -1);
 
     // --gpu-mode tensor: the pair's link, the second card's thread, the launch gate and the exchanges' sync pairs (decode
     // window, the routed latent beside it, the drafter, the prompt).
