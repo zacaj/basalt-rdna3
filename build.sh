@@ -8,7 +8,7 @@ set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 build=${BUILD_DIR:-$root/build-hip}
-models=${MODELS:-qwen4exp;deepseek41}
+models=${MODELS:-qwen4exp;deepseek41;mistral5;museglimmer}
 rocm=${ROCM_PATH:-$HOME/opt/rocm}
 
 [[ -d $rocm ]] || { echo "build.sh: no ROCm at $rocm (set ROCM_PATH)" >&2; exit 1; }

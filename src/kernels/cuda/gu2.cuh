@@ -337,7 +337,14 @@ __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r,
 #pragma unroll
     for (int c = 0; c < NC; ++c) sA[c] = sB[c] = 0.0f;
     static_assert(KC == 80 || KC == 160, "a row is 2560 or 5120 values");
-#pragma unroll
+    // AMD, 5120-value rows: one pass at a time.  Fully unrolled, the passes' weight words are all live at once (256 VGPRs and
+    // spills); rolled, 104 and the same bits, IQ1_S experts 30% faster (7900 XT).  Elsewhere the passes unroll as before.
+#if defined(__HIP_PLATFORM_AMD__)
+    constexpr int kPassUnroll = KC == 160 ? 1 : KC / 32;
+#else
+    constexpr int kPassUnroll = KC / 32;
+#endif
+#pragma unroll (kPassUnroll)
     for (int it = 0; it < KC / 32; ++it) {
         const int k = lane + 32 * it;
         const typename F::W wa = F::load(rowA, k, grid);

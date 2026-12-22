@@ -356,6 +356,7 @@ Avenues, best first (none tried):
 - [ ] Get the 21.3 GiB of SSD experts into RAM (lower `ram-reserve-mib`, stop containers): config-only, but worth less than first thought (above).
 - [ ] Drafter: prose accepts 0.45-0.58 (1.5-1.7 tokens a round) vs 0.71-0.84 on code. Sweep `spec` (commented out in the config) and any confidence gate.
 - [ ] Not looked at: per-function CPU profile; the run-to-run ffn swing.
+- [ ] after optimization, evaluate if exl3 would be a 'free' win due to idle gpu time to absorb the higher decode costs
 
 ## Correctness / hygiene
 
