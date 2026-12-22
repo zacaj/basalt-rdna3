@@ -38,11 +38,12 @@ int current_device() {
 // the first one released: 8-11 of 200 cycles zeroed 0.6-2 MiB of the OTHER range (0 when the pages were not released), 145 of 200 cycles
 // lost parts of a memset when each cycle's pages were freed and re-created; with a long enough pause after the release, 0.  How long
 // depends on how much was freed: 0.5 ms for 8 MiB, 20 ms for 128 MiB, ~50 ms for 256 MiB, ~100 ms or more for 512 MiB (about 5 GB/s, with a
-// rare tail), so a release adds bytes / kWipeBytesPerSec to a "wipe done" deadline (assuming 2 GB/s, 2.5x the measured) and a create waits for
-// it.  Nothing waits when nothing was released recently.  See hip-port/KNOWN_FAILING_TESTS.md.
+// rare tail), so a release adds its bytes at 2 GB/s (2.5x the measured) to a "wipes done" time and a create waits for that plus
+// one 10 ms margin.  The margin is not per release: a range is freed a 2 MiB page at a time, and 10 ms a page stalled a prompt's tier reclaim
+// for ~55 s after a 10 GiB lend.  Nothing waits when nothing was released recently.  See hip-port/KNOWN_FAILING_TESTS.md.
 std::atomic<int64_t> g_wipe_done_ns{0};
 constexpr double kWipeNsPerByte = 0.5;           // 2 GB/s
-constexpr int64_t kWipeBaseNs = 10'000'000;      // and 10 ms of slack per release
+constexpr int64_t kWipeSlackNs = 10'000'000;     // margin after the last queued wipe
 
 int64_t steady_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -50,14 +51,15 @@ int64_t steady_ns() {
 
 hipError_t release_page(hipMemGenericAllocationHandle_t h, size_t bytes) {
     const hipError_t r = hipMemRelease(h);
-    const int64_t now = steady_ns(), add = kWipeBaseNs + static_cast<int64_t>(static_cast<double>(bytes) * kWipeNsPerByte);
+    const int64_t now = steady_ns(), add = static_cast<int64_t>(static_cast<double>(bytes) * kWipeNsPerByte);
     int64_t done = g_wipe_done_ns.load(std::memory_order_relaxed);
     while (!g_wipe_done_ns.compare_exchange_weak(done, std::max(done, now) + add, std::memory_order_acq_rel)) {}
     return r;
 }
 
 hipError_t create_page(hipMemGenericAllocationHandle_t* h, size_t bytes, const hipMemAllocationProp* prop, unsigned long long flags) {
-    const int64_t wait = g_wipe_done_ns.load(std::memory_order_acquire) - steady_ns();
+    const int64_t done = g_wipe_done_ns.load(std::memory_order_acquire);
+    const int64_t wait = done != 0 ? done + kWipeSlackNs - steady_ns() : 0;
     if (wait > 0) std::this_thread::sleep_for(std::chrono::nanoseconds(wait));
     return hipMemCreate(h, bytes, prop, flags);
 }

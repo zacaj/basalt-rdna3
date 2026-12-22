@@ -180,9 +180,12 @@ The pause needed grows with what was freed: 0.5 ms for 8 MiB, 20 ms for 128 MiB,
 with a rare tail).  Not SDMA, not L2 write-back scope, not the copy path (a kernel readback sees the same).  ROCm 7 from `~/opt/rocm`
 (`.info/version` 10.2.0), kernel 7.3.6, gfx1100.  Live effect before the workaround: any shrink that releases pages followed by a grow could hand
 the new KV pages back zeroed over what had just been written (the KV floor/reservoir path keeps pages and avoids it).  `vmm.cpp` now keeps a
-"wipe done" deadline: a release adds 10 ms + bytes / 2 GB/s to it, and `hipMemCreate` waits for it, so nothing waits unless pages were released
+"wipes done" time: a release adds bytes / 2 GB/s to it, and `hipMemCreate` waits for it plus one 10 ms margin (until 2026-12-22 the
+10 ms was added per released 2 MiB page, which stalled a prompt's tier reclaim ~55 s after a 10 GiB lend), so nothing waits unless pages were released
 a moment ago.  Cost: a grow right after a big shrink waits (about 0.5 s per GiB released); `kv_arena_test` takes 7 s instead of 0.3 s because it
 frees and re-maps a lot.  Fixed by it: `expert_cache_segmented_test`, `kv_arena_test`, `expert_tier_test` (flaky).
+On kernel 7.3.9 (2026-12-22) neither a standalone repro (8 MiB - 4 GiB, no wait at all) nor `kv_arena_test`,
+`expert_tier_test` or `expert_cache_segmented_test` with the wait disabled showed any loss; the wait is kept.
 Not fixed at the source: report to ROCm / amdgpu (the kernel should make a new allocation wait for the wipe fence of pages it reuses).
 
 **Fixed: `cudaMemcpy2D` / `cudaMemcpy2DAsync` returned `invalid argument` for a pitched copy whose rows span several mappings of a VMM range**

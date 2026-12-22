@@ -249,7 +249,7 @@ Profile basis: 2048-token prefill of Qwen4-35B-A3B-IQ3_XXS, `--spec 2 --prefill 
   or kept on the host.  The user runs `max-running 2`, so a high max-context is needed.  Measure with hip-port/bench_mtp.py-style runs plus
   `--max-context N` at 100k/200k/300k/400k, and check VRAM use and the expert-cache size the start-up prints.
 
-## KV cache formats (later)
+## KV cache (later)
 
 - [ ] look into other KV formats for AMD: Q8_0 (32-value groups, inline fp16 scale; basalt's INT8 KV is 64-value groups with separate scales and
   offset-binary bytes), Q4 / int4, and an AMD form of NVFP4 KV (the `FP4` template path of `verify_attn`, the union/split-D kernels and `kv_stream`
@@ -257,6 +257,7 @@ Profile basis: 2048-token prefill of Qwen4-35B-A3B-IQ3_XXS, `--spec 2 --prefill 
 - [ ] try to avoid the fp16 conversion of the INT8 KV: every attention kernel expands the codes to fp16 in LDS (`v_expand8`, union `expand()`) before the
   WMMA.  RDNA3 has an int8 WMMA (`wmma_i32_16x16x16_iu8`): QK^T could run on the codes directly (scale per 64-dim group applied to the partial sums,
   Q quantized to int8) and skip the expand pass and its LDS traffic; PV needs P quantized (or stay f16 for V).  Costs accuracy - compare logits.
+- [ ] can kv-resident streaming be added to other models?
 
 ## Flash-Next (Qwen3.8) prefill
 
@@ -321,6 +322,40 @@ ssm state 128 / group 16 / time_step_rank 48.
   `hipRuntimeGetVersion` (ROCm's version in CUDA format; `load/sources.cpp:38`, cosmetic), and "mid_chain: device not covered"
   x2 is the sm_90+ persistent GDN kernel (needs 101376 B optin smem, RDNA3 has 64 KiB) warning once per compiled variant
   (default + `mid_chain_a3b.cu`); both already deferred items.
+
+## DeepSeek V4.1 Flash (deepseek41)
+
+Profile 2026-12-21, `configs/basalt-deepseek41-mix128g.json` (pack with the DSpark drafter grafted in at 23:23), 7900 XT, 265K, 9100 Pro (PCIe 5 x4).
+Placement: 7.4 GiB weights + 10.8 GiB VRAM expert tier (41 of 384 experts a layer), 79.6 GiB of experts in RAM, 3240 experts (21.3 GiB) on SSD.
+
+Unprofiled, served (`bench.py`, 600 tokens, thinking off): code ~50 tok/s (accept 0.78), prose ~41 (0.55), code-25k 35 -> 47 -> 53 over three runs
+as the expert cache warms. Cold 17.5k-token prefill 52 s = **337 tok/s**.
+
+Under `rocprofv3 --kernel-trace --memory-copy-trace` (server `--engine-bin` wrapper, SIGINT to flush): prefill speed unchanged (51.8 s), decode ~18% slower.
+
+- Prefill (two 17.5k runs): GPU idle roughly half of it. GPU time: `mul_mat_q` 11-15 s, `mqa_tc_fused_kernel<true>` 7.9-8 s (440 x 18 ms).
+  The engine's own split for a 16384 chunk: attention 10.5-12 s, ffn 8-69 s (same prompt, swings run to run), Engram ~0.5 s (not a factor).
+- Decode (code prompt, 300 tok, 7.3 s): ~3.9 s of GPU kernels, ~2 s of `wait_word_kernel` (GPU waiting on the CPU experts), ~1.4 s of
+  gaps (partly profiler). CPU pool 13 workers, ~60 GB/s. Expert cache hit 55-60% warm. Top real kernels: `native_gu2<19,19,160>` 0.7 s
+  (150-170 us x 4136), `native_q4k_wmma` 0.4 s, `mqa_tc_partial` 0.3 s; the rest is a long tail.
+
+Avenues, best first (none tried):
+
+- [x] **HIP page-wipe wait stalled long prompts after prefill** (`core/vmm.cpp`): 10 ms of slack was added per released 2 MiB page, so a
+  10 GiB tier lend (5188 pages) queued 57.3 s and the reclaim slept out what prefill had not used. The margin is now added once. Measured on the
+  cold 17.5k prompt, time after the last chunk: 24.6 s -> 0.6 s (other runs, where prefill itself outlasted the wait, showed none). The six VRAM
+  memory tests pass x5, but on kernel 7.3.9 they also pass with no wait at all, and a standalone repro found no corruption: the
+  shorter wait is argued from the original measurements (still >= 2.5x each), not re-proven. Cold code-25k after the fix: 24.4 s to first token (52 s before); one reading on a busier box took 73 s, all of it in the chunks.
+- [ ] Decode CPU experts: ~28% of the profiled window is the GPU waiting. Pool bandwidth (engine's "TIER final" line): 7 workers 48 GB/s, 13 (auto)
+  61-63, 19 50. Raw AVX2 read on idle RAM: 1 thread 28, 8+ threads 75-79 GB/s (DDR5 running at 5800 MT/s, 93 theoretical). So the pool is at
+  ~80% with the right worker count: at most ~20% left there. Better lever: fewer CPU experts (more VRAM for the tier; 1.1 GiB free after load).
+  Not measured: spin vs compute inside the workers (no `perf` installed).
+- [ ] Prefill FFN time (13-50 s for the same 16384 chunk). Not SSD-bound: during 57-87 s prefills the NVMe was busy 10-11 s, ~62 GB, at
+  5.5-6 GB/s while busy (the drive does 11.2 GB/s on expert-sized `O_DIRECT` reads), so a perfect reader saves ~5 s at most. The host thread
+  spends 28 s of a fast prefill in `hipEventSynchronize`; what those events wait for (H2D copies or kernels) is not split out.
+- [ ] Get the 21.3 GiB of SSD experts into RAM (lower `ram-reserve-mib`, stop containers): config-only, but worth less than first thought (above).
+- [ ] Drafter: prose accepts 0.45-0.58 (1.5-1.7 tokens a round) vs 0.71-0.84 on code. Sweep `spec` (commented out in the config) and any confidence gate.
+- [ ] Not looked at: per-function CPU profile; the run-to-run ffn swing.
 
 ## Correctness / hygiene
 
