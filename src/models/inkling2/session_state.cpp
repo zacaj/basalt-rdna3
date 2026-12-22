@@ -491,7 +491,8 @@ std::string Session::info_words() const {
     uint64_t ram = 0;
     for (int l = 0; l < g_.n_layers; ++l) ram += (uint64_t) m_.layer(l).n_spill * m_.layer(l).expert_stride;
     return "expert_slots=" + n + " expert_slots_primary=" + n + " ram_experts_mib=" + std::to_string(ram >> 20) + (m_.cache_nvfp4() ? " kv=nvfp4 " : m_.cache_int8() ? " kv=int8 " : m_.cache_fp8() ? " kv=fp8 " : " kv=fp16 ") +
-           program::spill_words({0, expert_pairs(), 0});
+           program::spill_words({0, expert_pairs(), 0}) +
+           (dspark_.on() ? std::string(" drafter=") + dspark_.kind() : std::string());
 }
 
 }  // namespace basalt::models::inkling2

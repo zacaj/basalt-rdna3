@@ -408,7 +408,7 @@ bool ErnieSession::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::
 std::string ErnieSession::info_words() const {
     const std::string kv = m_.cache_fp8() ? "kv=fp8" : "kv=fp16";
     const std::string words = core::tier_info_words(tiers(), kv);
-    return words.empty() ? kv + " " + program::spill_words({}) : words;
+    return (words.empty() ? kv + " " + program::spill_words({}) : words) + (m_.dspark() ? " drafter=dspark" : "");
 }
 
 model::Result ErnieSession::set_low_memory(bool low, int64_t& expert_slots) {
