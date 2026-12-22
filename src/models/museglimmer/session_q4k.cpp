@@ -25,6 +25,21 @@ void Session::body_q4k(int rows, int head, int64_t full_keys, float* logits, boo
     const int32_t* pos = x.io + x.R;
     bk::PdlScope pdl(true, true);
     cudaStream_t st = stream_;
+    // a prompt window's products go to the MMQ GEMM (mmq_), whose activations have their own q8_1 layout
+    namespace mmq = prefill::mmq;
+    const bool is_gemm = mmq_ && rows > kRows;
+    const auto quant = [&](const float* in, int n_in) {
+        if (is_gemm) mmq::quantize(in, nullptr, mmq_q_, kQ4K, n_in, n_in, rows, st);
+        else quantize(in, x.q8, n_in, rows, st);
+    };
+    const auto product = [&](const Q4Mat& m, float* y) {
+        if (!is_gemm) return q4_product(m, x.q8, y, rows, st);
+        mmq::Product p;
+        p.w = m.w, p.type = kQ4K, p.w_rows = m.rows, p.w_cols = m.K, p.expert_bytes = mmq::matrix_bytes(kQ4K, m.rows, m.K);
+        p.n = 1, p.xq = mmq_q_, p.bounds = mmq_bounds_ + 2 * rows, p.ids = mmq_ids_, p.total_rows = rows, p.max_rows = rows;
+        p.dst = y, p.ld_dst = m.rows;
+        mmq_->run(p, st);
+    };
     const Q4Mat& em = m_.embedding_q4();
     embed_rows_q4k(em.w, em.rows, tok, rows, E, g_.rms_eps, x.x, st);
     rms_norm_rows(x.x, m_.layer(0).attn_norm, g_.rms_eps, rows, E, x.xn, st);   // layer 0's attention input
@@ -36,11 +51,11 @@ void Session::body_q4k(int rows, int head, int64_t full_keys, float* logits, boo
     for (int l = 0; l < g_.n_layers; ++l) {
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
-        quantize(x.xn, x.q8, E, rows, st);
-        q4_product(w.q4_q, x.q8, yq, rows, st);
-        q4_product(w.q4_g, x.q8, yg, rows, st);
-        q4_product(w.q4_k, x.q8, yk, rows, st);
-        q4_product(w.q4_v, x.q8, yv, rows, st);
+        quant(x.xn, E);
+        product(w.q4_q, yq);
+        product(w.q4_g, yg);
+        product(w.q4_k, yk);
+        product(w.q4_v, yv);
         Prep p;
         p.q = yq, p.k = yk, p.v = yv, p.ldq = qd, p.ldk = p.ldv = kd;
         p.pos = pos;
@@ -67,15 +82,16 @@ void Session::body_q4k(int rows, int head, int64_t full_keys, float* logits, boo
         if (is_prompt) a.lo_q = false;
         attn_rows(a, qd, rows, st);
         widen_bf16(static_cast<const uint16_t*>(x.act), x.mlp, (int64_t) rows * qd, st);
-        quantize(x.mlp, x.q8, qd, rows, st);
-        q4_product(w.q4_o, x.q8, x.tmp, rows, st);
+        quant(x.mlp, qd);
+        product(w.q4_o, x.tmp);
         add_norm(x.x, x.tmp, w.post_attn, g_.post_eps, rows, E, st);   // the post-attention norm and the residual
         rms_norm_rows(x.x, w.ffn_norm, g_.rms_eps, rows, E, x.xn, st);   // the MLP's input
-        quantize(x.xn, x.q8, E, rows, st);
-        q4_product(w.q4_gate, x.q8, x.q4_g, rows, st);
-        q4_product(w.q4_up, x.q8, x.q4_u, rows, st);
-        bk::native_swiglu_quantize_q8_1(x.q4_g, x.q4_u, x.q8, g_.n_ff, rows, st);
-        q4_product(w.q4_down, x.q8, x.mlp, rows, st);
+        quant(x.xn, E);
+        product(w.q4_gate, x.q4_g);
+        product(w.q4_up, x.q4_u);
+        if (is_gemm) mmq::swiglu_clamped_quantize(x.q4_g, x.q4_u, mmq_q_, kQ4K, rows, g_.n_ff, 0.f, st, nullptr, true);
+        else bk::native_swiglu_quantize_q8_1(x.q4_g, x.q4_u, x.q8, g_.n_ff, rows, st);
+        product(w.q4_down, x.mlp);
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
         fe.next_w = l + 1 < g_.n_layers ? m_.layer(l + 1).attn_norm : m_.output_norm();   // the next attention input, or the final norm

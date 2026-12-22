@@ -40,5 +40,18 @@ Prompt read on code-25k: ~521 tok/s. Pack now at `/var/mnt/S980-A/export/models/
   different key chunks, so different summation order (inferred, not isolated).
 - Not checked: ctest, `--max-running` > 1, `--kv fp8` / `nvfp4` (they stay on `attn_mma_kernel`).
 
-### Still to do
-- Prompt read: try llama.cpp MMQ (`prefill::mmq`, as `mistral5/prompt.cpp` `mmq_dense`) with wider windows instead of `native_q4k_mmq_kernel`.
+### 2. Prompt read on the MMQ GEMM (done 2026-12-22, default; `BASALT_GLIMMER_MMQ=0` turns it off)
+- Prompt windows (> 16 rows) run their products on `prefill::mmq` (`session_q4k.cpp`). code-25k: 523 -> 635 tok/s.
+- `mmq.cuh`: the J = 96 preference no longer splits a launch of 97..J_best columns into two column tiles (Glimmer's 128
+  rows: 551 -> 632 tok/s). Both picks are fixup-free there, so bit-identical by the file's own rule; shared code, not
+  re-measured on other models.
+- Fixed on the way: `Shared::act` held 64 rows, and a Q4_K window's attention writes 128.
+- llama.cpp logits after a 1403-token prompt read, 1500 positions, int8: top-1 1488 (MMQ) / 1491 (old), mean KLD
+  1.18e-3 / 1.11e-3. `score=1` never reads a prompt window: score a tail (`score=N`) to test this path.
+
+### Still to do (prompt read)
+- Profile at 635: MMQ ~80% of kernel time (~1.19 ms/token), prompt attention ~12%.
+- llama.cpp `llama-bench`, same GGUF: 757 at `-ub 128`, 941 at `-ub 512`. basalt's MMQ is an older port; updating it from
+  llama.cpp is the larger lever.
+- Wider windows: 256 rows gave 632 -> 666 (+5%) but no longer fit `max-context` 180000 (~300 MiB short). Not kept.
+  It also needs the graph key's 8-bit `rows` widened (`session_forward.cpp`).

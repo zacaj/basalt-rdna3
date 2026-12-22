@@ -1208,7 +1208,9 @@ void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, 
     // ntiles_dst, one block per tile, and an output's K chain is J-invariant by construction).
     // Prefer 96 over a larger tile-count winner only when both are fixup-free; BASALT_MMQ_J=96
     // opts into 96 on every launch regardless (the measured rounding flips included).
-    if (!forced_ok && J_best > 96) {
+    // (not where 96 would split one column tile in two: a tile reads all its weights, so 97 to J_best columns at J = 96
+    // read them twice - a Glimmer prompt window's 128 rows)
+    if (!forced_ok && J_best > 96 && !(args.ncols_max > 96 && args.ncols_max <= J_best)) {
         const auto is_fixup_free = [&](int J) {
             if (!ggml_cuda_mmq_get_stream_k(type, J, fallback)) {
                 return true;   // No stream-K config: the tiling launch has no fixup path.

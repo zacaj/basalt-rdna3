@@ -24,6 +24,7 @@
 #include "basalt/log.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/program/expert_spill.hpp"
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/model.hpp"
@@ -291,6 +292,11 @@ private:
     bk::SamplerParams sampling_;
     int head_rows_ = 0;
     std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts
+    // a Q4_K pack's prompt windows on the MMQ GEMM (session_q4k.cpp); null: the native kernels
+    std::unique_ptr<prefill::mmq::Context> mmq_;
+    void* mmq_q_ = nullptr;                  // the activations in MMQ's q8_1 layout, kQ4Rows rows of the widest input
+    int32_t* mmq_bounds_ = nullptr;          // [kQ4Rows + 1][2]: {0, rows}, fixed so a captured graph can replay it
+    int32_t* mmq_ids_ = nullptr;             // [kQ4Rows]: the identity row map
 };
 
 }  // namespace basalt::models::museglimmer

@@ -27,7 +27,8 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
         s.q4_g = f(R * g.n_ff), s.q4_u = f(R * g.n_ff);
         s.q8 = a(basalt::kernels::native_q8_1_bytes((int) std::max<int64_t>(std::max<int64_t>(E, qd), g.n_ff), (int) R));
     }
-    s.act = a(wg::act_bytes(std::max<int64_t>(E, qd)));
+    // (act_bytes holds wg::kRows rows; a Q4_K pack's attention writes its whole window's rows here)
+    s.act = a(wg::act_bytes(std::max<int64_t>(E, qd)) * (size_t) (g.q4k ? (R + wg::kRows - 1) / wg::kRows : 1));
     if (mx8) {
         s.mx_in = f(R * std::max<int64_t>(E, qd));
         s.mx_q = a(bk::native_q8_1_bytes((int) std::max<int64_t>({E, qd, (int64_t) g.n_ff}), (int) R));
@@ -224,6 +225,25 @@ bool Session::init(std::string& err) {
     else if (ok && ds_) pinned_.push_back(tree_h_);
     for (cudaEvent_t& e : stage_ev_)
         if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
+    namespace mmq = prefill::mmq;
+    constexpr int kQ4K = 12;   // GGML_TYPE_Q4_K
+    if (ok && g_.q4k && !(getenv("BASALT_GLIMMER_MMQ") && getenv("BASALT_GLIMMER_MMQ")[0] == '0') && mmq::built() && mmq::fits(kQ4K, g_.n_ff) && mmq::fits(kQ4K, g_.n_kv * g_.hd)) {
+        const int64_t widest = std::max<int64_t>({g_.n_embd, (int64_t) g_.n_head * g_.hd, g_.n_ff});
+        const auto take = [&](auto** p, size_t bytes) {
+            if (ok && cudaMalloc((void**) p, bytes) != cudaSuccess) ok = false;
+            else if (ok) bufs_.push_back(*p);
+        };
+        take(&mmq_q_, mmq::q8_bytes(kQ4Rows, widest));
+        take(&mmq_bounds_, (size_t) (kQ4Rows + 1) * 2 * 4);
+        take(&mmq_ids_, (size_t) kQ4Rows * 4);
+        if (ok) {
+            std::vector<int32_t> b((size_t) (kQ4Rows + 1) * 2, 0);
+            for (int r = 0; r <= kQ4Rows; ++r) b[(size_t) (2 * r + 1)] = r;
+            ok = cudaMemcpy(mmq_bounds_, b.data(), b.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+            mmq::iota(mmq_ids_, kQ4Rows, stream_);
+            mmq_ = std::make_unique<mmq::Context>();
+        }
+    }
     if (!ok) {
         cudaGetLastError();
         err = "out of device memory for the session";
