@@ -164,6 +164,11 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
 bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, const int32_t* map, int* out, float* probs,
                             void* stream);
 
+// The same answer as sample_greedy_top_prob from one block per token, for a target without thread-block clusters (where
+// that call returns false).
+void sample_greedy_top_prob_block(const float* logits, int n_tokens, int n_vocab, const int32_t* map, int* out, float* probs,
+                                  void* stream);
+
 // The penalty-history rows of a verify window, on the host: row t of `out` (T rows of `h` slots) is the last `h`
 // tokens of `tail[0..n_tail)` followed by `window[0..t]`, most recent LAST, -1 in the unused front slots.
 // `tail` is what the state consumed before the window, `window[0]` the fed-back token and `window[1..]` the

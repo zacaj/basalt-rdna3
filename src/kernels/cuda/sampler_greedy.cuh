@@ -213,6 +213,53 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(cons
 #endif
 }
 
+/// The same pick, probability and map as the cluster kernel below, one block per token: for targets without thread-block
+/// clusters.  grid (n_tokens), kAmThreads threads.
+__global__ void __launch_bounds__(kAmThreads) sampler_greedy_top_prob_block_kernel(const float* __restrict__ logits,
+                                                                                   int n_vocab,
+                                                                                   const int32_t* __restrict__ map,
+                                                                                   int* __restrict__ out,
+                                                                                   float* __restrict__ probs) {
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    __shared__ float part[32];
+    __shared__ int pick;
+    const float* l = logits + (size_t) blockIdx.x * n_vocab;
+    float bv = __int_as_float(0xff800000);   // -inf; `n_vocab` is "no candidate", as in sampler_greedy_kernel
+    int best = n_vocab;
+    for (int v = threadIdx.x; v < n_vocab; v += blockDim.x)
+        if (l[v] > bv) { bv = l[v]; best = v; }
+    const auto merge = [&](float ov, int oi) {
+        if (ov > bv || (ov == bv && oi < best)) { bv = ov; best = oi; }
+    };
+    for (int off = 16; off > 0; off >>= 1)
+        merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off));
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    if (lane == 0) { sv[warp] = bv; si[warp] = best; }
+    __syncthreads();
+    if (warp == 0) {
+        bv = sv[lane];
+        best = si[lane];
+        for (int off = 16; off > 0; off >>= 1)
+            merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off));
+        if (lane == 0) pick = (best < n_vocab) ? best : 0;
+    }
+    __syncthreads();
+    const int id = pick;
+    const float m = l[id];
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < n_vocab; i += blockDim.x) s += __expf(l[i] - m);
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if (lane == 0) part[warp] = s;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < (int) (blockDim.x >> 5); ++w) tot += part[w];
+        probs[blockIdx.x] = 1.0f / tot;
+        out[blockIdx.x] = map != nullptr ? map[id] : id;
+    }
+}
+
 /// The cluster argmax above, then on CTA 0 the pick's probability with row_top_prob_kernel's arithmetic in its order
 /// (kAmThreads threads, the same strided sums, warp tree and serial finish), then the subset map: one launch for what
 /// was three, every output bitwise the same.  grid (kAmCtas, n_tokens), cluster (kAmCtas, 1, 1), kAmThreads threads.

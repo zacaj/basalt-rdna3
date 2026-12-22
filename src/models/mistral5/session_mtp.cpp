@@ -67,9 +67,11 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         const Mx8& head = m_.draft_head();
         mx8(w, head, w.hn, rows, b.logits);
         float* lp = b.dr.lp + (size_t) j * S * bk::kLogprobStride;   // a subset's probabilities side by side
-        if (m_.draft_map() && bk::sample_greedy_top_prob(b.logits, rows, (int) head.rows, m_.draft_map(), pick, lp, stream_))
+        if (m_.draft_map()) {
+            if (!bk::sample_greedy_top_prob(b.logits, rows, (int) head.rows, m_.draft_map(), pick, lp, stream_))
+                bk::sample_greedy_top_prob_block(b.logits, rows, (int) head.rows, m_.draft_map(), pick, lp, stream_);
             continue;
-        if (m_.draft_map()) throw std::runtime_error("the draft head's pick needs thread-block clusters");
+        }
         bk::sample_tokens(b.logits, rows, (int) head.rows, nullptr, 0, greedy, pick, stream_);
         bk::row_logprobs(b.logits, rows, (int) head.rows, pick, 0, lp, b.dr.lp_scr, stream_);
     }
@@ -183,7 +185,8 @@ void Session::draft_chain(int n, int64_t keys) {
         if (m_.thin()) {   // the small BF16 head scored whole: its pick through the draft map, its probability
             mx8(w, head, w.hn, 1, ds_.logits);
             if (!bk::sample_greedy_top_prob(ds_.logits, 1, (int) head.rows, m_.draft_map(), ds_.io + kMaxDrafts + 1 + j, lp, stream_))
-                throw std::runtime_error("the draft head's pick needs thread-block clusters");
+                bk::sample_greedy_top_prob_block(ds_.logits, 1, (int) head.rows, m_.draft_map(), ds_.io + kMaxDrafts + 1 + j, lp,
+                                                 stream_);
             continue;
         }
         bk::native_quantize_q8_1(w.hn, w.xq, E, 1, stream_);
