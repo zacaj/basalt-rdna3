@@ -723,7 +723,14 @@ void MID_FN(mid_chain_init)() {
     cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
     if (!hc_fused_supported() || sms < kMidMinCtas || optin < SMEM_MAX) {
+#if defined(__HIP_PLATFORM_AMD__)
+        // expected: the body is not ported to HIP, and gfx11 has 64 KiB of LDS.  One line for all the variants.
+#ifndef MID_VARIANT
+        basalt::log::info("basalt", "mid_chain: not used on AMD, as expected (NVIDIA-only kernel: %d B of shared memory, this card has %d): the unfused kernels run", SMEM_MAX, optin);
+#endif
+#else
         basalt::log::warn("basalt", "mid_chain: device not covered (%d SMs, %d B optin smem; need %d, %d): the unfused kernels run", sms, optin, kMidMinCtas, SMEM_MAX);
+#endif
         return;
     }
     d.ctas = sms < kMidCtas ? sms : kMidCtas;
