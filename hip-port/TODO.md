@@ -105,12 +105,15 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   "RAM budget 54.32 GiB holds" them) vs Q4 4949/16305 with 0.00 GiB outside the cache.  Engine-side host time was 89.9 ms and the
   merged kernel busy is 14.3 s of the 15.2 s prefill, so DMA streaming is mostly overlapped - but this profile did not trace
   memory copies (`--memory-copy` not enabled); rerun with it to quantify the H2D volume on the critical path.
-- [ ] [warn][swift][prefill][serve] warning encounted while running swift iq3 qfn after 5x code and then starting to prefill code-25k
-      12-18 17:35:21 basalt: warning: qsa_prompt_attn_union declined (24 query heads over 2 KV heads, the kernel is built for 8 per KV head): slower path runs
-      Checked 2026-12-23 (code): the decline warning still exists (`fastpath_declined` in include/basalt/kernels/fastpath.hpp).  FN
-      now takes the native prompt kernel on a decline (2026-12-17 DONE entry), so "slower path runs" may be wrong for FN.  Confirm the
-      wording and which path runs on the next live log.
-- [ ] [feat][kv][glimmer][qwen4] can kv-resident streaming be added to other models?  Glimmer: implement dense engine's kv streaming (same item).
+- [ ] [feat][kv][glimmer][qwen4] kv-resident streaming for other models.  Feasibility (2026-12-23, code reading only):
+      * Existing: qwen4exp (`kv_stream.cu`: GPU-side slot cache + clock-sweep resolve over pinned host pools, shares batch windows) and the dense
+        engine (qwen35/27B: `KvFar` first-N cells on the card, rest in `cudaHostAlloc(Mapped)` memory read through a staged copy, `src/dense/session.cpp`).
+      * Glimmer (museglimmer) has neither: its own session + KV pool (`Session::kv_back`), `attn_decode`/`attn_prompt` kernels over `kv_segs()`, and only
+        13 global layers grow with context (SWA layers are fixed).  Cheapest route is the dense engine's scheme (near cells on the card + a staged
+        prompt-chunk copy, far cells read over the bus for decode): a `KvFar`-like view in `Attn`/`KvSegs`, a stage buffer, and a pinned alloc beside the pool;
+        the pool's on-demand backing (`kv_back`/`kv_trim`) and the split-GPU mode both assume resident cells and would need to learn the far range.
+      * Value is low: int8 KV is ~0.95 GiB at 128K (docs/models/museglimmer.md), ~7.6 GiB at 1M, and `--gpu-mode split` already covers 1M.  Worth doing
+        only if long context on one 12 GB card matters.  Mistral5 is the separate question (line below), on hold.
 - [ ] [trap][correctness][qwen4][mistral5][dsv4] trapped Blackwell kernels not yet reached: `gqa_mma` f16-accumulate MMA, qsa_prompt_union_tile (non-gfx11 only).  Audit 2026-12-23: `gdn_gating_proj` (cluster) was a silently EMPTY kernel on HIP; now the host launchers exit with a message and the kernel has the fault marker.  The two raw `__trap()` sites compiled on HIP (`sampler_split.cuh` k>kSelMax, `mmq.cuh` unused specialization) now use the marker there.
 - [ ] [bug][kv][swift][serve] kv=fp8 fails to load swift (int8 works): [server] error: Swift-Flash-Next-IQ3_XXS did not load: qsa_dec_attn: shared-memory opt-in failed: invalid argument; SIGABRT in idle
 - [ ] [perf][decode][glimmer][kv] Flash attention: no kernel unit test vs `attn_decode` on random caches; fp8/nvfp4 caches, tree windows and batched segments fall back to the decode kernels; the decode kernels still run on ptx_compat's emulated m16n8k16.
@@ -150,16 +153,12 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   barriers between load and compute, so nothing overlaps.  Ideas: halve tile_x per sync (32 KiB blocks -> 2 a CU), prefetch the next
   weight tile into registers during the products, fold dA*dB once per j-tile instead of per element, I=64 tiles.
 - [ ] [correctness][qwen4] bit-level compare against CUDA is not possible (different kernels); per-layer residual dumps would localize sub-noise bugs.
-- [ ] [warn][qwen4][startup] qwen4 iq3 boot: `mid_chain: device not covered (42 SMs, 65536 B optin smem; need 16, 101376): the unfused kernels run`.
-  c2fab35f3 turned the three per-variant warnings into one info line where mid_chain is expected to be unused on AMD (verify on a
-  boot).  The cause stays: the sm_90+ persistent GDN kernel needs 101376 B of opt-in smem and RDNA3 has 64 KiB.  Fix or keep
-  suppressed; deferred, see "(deferred) `mid_chain`" below.
 - [ ] [bug][serve][mtp] draft_tally prints "DRAFTS 0 0 0 0 -" on MTP-drafter runs that accepted drafts: the FN serve request logged
-      "drafts accepted 16 of 21" (and the Q4 one 20 of 41) yet the DRAFTS line shows 0 rounds - the tally's
-      add() sits in the spec-window loop and the MTP acceptance path does not go through it (or vice versa).
-      Observation-only bug; the DONE line's own accepted/offered figures are right.
-      Checked 2026-12-23 (code): `draft_tally.add()` is called once, at src/program/serve/decode_loop.hpp:272, inside the spec-window
-      loop.  The MTP acceptance path was not traced, so the cause is still open.
+      "drafts accepted 16 of 21" (and the Q4 one 20 of 41) yet the DRAFTS line shows 0 rounds.  Checked 2026-12-23 (code): NOT an MTP-vs-linear
+      difference; `decode_loop.hpp` feeds `draft_tally` from the same line as `draft_offered`/`draft_accepted`, for every drafter.  The gap is the
+      batch slots: `slot_window.cpp:270` counts `sl.drafts_offered/accepted` only, no `DraftTally`, and BDONE carries no DRAFTS line (the solo part
+      of a request that moved into a slot prints its own DRAFTS, and DONE/BDONE sums can then disagree with it).  Fix = a DraftTally in BSlot,
+      printed before BDONE, paired in `serve/engine/process_batch.py`.  Observation-only; the DONE/BDONE accepted/offered figures are right.
 - [ ] [correctness][hygiene] ~~4 bf16 products still go to hipBLASLt (K or pointer alignment misses `gemm16_fits`).~~  Does not reproduce on the CLI
   FN w16671 path (2026-12-17): 1502 GT trace calls == 1502 gemm16 launches, zero blas-ish kernels in the profile.  If it is
   still true anywhere it is the decode-window path or older binaries - re-verify there before spending on it.

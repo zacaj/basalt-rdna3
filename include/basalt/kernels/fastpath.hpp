@@ -30,7 +30,8 @@ inline int fastpath_warn_level() {
     return lvl;
 }
 
-/// Records that the fast path `what` declined (`why`) and a slower path ran.
+/// Records that the fast path `what` declined (`why`) and the caller fell back to its next path (often slower, but not always: e.g. a
+/// declined qsa_prompt_attn_union lands on the native prompt kernel, which is not slower).
 inline void fastpath_declined(const char* what, const char* why) {
     const int lvl = fastpath_warn_level();
     if (lvl <= 0) return;
@@ -43,7 +44,7 @@ inline void fastpath_declined(const char* what, const char* why) {
             if (s == key) return;
         seen.push_back(key);
     }
-    basalt::log::warn("basalt", "%s declined (%s): slower path runs", what, why);
+    basalt::log::warn("basalt", "%s declined (%s): the next path runs", what, why);
 }
 
 }  // namespace basalt
