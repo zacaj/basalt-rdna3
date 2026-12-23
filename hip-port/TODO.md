@@ -90,14 +90,13 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [perf][mtp][qwen4] MTP draft chain is off (`cond_off_`, conditional graph nodes unavailable on HIP).  Checked 2026-12-23 (code): still true;
   slots.cpp sets `cond_off_` when `capture_cond` fails (~line 201) and drafts then run on per-step graphs.
 - [ ] [perf][mistral5] run code -j 1+2 bench with 150k context per, see if parallel 2 gains speed
-- [ ] [dense][feat][qwen27] HIP dense engine: runs the unsloth IQ4_XS GGUF pack, greedy identical to llama.cpp (branch `qwen27-gguf`,
-      `hip-port/plan-qwen27-gguf.md`).  Left: `serve`, windows over 16 rows (split recurrence), `--kv fp16` prompt kernel over 64 KB, `dense_ops_parity`.
-- [ ] [dense][feat][fmt][qwen27] GGUF support for qwen35: there is no `tools/convert/arch/qwen35.py`, packs come from checkpoints only.  Converting
-      /var/mnt/S980-A/export/models/Qwen3.8-27B-UD-IQ4_XS-unsloth.gguf stops at "blk.64 has next-n tensors outside the 0 declared draft blocks of 0".
-- [ ] [dense][feat][perf][fmt][qwen27] IQ-quant support (IQ4_XS, IQ3) in the qwen35 dense engine, then optimize.  No IQ use in `src/dense` or `src/models/qwen35`;
-      existing kernels to reuse: `native_mmvq` (IQ4_XS), qwen4exp `dense_tc` (IQ4_XS, IQ3_S).
+- [ ] [dense][feat][qwen27] HIP dense engine (`hip-port/plan-qwen27-gguf.md`; runs the unsloth IQ4_XS GGUF pack).  Left: windows over
+      16 rows (split recurrence, so no drafter), `--kv fp16` prompt kernel over 64 KB, `dense_ops_parity`, parallel slots untested.
+- [ ] [dense][perf][qwen27] IQ4_XS / IQ3 speed in the qwen35 dense engine: every matrix goes through `mmq_run`; 13 tok/s decode and
+      ~300 pe (26k) against llama.cpp's 35 and 720.  Profile first; existing decode kernels: `native_mmvq` (IQ4_XS), qwen4exp
+      `dense_tc` (IQ4_XS, IQ3_S).
 - [ ] [dense][feat][fmt][qwen27] thin packs for dense models: `--thin` takes only qwen4exp with routed experts (and NemoChonk).  Needs a pack with
-      no `meta.external.experts` and a qwen35 loader that reads the GGUF in place.  After the two items above.
+      no `meta.external.experts` and a qwen35 loader that reads the GGUF in place.  After the items above.
 - [ ] [dense][feat][inkling2] onboard+optimize inkling support using /var/mnt/S980-A/export/models/3TB-D/Inkling-2-Mini-UD-IQ3_XXS-unsloth.gguf
 - [ ] [perf][kv][qwen4][nas] `--max-context` costs decode speed even with `--kv-resident` (found 2026-12-16, MTP pack, `--spec 3`, sampled, 3 seeds): code on the NAS 5060 Ti
   135 tok/s with no context flags, ~125 at max-context 300000, ~108-113 at 400000 (kv-resident 20480 or 32768 makes no difference in that range);
