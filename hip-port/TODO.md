@@ -182,7 +182,7 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   are still emulated or trapped here).  Smaller KV matters at long context; check quality and the 64 KiB LDS limit for each.
 - [ ] [perf][prefill][mxfp8] `prefill::mxfp8` (gfx1100, `src/prefill/moe_mxfp8.cu`) is correct but slow (~1 TOP/s on the MXFP4 products, measured before c7f946a39; `kNS = 1` still at moe_mxfp8.cu:25 on 2026-12-23, re-measure first): double-buffer the W8 weights (kNS=1 now) and drop the per-MMA scale shuffles (hoist them out of the k32 loop).
 
-- [ ] [feat][perf][mxfp8][mistral5] upstream integration 2026-12-23: Blackwell-only paths compiled out or refused on HIP (each falls back to the previous path; RDNA3 potential noted).
+- [ ] [feat][perf][mxfp8][mistral5][qwen4][glimmer][dsv4][exl3] upstream integration 2026-12-23: Blackwell-only paths compiled out or refused on HIP (each falls back to the previous path; RDNA3 potential noted).
   * `mx8_dense` (TMA + block-scaled MXFP8 MMA dense product): stubs on HIP (`*_fits` false, callers fall back to `native_mxfp8_mmvq`).  Potential: fp16 WMMA over the MXFP8 blocks
     like `moe_mxfp8.cu` (decode the e4m3 codes to fp16 exactly, scale per 32 block); medium win for mistral5 / glimmer MXFP8 prompts.
   * `sdsa_attend_tc` (fp8/int8 tensor-core attend, e4m3 block-scale MMA): `attend_rows_kernel` for every length.  Potential: WMMA fp16/int8 attend (RDNA3 has `wmma_i32_16x16x16_iu8`).
