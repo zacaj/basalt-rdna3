@@ -1,6 +1,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/vmm.hpp"
 #include "common.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 
 #include <cstring>
 
@@ -135,10 +136,17 @@ bool MtpDrafter::copy_pages(int to, bool to_work, int from, bool from_work, int6
     };
     for (int64_t p = a; p < b;) {
         const int64_t n = std::min({b - p, run(to, to_work, p), run(from, from_work, p)});
-        for (int i = 0; i < na; ++i)
-            if (cudaMemcpy2DAsync(at(to, to_work, i, p), pitch(to, to_work, i), at(from, from_work, i, p), pitch(from, from_work, i),
-                                  (size_t) lay[i].page_bytes, (size_t) n, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess)
+        for (int i = 0; i < na; ++i) {
+            void* dst = at(to, to_work, i, p);
+            const void* src = at(from, from_work, i, p);
+            const size_t dp = pitch(to, to_work, i), sp = pitch(from, from_work, i), width = (size_t) lay[i].page_bytes;
+#if defined(__HIP_PLATFORM_AMD__)
+            // the HIP runtime copies a strided range one row a dispatch: tens of ms for a long sequence's pages
+            if (basalt::kernels::kv_copy_rows(dst, dp, src, sp, width, (size_t) n, cs_)) continue;
+#endif
+            if (cudaMemcpy2DAsync(dst, dp, src, sp, width, (size_t) n, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess)
                 return false;
+        }
         p += n;
     }
     return true;

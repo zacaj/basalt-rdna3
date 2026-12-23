@@ -4,6 +4,12 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [perf][mtp][serve][qwen4] batch window + 2 slots + speculation at ~30 t/s combined on long prompts, fixed 2026-12-23.
+  With `kv-resident` (window < max-context) the draft stores are not viewed in place, so each slot switch copies the sequence's
+  draft K/V from its store to the working K/V (`copy_pages`), a strided copy the HIP runtime ran one 2 KB row a dispatch
+  (~26k a copy for 26k cells; ~150 ms a window).  `kv_copy_rows` (kv_stream.cu) now does it in one launch on AMD.
+  `code-25k -j 2` combined: Q5_K_M 35 -> 165, UD-IQ4_XS 28-31 -> 168, EXL3 29 -> 135 tok/s; drafts accepted as before.
+  Not done: viewing the stores in place with a windowed K/V would skip the copy altogether.
 - [x] [bug][serve][qwen4] SIGABRT with 2 slots and speculation (IQ3_XXS, UD-IQ4_XS, EXL3-4.17; `Q5_K_M` unaffected), fixed 2026-12-23.
   Batched verify windows exceed 8 rows, which reaches two "wide" paths that never worked on gfx1100: (1) the Q8_0 masked-MMA wide
   GEMV passed its CUDA capability check on HIP and ran an unported body (GPU page fault at 0xdeb51000 = line 129 of

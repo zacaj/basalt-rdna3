@@ -29,6 +29,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 
+#include <cstddef>
 #include <cstdint>
 
 namespace basalt::kernels {
@@ -91,6 +92,10 @@ void kv_stream_reset(const KvStreamMap& m, void* stream);
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
                        void* stream);
+
+/// Device-to-device strided copy of `height` rows of `width` bytes in one launch.  Returns false, copying nothing, when
+/// a pointer, pitch or width is not a multiple of 16 or the launch fails.
+bool kv_copy_rows(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height, void* stream);
 
 /// The static ring table `block -> block % n_slots`.
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream);

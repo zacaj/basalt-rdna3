@@ -266,6 +266,15 @@ __global__ void copy_seg_kernel(QsaSegTable t, QsaShapes s) {
     copy_misses(sl.map, r, blockIdx.x, gridDim.x);
 }
 
+// Thread i copies 16-byte cell i of the rows laid end to end, `per_row` cells a row.
+__global__ void copy_rows_kernel(uint8_t* __restrict__ dst, uint64_t dpitch, const uint8_t* __restrict__ src,
+                                 uint64_t spitch, uint32_t per_row, uint64_t cells) {
+    const uint64_t i = (uint64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= cells) return;
+    const uint64_t row = i / per_row, col = i % per_row;
+    *reinterpret_cast<uint4*>(dst + row * dpitch + col * 16) = *reinterpret_cast<const uint4*>(src + row * spitch + col * 16);
+}
+
 __global__ void reset_kernel(KvStreamMap m) {
     const long long i0 = (long long) blockIdx.x * blockDim.x + threadIdx.x, st = (long long) gridDim.x * blockDim.x;
     for (long long i = i0; i < m.n_blocks; i += st) m.page_table[i] = -1;
@@ -291,6 +300,15 @@ uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
     if (fmt == kKvQ4) return rows * kv_q4_bytes_per_head((int) s.head_dim) * 2;
     return fmt == kKvInt8 ? rows * (uint64_t) s.head_dim * 2 + rows * (uint64_t) (s.head_dim / KV_Q8_GROUP) * 2 * 2
                 : rows * (uint64_t) s.head_dim * 2 * 2;
+}
+
+bool kv_copy_rows(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height, void* stream) {
+    if (((uintptr_t) dst | (uintptr_t) src | dpitch | spitch | width) % 16 != 0) return false;
+    const uint64_t cells = (uint64_t) height * (width / 16);
+    if (cells == 0) return true;
+    copy_rows_kernel<<<(unsigned) ((cells + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        (uint8_t*) dst, (uint64_t) dpitch, (const uint8_t*) src, (uint64_t) spitch, (uint32_t) (width / 16), cells);
+    return cudaGetLastError() == cudaSuccess;
 }
 
 void kv_stream_reset(const KvStreamMap& m, void* stream) {

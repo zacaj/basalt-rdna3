@@ -55,32 +55,13 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
       of the same cell was clean (no recurrence), and mul_mat_q is prefill-only, so this is unrelated to the J
       knob - a device-plan ring timeout under the CLI's spec-8 windows.  Distinct from the serve warmup's
       invalid-argument latch and the shutdown SIGSEGV above.
-- [ ] [perf][mtp][serve][qwen4] BATCH WINDOW + 2 SLOTS + SPEC >= 1: ~30 t/s combined on code-25k (spec:3), vs 140+ t/s single-slot, ~150 t/s combined spec:0
-  (code-25k, 26180-token cached prompt, 7900 XT, profiled 2026-12-23, `~/tmp/prof-basalt/trace{,0}/`).  rocprof: spec:3 run = 17.78M
-  `__amd_rocclr_copyBuffer` kernel dispatches, 30.86 s of 58.59 s kernel time (52.7%), avg 1.74 us, ~26.5k per window, one per
-  ~5 us right after the MTP step-end/sampler (the draft path); spec:0 run = 1,813 total copies (~63 s window, 22.2 s busy).  Same
-  pack, same prompt, same server settings, same bench.  Host per window (unprofiled): wait 22-34 ms, host per layer 3.45 ms
-  (CPU run 3.34), stage 0.32, 2.36 CPU experts, 62 VRAM hits, 6.38 tokens/window, 5.71 drafts offered (4.37 accepted); spec:0:
-  wait 12.8-14.4 ms, host per layer 0.33-1.23 ms, 1.98 tokens/window, 0 drafts.  Confirmed 2026-12-23 (see below): the MTP store path -
-  `copy_pages` (stores.cpp:120) -> `cudaMemcpy2DAsync` over pages of an elastic KvArena (rows spanning separate mappings) - the HIP shim refuses the
-  pitched copy (cuda_runtime.h:406-431) and re-copies row-by-row through `basalt_memcpy2d_rows`, one tiny `hipMemcpyAsync` per row per array, dumping it into
-  the window.  PDL is also absent (0 launches; no AMD equivalent in ROCm 7.17), but the batch window is one replayed graph, so PDL is secondary: the ~26k
-  copies are the main GPU-side cost.  The profiled spec:3 run is 2.2 t/s/slot (rocprof inflates) - do NOT trust profiled tok/s; trust the
-  kernel-time + copy-count comparison.  CONFIRMED 2026-12-23 (LD_PRELOAD interposer + backtrace, same pack, bench 4 runs x 2 jobs x 40 tokens, ~24 t/s aggregate):
-  the pitched-copy refusal fires 624 times (all height 6544-6557 = the ~26180-cell conversation in pages, width 2048 for the
-  k_q/v_q arrays, 64 for the scale arrays; ~4.09M row-wise `hipMemcpyAsync` fan-out).  It is not a draft-window cost: the
-  refused copies come from the session-restore path, not the speculative decode.  Call chain (backtrace, demangled):
-  `Request::restore()` (request_restore.cpp:414) -> `SessionRuntime::copy_from_slot()` (session_write.cpp:456) ->
-  `Session::copy_cells_from()` (session.cpp:733-738) -> `Engine::slot_copy_cells()` (slots.cpp:600-614) ->
-  `MtpDrafter::copy_store()` (stores.cpp:229-251, held=true) -> `MtpDrafter::copy_pages()` (stores.cpp:139-144) ->
-  `cudaMemcpy2DAsync` -> shim refuses the pitched copy (hipErrorInvalidValue) -> `basalt_memcpy2d_rows` row-by-row.
-  All in the last ~18 s of the bench (the cached-prompt restore of every job).  Scratch: ~/tmp/prof-basalt/ (interposer,
-  trace-backtrace.log, results-backtrace.jsonl).  Next: make the copy path handle the elastic KvArena mappings without
-  pitched copies (per-mapping copies in the shim, or bounded row-window copies in copy_pages) instead of the row-by-row fallback.
 - [ ] [perf][decode][qwen4] MoE gate/up (still ~32 us a launch, Strata's fused ~20 us; not started, no `native_gu_fused` kernel in the tree, 2026-12-23): port Strata's `native_gu_fused_kernel` (EXP_MODE 8 on gfx11: gate/up + SwiGLU + q8_1
   requantization in ONE launch, the group's activations and codebook grid in LDS; iq_kernels.cu in Strata/engine/src/kernels/cuda, comment "dflash2-kern")
   and stage the IQ3_S / IQ3_XXS codebooks for the down kernel too.  That also removes 2 of the 4 small launches around each MoE layer.
 - [ ] [perf][glimmer][decode] Decode-side: the unfused forward (separate quantize + product per layer, ~800 launches a token); 2-column verify still on the dp4a kernel.
+- [ ] [perf][mtp][kv][qwen4] view the draft K/V stores in place when `kv-resident` is set.  `view_stores_possible` needs window >= max-context,
+  so with a windowed K/V every draft switch between slots copies the sequence's draft K/V into the working K/V (`copy_pages`).  Since
+  `kv_copy_rows` (2026-12-23) that is cheap: two slots draft in 6-8 ms a window, ~4 ms of it GPU draft work, so expect at most ~10%.
 - [ ] [perf][mtp][qwen4] MTP draft chain is off (`cond_off_`, conditional graph nodes unavailable on HIP).  Checked 2026-12-23 (code): still true;
   slots.cpp sets `cond_off_` when `capture_cond` fails (~line 201) and drafts then run on per-step graphs.
 - [ ] [perf][mistral5] run code -j 1+2 bench with 150k context per, see if parallel 2 gains speed
