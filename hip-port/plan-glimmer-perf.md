@@ -51,7 +51,11 @@ Prompt read on code-25k: ~521 tok/s. Pack now at `/var/mnt/S980-A/export/models/
 
 ### Still to do (prompt read)
 - Profile at 635: MMQ ~80% of kernel time (~1.19 ms/token), prompt attention ~12%.
-- llama.cpp `llama-bench`, same GGUF: 757 at `-ub 128`, 941 at `-ub 512`. basalt's MMQ is an older port; updating it from
-  llama.cpp is the larger lever.
+- llama.cpp `llama-bench`, same GGUF, same 25474 tokens: 713 at `-ub 128`, 876 at `-ub 512` (basalt 635). The earlier
+  757 / 941 figures were 4K prompts; do not compare them with a 25K read.
+- MMQ kernel update, looked at and not done: per token at 128 rows, upstream's MMQ 1.155 ms vs basalt's 1.259 (9%, ~7% of
+  the read). Upstream RDNA3 `Q4_K` configs differ: no stream-k, mostly I = 64 rows with 128 threads (basalt: I = 128,
+  256 threads, stream-k; its direct WMMA path asserts that shape, `mmq_vec_dot.cuh`).
+- Tried: stream-k off alone in `mmq_config.cuh`: 635 -> 556. Reverted.
 - Wider windows: 256 rows gave 632 -> 666 (+5%) but no longer fit `max-context` 180000 (~300 MiB short). Not kept.
   It also needs the graph key's 8-bit `rows` widened (`session_forward.cpp`).

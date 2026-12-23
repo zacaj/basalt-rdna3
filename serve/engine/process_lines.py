@@ -27,6 +27,16 @@ class DraftsPairing:
         pairs.append((done_line, self.__dict__.pop("_pending_drafts", None)))
         del pairs[:-64]                                  # a DONE that is never parsed must not grow this forever
 
+    def _note_bdrafts_line(self, line):
+        """Pump thread: `BDRAFTS <slot> <DRAFTS fields>` waits, by slot, for that slot's BDONE (taken by _take_slot_drafts)."""
+        f = line.split(None, 2)
+        if len(f) == 3 and f[1].isdigit():
+            self.__dict__.setdefault("_bdrafts", {})[int(f[1])] = "DRAFTS " + f[2]
+
+    def _take_slot_drafts(self, slot):
+        """Consumer thread: the DRAFTS line of the slot's finished request (a DRAFTS-format string), or None."""
+        return self.__dict__.setdefault("_bdrafts", {}).pop(slot, None)
+
     def _take_drafts(self, done_line):
         """Consumer thread: the DRAFTS line that went with this DONE line, or None."""
         for i, (done, drafts) in enumerate(self.__dict__.get("_drafts_pairs", [])):
@@ -34,6 +44,21 @@ class DraftsPairing:
                 del self._drafts_pairs[i]
                 return drafts
         return None
+
+
+def merge_drafts(a: dict | None, b: dict | None) -> dict | None:
+    """Two runs' drafts_figures of one request (a solo run, then a batch slot): rounds add, min/max widen, positions add."""
+    if not a or not b:
+        return a or b
+    da, db = a["depth"], b["depth"]
+    rounds = da["rounds"] + db["rounds"]
+    avg = round((da["avg"] * da["rounds"] + db["avg"] * db["rounds"]) / rounds, 3)
+    pos = [[0, 0] for _ in range(max(len(a["pos"]), len(b["pos"])))]
+    for src in (a["pos"], b["pos"]):
+        for i, (acc, tested) in enumerate(src):
+            pos[i][0] += acc
+            pos[i][1] += tested
+    return {"depth": {"min": min(da["min"], db["min"]), "max": max(da["max"], db["max"]), "rounds": rounds, "avg": avg}, "pos": pos}
 
 
 def drafts_figures(line: str | None) -> dict | None:

@@ -278,6 +278,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     }
     sl.drafts_offered += T - 1;
     sl.drafts_accepted += std::max(0, emit_a);
+    sl.draft_tally.add(T - 1, std::max(0, emit_a));
     ++sl.windows;
     // A short tail after a shared round cannot amortize a new solo graph.
     sl.solo_windows = lone_round ? sl.solo_windows + 1 : 0;
@@ -499,6 +500,9 @@ void Runtime::end_slot(int b, const char* fin) {
     const SlotTally* tl = stats.slot(b);
     const LookupCounts lc = tl != nullptr ? tl->look : LookupCounts{};
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
+    // BDRAFTS <slot> <rounds> <min> <max> <sum> <acc>/<tested>,...: the DRAFTS line of this request's slot windows (draft_tally.hpp),
+    // printed just before its BDONE; none when no window drafted
+    if (sl.draft_tally.rounds > 0) std::printf("B%s\n", sl.draft_tally.line().insert(7, std::to_string(b) + " ").c_str());
     std::printf("BDONE %d %lld %s %.1f %lld %lld %lld %lld %lld %lld %lld\n", b, (long long) sl.produced, fin, ms,
                 (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows,
                 (long long) lc.hits, (long long) lc.lookups, (long long) lc.offloaded, (long long) lc.files);

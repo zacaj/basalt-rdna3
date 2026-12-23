@@ -1,7 +1,7 @@
 """The DRAFTS line printed before DONE: its parse, its pairing with the DONE it belongs to, and the response timings."""
 import unittest
 
-from serve.engine.process_lines import DraftsPairing, drafts_figures
+from serve.engine.process_lines import DraftsPairing, drafts_figures, merge_drafts
 from serve.service_core import request_timings
 
 
@@ -30,6 +30,26 @@ class DraftsLineTest(unittest.TestCase):
         self.assertEqual(p._take_drafts(done_b), None)
         self.assertEqual(p._take_drafts(done_a), "DRAFTS 1 4 4 4 3/4,1/1")
         self.assertEqual(p._take_drafts(done_a), None)   # taken once
+
+
+class SlotDraftsTest(unittest.TestCase):
+    def test_bdrafts_waits_by_slot_for_its_bdone(self):
+        p = _Pump()
+        p._note_bdrafts_line("BDRAFTS 1 2 3 4 7 2/2,1/2,1/2,0/1")
+        p._note_bdrafts_line("BDRAFTS 0 1 4 4 4 3/4")
+        self.assertEqual(p._take_slot_drafts(1), "DRAFTS 2 3 4 7 2/2,1/2,1/2,0/1")
+        self.assertIsNone(p._take_slot_drafts(1))        # taken once
+        self.assertEqual(drafts_figures(p._take_slot_drafts(0))["depth"]["rounds"], 1)
+        self.assertIsNone(p._take_slot_drafts(5))
+
+    def test_merge_adds_a_solo_run_and_a_slot_run(self):
+        a = drafts_figures("DRAFTS 1 4 4 4 3/4,1/1")
+        b = drafts_figures("DRAFTS 2 2 3 5 1/2,1/2,0/1")
+        m = merge_drafts(a, b)
+        self.assertEqual(m["depth"], {"min": 2, "max": 4, "rounds": 3, "avg": 3.0})
+        self.assertEqual(m["pos"], [[4, 6], [2, 3], [0, 1]])
+        self.assertEqual(merge_drafts(None, b), b)
+        self.assertIsNone(merge_drafts(None, None))
 
 
 class DraftsInTimingsTest(unittest.TestCase):

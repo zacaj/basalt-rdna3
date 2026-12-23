@@ -134,6 +134,9 @@ class EngineRun(DraftsPairing):
                 if line.startswith("DRAFTS "):              # a request's draft figures, printed just before its DONE
                     self._note_drafts_line(line)
                     continue
+                if line.startswith("BDRAFTS "):             # a batch slot's draft figures, printed just before its BDONE
+                    self._note_bdrafts_line(line)
+                    continue
                 if line.startswith("PROMPT "):              # the answer to a held prompt, for whoever sent it
                     prompt_q.put(line)
                     continue

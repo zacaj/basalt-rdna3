@@ -36,6 +36,7 @@ Protocol (one line each):
     engine runs adds after it); `PFREE <handle>` drops it, and a read of it that gave way stays in its slot as an idle
     conversation unless the same prompt is held again under another handle.
   * batch slots: `BGEN <slot> ...` -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> <n> <finish> <ms> [<drafts accepted> <drafts offered> [<windows> [<expert hits> <expert lookups> <offloaded> [<ssd lookups>]]]]`
+    `BDRAFTS <slot> <rounds> <min> <max> <sum> <acc>/<tested>,...` just before a BDONE that drafted (as DRAFTS before DONE);
     (finish `room`: the KV pool had no room for the slot to go on); `WAIT <slot> <positions>` is a bounded heartbeat while
     no active slot can run beside a disk write (the scheduler waits for room, not hung); `BWAIT <slot>` instead of BADM: the KV pool has no
     room for the request now, it waits for a slot's BDONE and asks again; with
@@ -709,6 +710,10 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
     def _take_drafts(self, done_line):
         """Consumer thread: the DRAFTS line that went with this DONE line, or None."""
         return self._run._take_drafts(done_line)
+
+    def _take_slot_drafts(self, slot):
+        """Consumer thread: the DRAFTS line that went with this slot's BDONE, or None."""
+        return self._run._take_slot_drafts(slot)
 
     def _parse_done(self, line):
         f = line.split()

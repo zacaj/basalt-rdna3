@@ -81,6 +81,9 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [perf][glimmer][decode] Decode-side: the unfused forward (separate quantize + product per layer, ~800 launches a token); 2-column verify still on the dp4a kernel.
 - [ ] [perf][mtp][qwen4] MTP draft chain is off (`cond_off_`, conditional graph nodes unavailable on HIP).  Checked 2026-12-23 (code): still true;
   slots.cpp sets `cond_off_` when `capture_cond` fails (~line 201) and drafts then run on per-step graphs.
+- [ ] [perf][mistral5] run code -j 1+2 bench with 150k context per, see if parallel 2 gains speed
+- [ ] [dense][feat][qwen27] onboard+optimize dense support using /var/mnt/S980-A/export/models/Qwen3.8-27B-UD-IQ4_XS-unsloth.gguf
+- [ ] [dense][feat][inkling2] onboard+optimize inkling support using /var/mnt/S980-A/export/models/3TB-D/Inkling-2-Mini-UD-IQ3_XXS-unsloth.gguf
 - [ ] [perf][kv][qwen4][nas] `--max-context` costs decode speed even with `--kv-resident` (found 2026-12-16, MTP pack, `--spec 3`, sampled, 3 seeds): code on the NAS 5060 Ti
   135 tok/s with no context flags, ~125 at max-context 300000, ~108-113 at 400000 (kv-resident 20480 or 32768 makes no difference in that range);
   prose is unaffected.  `--max-context 400000` alone (no kv-resident) is worse: NAS 80 code, 7900 XT 110 code (-23%), 95 prose (-13%).  On the 7900 XT
@@ -141,8 +144,15 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [perf][decode][dsv4][exl3] evaluate if exl3 would be a 'free' win due to idle gpu time to absorb the higher decode costs
 - [ ] [perf][dsv4] Not looked at: per-function CPU profile; the run-to-run ffn swing.
 - [ ] [feat][fmt][qwen4] Never measured on this card (no Qwen4-35B-A3B GGUF in these quants here): IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M, Q2_K, Q3_K, Q4_0, Q5_0, Q5_1, IQ4_NL (basalt has `Fmt<>` for all of these; Strata's RDNA file covers Q4_K/Q5_K/Q6_K/IQ4_XS/IQ3_S/Q8_0). If one turns up: convert with `--sections-from <IQ3 -mtp pack> --compat-bf16`, run the served A/B, check the tail list (`DM_PAIRS`) covers its gate/up+down pair.
-- [ ] [feat][mistral5] seems to be missing parallel support?  check upstream?  what would it take to add?
-- [ ] [feat][mistral5] seems to be missing kv streaming support?  check upstream?  what would it take to add?
+- [ ] [feat][mistral5] parallel support.  Checked 2026-12-23 (code only, not run on HIP): it EXISTS.  `mistral5/adapter.cpp` has `max_slots() = kWindowSegsMax`
+      and `pooled_slots() = true`; `session_batch.cpp` runs every slot's rows as one batch window (router, products, experts once over all rows; each slot's
+      DeltaProduct + sparse attention on its own state/caches, one stream); every slot's cells come from the model KV pool.  The README row ("no parallel slots
+      ... same as upstream") looks stale.  Strata's NemoChonk has no slots either (one request at a time + prefix cache), so nothing to borrow there.
+      Open: run `--max-running 2` on the nemochonk config with two concurrent requests, compare each output with its solo run, then fix the README row.
+- [ ] [feat][mistral5] kv streaming (`--kv-resident`).  Checked 2026-12-23 (code only): not in basalt's mistral5 (flag not accepted; `--kv fp8|int8` only).  Low need:
+      the pool is ~6.4 KB a position (docs/models/mistral5.md), ~0.8 GiB at 128K, ~6.4 GiB at 1M.  If wanted it is the same work as the Glimmer note above (a far-cells view
+      in the sparse attention, a pinned alloc beside the pool, `kv_back`/`kv_trim` learning the far range).  Strata's NemoChonk has none either (KV quant bf16/q8_0/q4_0,
+      a KV split across two GPUs, elastic VRAM); its `--kv-resident` for Inkling (docs/BATCHING.md: a 32K window in VRAM, each slot's whole K/V pinned in RAM) is the design reference.
 - [ ] [feat][mistral5][mxfp8] check https://github.com/android-imdad/Carnelian/releases/tag/v2026.12.6, see if any of their mistral optimizations are useful to adapt to basalt
 - [ ] [correctness][mistral5] `mistral5_kernels_parity` passes on HIP after the Dec 20 rebase, but three NVIDIA-frozen hash checks are skipped there: the second `stream_step` read (`a1`) and its q8_1 codes (a0 and the stream write match after explicit `__fmaf_rn` in `step`/`step_rows` and the `t`/`ss` chains), and the taps==4 hashes of `gdp_conv`/`gdp_prep` (`conv_prompt_parity.hpp`). Their FP64 and GPU-vs-GPU checks hold; find the contraction/expf pattern that reproduces them. `gdp_scan_prompt` now bit-matches all frozen hashes (explicit fma chains), and `q8_1_put` uses `x * rcp(d)` like the fast-math `native_quantize_q8_1`. The two-GPU tensor-parallel (`tp_sync.cuh`, `tp_allreduce`, `tp_head`) and Mistral 5 peer-exchange code compiles on HIP now (atomics at system/agent scope, `wall_clock64` timers) but is untested: this machine has one card. `NVFP4` window GEMM, `fp4_dense` TMA kernels and the `__grid_constant__` tensor-map kernels stay unported (stubs / empty qualifier).
 - [ ] [feat][fmt][qwen4] IQ3_XXS's own tail is also formats-off (down IQ3_S/21 is not in DM_D_FMTS) but silent: every expert is resident there, so it does not matter.
@@ -153,12 +163,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   barriers between load and compute, so nothing overlaps.  Ideas: halve tile_x per sync (32 KiB blocks -> 2 a CU), prefetch the next
   weight tile into registers during the products, fold dA*dB once per j-tile instead of per element, I=64 tiles.
 - [ ] [correctness][qwen4] bit-level compare against CUDA is not possible (different kernels); per-layer residual dumps would localize sub-noise bugs.
-- [ ] [bug][serve][mtp] draft_tally prints "DRAFTS 0 0 0 0 -" on MTP-drafter runs that accepted drafts: the FN serve request logged
-      "drafts accepted 16 of 21" (and the Q4 one 20 of 41) yet the DRAFTS line shows 0 rounds.  Checked 2026-12-23 (code): NOT an MTP-vs-linear
-      difference; `decode_loop.hpp` feeds `draft_tally` from the same line as `draft_offered`/`draft_accepted`, for every drafter.  The gap is the
-      batch slots: `slot_window.cpp:270` counts `sl.drafts_offered/accepted` only, no `DraftTally`, and BDONE carries no DRAFTS line (the solo part
-      of a request that moved into a slot prints its own DRAFTS, and DONE/BDONE sums can then disagree with it).  Fix = a DraftTally in BSlot,
-      printed before BDONE, paired in `serve/engine/process_batch.py`.  Observation-only; the DONE/BDONE accepted/offered figures are right.
 - [ ] [correctness][hygiene] ~~4 bf16 products still go to hipBLASLt (K or pointer alignment misses `gemm16_fits`).~~  Does not reproduce on the CLI
   FN w16671 path (2026-12-17): 1502 GT trace calls == 1502 gemm16 launches, zero blas-ish kernels in the profile.  If it is
   still true anywhere it is the decode-window path or older binaries - re-verify there before spending on it.

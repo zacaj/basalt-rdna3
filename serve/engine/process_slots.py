@@ -7,7 +7,7 @@ import time
 
 from serve.engine.errors import EngineDied, EngineError
 from serve.prompt import PromptText
-from serve.engine.process_lines import request_err
+from serve.engine.process_lines import drafts_figures, merge_drafts, request_err
 
 
 # A prompt that shares at least this many tokens with an idle slot's conversation (up to a checkpoint, as a common
@@ -138,6 +138,11 @@ class EngineSlots:
                 counts.update(file_reads=int(f[11]))
         self.last = {**prev, **counts, "finish": f[3], "decode_ms": float(f[4]),
                      "generated": int(f[2]) if f[2].isdigit() else self.last.get("generated")}
+        drafts = drafts_figures(self._take_slot_drafts(int(f[1]))) if f[1].isdigit() else None
+        if drafts:                                        # this run's slot windows join an earlier solo run's figures
+            old = {"depth": prev["draft_depth"], "pos": prev["draft_pos"]} if prev.get("draft_depth") and prev.get("draft_pos") else None
+            merged = merge_drafts(old, drafts)
+            self.last["draft_depth"], self.last["draft_pos"] = merged["depth"], merged["pos"]
 
     def _carry_drafts(self, carry: list[int], final: bool):
         """Draft counts and windows of a request that ran in several engine runs (solo, then a slot, ...): the run
