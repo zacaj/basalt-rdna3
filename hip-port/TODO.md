@@ -6,6 +6,16 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Todos (higher priority first)
 
+- [ ] [perf][exl3] re-port the exl3 rows kernel's "MMA accumulator in WMMA layout" optimization (old commit d12edbc4, -30% on the mul1 rows kernel): the 2026-12-23 upstream rebase DROPPED it
+      because upstream rewrote the loop; port it onto upstream's `do_half` structure (`rows_mma` / `hip_wmma.cuh` pieces remain, unused).  Measured loss, so first.
+- [ ] [correctness][perf][qwen4] `q80_vhead.cu`: upstream dropped `kWideMt`; the fork's HIP `kWideMt=1` (keeps the q80p wide pass within 64 KiB LDS) was not re-applied in the rebase.  Check the
+      wide pass's shared memory on gfx11 (may fail to launch or lose occupancy), re-apply if needed.
+- [ ] [feat][perf][mistral5] vocab-proxy head (`mx_vhead`: `mx_vscore_kernel`, `mx_packed32`): `mx_vhead_supported` returns false on HIP, so decode scores the full head.  A gfx11 port
+      (LDS-pipelined, no cp.async / dp4a pipeline) would roughly halve the head's bytes at decode: potentially a good decode gain.
+- [ ] [perf][correctness][mistral5][glimmer] `sdsa_attend_tc` (fp8/int8 tensor-core attend): gfx11 runs `attend_rows_kernel` (bf16 MMA) for every length.  Possibly slower than a WMMA/int8-WMMA
+      attend (`wmma_i32_16x16x16_iu8`), and less precise on extreme data: upstream's new `test_attend_stress` fails (max_rel ~8e-2, see KNOWN_FAILING_TESTS.md).
+- [ ] [perf][kv][glimmer][qwen4] FP4 KV decode (`kv4_decode8`) is a software E2M1->fp16 decode on HIP (the PTX `cvt.f16x2.e2m1x2` has no gfx11 form): perf unmeasured, check against INT8 KV.
+- [ ] [perf][glimmer] `attn_prompt` on HIP runs `attn_decode` per row (no flash-style tile sharing), and upstream's new staged-KV prompt path is bypassed (15 `prompt staged` checks in `museglimmer_kv_nvfp4_parity` fail by design): long prompt chunks cost more than needed.
 - [ ] [bug][dflash2][serve][qwen4][swift] Fix DFlash2 support- the engine's `--serve` mode aborts on the first prompt read with speculation on, dflash2 packs:
       `tools/greedy_identity.py` (its BASE is `--spec 7`) - both Qwen4-35B-A3B-IQ3_XXS-mtp-dflash2 and
       Swift-Qwen3.8-Flash-Next-IQ3_XXS-mtp-dflash2: "warning: a CUDA error was pending before slot 0's read:
@@ -181,22 +191,14 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   offset-binary bytes), Q4 / int4, and an AMD form of NVFP4 KV (the `FP4` template path of `verify_attn`, the union/split-D kernels and `kv_stream`
   are still emulated or trapped here).  Smaller KV matters at long context; check quality and the 64 KiB LDS limit for each.
 - [ ] [perf][prefill][mxfp8] `prefill::mxfp8` (gfx1100, `src/prefill/moe_mxfp8.cu`) is correct but slow (~1 TOP/s on the MXFP4 products, measured before c7f946a39; `kNS = 1` still at moe_mxfp8.cu:25 on 2026-12-23, re-measure first): double-buffer the W8 weights (kNS=1 now) and drop the per-MMA scale shuffles (hoist them out of the k32 loop).
-
-- [ ] [feat][perf][mxfp8][mistral5][qwen4][glimmer][dsv4][exl3] upstream integration 2026-12-23: Blackwell-only paths compiled out or refused on HIP (each falls back to the previous path; RDNA3 potential noted).
-  * `mx8_dense` (TMA + block-scaled MXFP8 MMA dense product): stubs on HIP (`*_fits` false, callers fall back to `native_mxfp8_mmvq`).  Potential: fp16 WMMA over the MXFP8 blocks
-    like `moe_mxfp8.cu` (decode the e4m3 codes to fp16 exactly, scale per 32 block); medium win for mistral5 / glimmer MXFP8 prompts.
-  * `sdsa_attend_tc` (fp8/int8 tensor-core attend, e4m3 block-scale MMA): `attend_rows_kernel` for every length.  Potential: WMMA fp16/int8 attend (RDNA3 has `wmma_i32_16x16x16_iu8`).
-    The new upstream `test_attend_stress` (scale-15 keys) fails on the bf16-MMA fallback (max_rel ~8e-2) for the same reason.
-  * `gdn_window` `rec_tree32` and the qsa cluster top-k (`query_active_clusters` -> `kUnsupported`): thread-block clusters; the unfused path runs.  No RDNA3 form (no DSMEM).
-  * `--gpu-mode tensor` two-card TP2 (mistral5 `plan_tp2`, `gdp_scan_tc`, `prefill_tp2_ops`, `tp_ops`, `tp_ar_wire`): refused with an error on HIP; every `asm` there is `BASALT_HIP_BODY_UNPORTED`.
-  * `mx_vhead` (MXFP8 vocab-proxy scorer, `mx_vhead_supported` false on HIP), `native_mxfp8_full32` (declines), `mx_mmvq_cpasync*` on integrated GPUs (`kCpAsyncOk` false):
-    the exact-head / plain MMVQ paths run.  Potential: the vhead proxy halves the head's bytes at decode (an LDS-pipelined, dp4a-free port of `mx_vscore_kernel`).
-  * `dec_gdnf` fused recurrences, `kv_fp4` decode (software E2M1->fp16, `kv4_decode8`: perf unmeasured), `vmm::alloc_host` all-devices form (stub).
-  * `exl3_rows.cuh`: the rebase DROPPED the "MMA accumulator in WMMA layout" optimization (old commit d12edbc4, -30% mul1 rows kernel) because upstream rewrote the loop;
-    re-port it onto upstream's `do_half` structure (`rows_mma` / `hip_wmma.cuh` pieces remain, unused).
-  * `q80_vhead.cu`: upstream dropped `kWideMt`; the fork's HIP `kWideMt=1` (LDS 64 KiB) was not re-applied: check the q80p wide pass's shared memory on gfx11.
-  * empty-kernel audit of this build (vgpr_count 0 in the gfx1100 images): only kernels behind the guards above (`mx_vscore*`, `mx_packed32`, `pair_down`, `mx_mmvq_cpasync*`, `dense_tc_l2`, `vision::probe_kernel`) plus `q4_flash::verify_attn*`, which is empty by design (`if constexpr (G == 8)` is false in that namespace and its launches are gated `G == 8`).
-
+- [ ] [feat][perf][mxfp8][mistral5][glimmer] `mx8_dense` (TMA + block-scaled MXFP8 MMA dense product): stubs on HIP (`*_fits` false, callers fall back to `native_mxfp8_mmvq`).  Potential: fp16 WMMA over the
+      MXFP8 blocks like `moe_mxfp8.cu` (e4m3 codes -> fp16 exactly, scale per 32 block).
+- [ ] [feat][perf][mxfp8][mistral5] `native_mxfp8_full32` (declines on HIP) and the integrated-GPU `mx_mmvq_cpasync*` kernels (`kCpAsyncOk` false): plain MMVQ runs.  Low value on a discrete card.
+- [ ] [feat][dsv4] `dspark_moe` / ds41 attention on HIP use the compat cp.async helpers; `ds41_attn_mqa_parity` `drafter f16/f32 T4` fused-Q8_1 mismatch on tiny-magnitude data is uninvestigated (KNOWN_FAILING_TESTS.md).
+- [ ] [correctness][glimmer] `prefill_native_bf16_test` (new upstream, `Gemm::native_bf16`: Q6_K -> f16 gemm -> bf16): 1972 one-ulp differences, uninvestigated.
+- [ ] [feat][qwen4] `gdn_window` `rec_tree32`, `dec_gdnf` fused recurrences and the qsa cluster top-k (`query_active_clusters` -> `kUnsupported`): thread-block clusters, no RDNA3 form (no DSMEM); the unfused path runs.
+- [ ] [feat][mistral5] `--gpu-mode tensor` two-card TP2 (`plan_tp2`, `gdp_scan_tc`, `prefill_tp2_ops`, `tp_ops`, `tp_ar_wire`): refused with an error on HIP; every `asm` there is `BASALT_HIP_BODY_UNPORTED`.  Single-card box, so low.
+- [ ] [feat] `vmm::alloc_host` all-devices form is a stub on HIP.
 
 ## Deferred (parked on purpose)
 
