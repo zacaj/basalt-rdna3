@@ -8,6 +8,8 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 - [ ] [perf][exl3] re-port the exl3 rows kernel's "MMA accumulator in WMMA layout" optimization (old commit d12edbc4, -30% on the mul1 rows kernel): the 2026-12-23 upstream rebase DROPPED it
       because upstream rewrote the loop; port it onto upstream's `do_half` structure (`rows_mma` / `hip_wmma.cuh` pieces remain, unused).  Measured loss, so first.
+      A/B 2026-12-23 (qwen4 EXL3-4.17 mtp, `bench.py run -n 3`, same GPU lock, one pass each, not ABBA; draft accept equal): old tip -> rebased `zac`: code 119.3 -> 103.0 tok/s
+      (-14%), prose 88.1 -> 72.1 (-18%).  Cause NOT yet attributed (rows kernel vs other upstream qwen4 decode changes): rocprofv3 both builds and diff the kernel times.
 - [ ] [correctness][perf][qwen4] `q80_vhead.cu`: upstream dropped `kWideMt`; the fork's HIP `kWideMt=1` (keeps the q80p wide pass within 64 KiB LDS) was not re-applied in the rebase.  Check the
       wide pass's shared memory on gfx11 (may fail to launch or lose occupancy), re-apply if needed.
 - [ ] [feat][perf][mistral5] vocab-proxy head (`mx_vhead`: `mx_vscore_kernel`, `mx_packed32`): `mx_vhead_supported` returns false on HIP, so decode scores the full head.  A gfx11 port
