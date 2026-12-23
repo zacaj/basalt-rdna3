@@ -1,3 +1,12 @@
+## History: how upstream is integrated (since 2026-12-23)
+
+The fork is kept as a plain rebase: `zac` = `upstream/main` plus the fork's commits, no merge commits.  The 2026-12-23 integration replayed
+155 fork commits onto upstream `3033a4906` (501 upstream commits) with `rerere` on; the pre-rebase tip is tag `zac-pre-2026-12-23`.
+Afterwards upstream's new Blackwell-only code (TMA, mbarrier, block-scaled MMA, clusters, `cp.async.bulk`, two-card tensor TP2) was
+guarded or stubbed per site so each falls back to the previous path; the list with RDNA3 potential is in `TODO.md`, the test state in
+`KNOWN_FAILING_TESTS.md`.  Dropped in the replay: the exl3 rows WMMA-accumulator optimization (re-port, see TODO).  To integrate again:
+`git rebase upstream/main` on a new branch, rebuild with `./build.sh -j 12 -- -k 0`, audit gfx1100 images for empty kernels, run ctest.
+
 # hip-port
 
 Fork-only HIP (ROCm) work that did not survive the merge of `upstream/main` (jesdga95/basalt, from `bd01438b`) into the

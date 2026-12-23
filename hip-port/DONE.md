@@ -4,6 +4,7 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] upstream integration (2026-12-23): rebased the fork (155 commits, no merge commits) onto `upstream/main` 3033a4906; HIP build fixed site by site, `mistral5` decode indexer pinned to explicit roundings, `model_layering` comments; remaining test state in KNOWN_FAILING_TESTS.md.
 - [x] move finished items to a DONE.md to keep this file cleaner (or move them to the bottom if that's easier to read?)
 - [x] [bug][serve][mtp] `DRAFTS 0 0 0 0 -` on runs that accepted drafts (2026-12-23): not an MTP difference; batch slots kept only counts.  Engine: `BSlot::draft_tally` fed in `slot_window.cpp`, printed as `BDRAFTS <slot> ...` before BDONE; server: the pump stores it by slot, `_bdone_last` sets draft_depth/draft_pos (merged with an earlier solo run's).  Python tests pass (`serve/tests/test_drafts_line.py`, parallel, cancel, restart); engine builds, not run live.
 - [x] [warn] fast-path decline wording (2026-12-23): `fastpath_declined` said "slower path runs", wrong for `qsa_prompt_attn_union` on FN (the gated/native kernel runs next); now "the next path runs" (fastpath.hpp, docs/configuration/diagnostics.md).
