@@ -1,25 +1,105 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
-A fork of [Basalt](https://github.com/jesdga95/basalt), a local inference engine for large language models, targetting RDNA3 based cards (mainly tested on 7900 XT + Linux).  Performance generally matches or beats Strata on the same hardware.
+A fork of [Basalt](https://github.com/jesdga95/basalt), a local inference engine for large language models, ported to AMD RDNA3 cards (Radeon RX 7900 XT, gfx1100) on Linux through HIP/ROCm. Upstream targets NVIDIA Blackwell. This fork adds the HIP backend and the per-model kernels it needs. Everything here is tested on one 7900 XT.
 
-## Currently Supported Models
+Speed against Strata (the other local engine on this card) is mixed: see [Performance](#performance).
 
-| Model | Context | Drafter | Images | Pack | Precision |
-|---|---|---|---|---|---|
-| [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md) | 262K, longer with YaRN | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | [precision](docs/precision/qwen38-flash-next.md) |
-| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1M | DFlash 2, MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) ([STQ](docs/models/qwen4-35b-a3b.md#community-stq-packs)) | [precision](docs/precision/qwen4-35b-a3b.md) |
+## Status on the 7900 XT
 
-(others are untested)
+| Model | Architecture  | Tested On | Issues | tg/s @600 | pe/s @ 25k | Strata tg | pe |
+|---|---|---|---|---|---|---|---|
+| Qwen3.8 Flash-Next | `qwen4exp` | IQ3_XXS + MTP | | 105 | 2400 | 105 | 2000 | 
+| Qwen4-35B-A3B | `qwen4exp` | IQ3_XXS, IQ4_XS, EXL3 and Q5_K_M + MTP.  | slow performance with max-running>1 & spec>1, DFlash2 broken | 180 | 4000 | 140 | 3300 |
+| DeepSeek V4.1 Flash | `deepseek41` | IQ1 128G pack | | 48 | 700+ | | |
+| Mistral 5 Nano | `mistral5` | APEX-I-Mini (K-quant trunk, IQ3 experts) + MTP | no parallel slots or KV streaming (same as upstream) | 120 | 1800 | | |
+| Muse Glimmer 1.5 (30B dense) | `museglimmer` |  meta's INT4-Q4_K GGUF + DFlash 2 | slow prefill, limited quant support | 60 | 600 | | |
+
+Other architectures (`qwen35`, `hy4flash`, `inkling2`, `ernie55`, `gemma4`, `glm5next`) are untested.
+
+Open bugs and missing pieces are tracked at the top of [hip-port/TODO.md](hip-port/TODO.md). Test status is in [hip-port/KNOWN_FAILING_TESTS.md](hip-port/KNOWN_FAILING_TESTS.md).
 
 ## Limitations
 
-- only `kv=int8` supported currently
-- not compatible with NVFP4 and MX4 basalt packs
+- only `kv=int8` tested, `fp8` known to fail on some models
+- NVFP4 packs are not supported on RDNA3, and the NVFP4 window GEMM is not ported.  Don't see much point to this
+- MXFP4/8 support is limited/slow
+- One card tested (7900 XT, gfx1100). The two-GPU peer, split and tensor code compiles but has not run.
+- Several attention and decode kernels still run on emulated `m16n8k16` MMA helpers or dp4a fallbacks, and are candidates for speedups.
+- Known crashes: the DFlash 2 drafter aborts in `--serve` mode with speculation on (Qwen4 and Flash-Next packs), the server can segfault at shutdown, and K/V swap has crashed. See [hip-port/TODO.md](hip-port/TODO.md).
+
+
+## Requirements
+
+- Linux with ROCm. `build.sh` looks for it at `~/opt/rocm` unless `ROCM_PATH` is set.
+- An RDNA3 card (gfx1100). Set `HIP_ARCH` to build for another target.
+- CMake, Ninja, and [uv](https://docs.astral.sh/uv/) for the server's Python environment.
+
+## Build
+
+```bash
+./build.sh -j 8          # configure build-hip/ on first run, then build into bin/
+./build.sh --clean-first
+```
+
+`build.sh` configures with `BASALT_BACKEND=HIP` and compiles the models named in `MODELS` (default `qwen4exp;deepseek41;mistral5;museglimmer`). Other environment variables: `BUILD_DIR`, `ROCM_PATH`, `HIP_ARCH`. The build also runs `uv sync` to create `.venv/`, which the server uses.
+
+C++ changes need a rebuild. Changes under `serve/` only need a server restart.
+
+## Models and packs
+
+A model is one `.basalt` file. Build one from a GGUF with the converter, for example:
+
+```bash
+python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --out MODEL.basalt
+python3 tools/convert/convert.py --verify MODEL.basalt --gguf MODEL-00001-of-0000N.gguf
+```
+
+Many of the Hugging Face packs linked in [docs/models/](docs/models/) are NVFP4 builds. This card cannot run NVFP4 packs, so build from the GGUF or BF16 checkpoint instead. [docs/models/models.json](docs/models/models.json) lists the models with their architectures and suggested settings.
+
+## Running
+
+Each config in `configs/` names a pack, a KV format, a context length, a draft length (`spec`), and the port:
+
+```bash
+bin/basalt config check configs/basalt-glimmer-q4k.json   # validate the config
+bin/basalt doctor --config configs/basalt-glimmer-q4k.json # check GPU, Python env and model files
+bin/basalt serve --config configs/basalt-glimmer-q4k.json  # serve on the config's port (3008 in the examples)
+```
+
+The server speaks OpenAI- and Anthropic-compatible APIs ([docs/api.md](docs/api.md)). Point the config's `model` at your own pack. Configuration keys are in [docs/configuration/](docs/configuration/).
+
+Settings verified on this card: `kv: int8`, and `spec` for the MTP drafter and for Glimmer's DFlash 2 drafter (`spec: 0` turns drafting off). The DFlash 2 drafter aborts under `--serve` with other models, see Limitations. `kv: fp8` and `nvfp4` are not verified on most models.
+
+## Diagnostics and switches
+
+These environment variables are for diagnostics or for falling back to an older kernel:
+
+| Variable | Effect |
+|---|---|
+| `BASALT_ROW_HASH=1` | Prints per-row logit hashes, for bit-identity checks of kernel rewrites. |
+| `BASALT_DRAFT_TRACE=1` | Prints one line per MTP draft round. |
+| `BASALT_NO_FLASH=1` | Turns off the flash decode attention kernel (Glimmer). |
+| `BASALT_GLIMMER_MMQ=0` | Runs the Glimmer prompt read on the older GEMM. |
+| `BASALT_UNION_EMU=1` | Uses the older union prompt-attention kernel (Qwen4). |
+
+Profiling uses rocprofv3 on a quiet GPU:
+
+```bash
+rocprofv3 --kernel-trace --stats -f csv -d DIR -o TAG -- bin/basalt ...
+```
+
+## Testing
+
+- C++: `cd build-hip && ctest`. GPU tests need the card, so run them one at a time. Expected failures are listed in [KNOWN_FAILING_TESTS.md](hip-port/KNOWN_FAILING_TESTS.md).
+- Python: `uv sync --group test`, then `.venv/bin/python -m pytest -q` from the repository root.
+- Output identity: [tools/greedy_identity.py](tools/greedy_identity.py) compares greedy output with a previous build.
+- Quality: [tools/quality_suite/](tools/quality_suite/) and [tools/ppl_gate.py](tools/ppl_gate.py).
 
 ## Credits
 
 - **Upstream:** [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo (`jesdga95`) and [contributors](https://github.com/jesdga95/basalt/graphs/contributors).
-- **RDNA4 :** [Basalt](https://github.com/losingle/basalt) by `losingle`
+- **RDNA4:** [Basalt](https://github.com/losingle/basalt) by `losingle`.
+- **Strata:** Basalt includes code from Strata (MIT), see [CONTRIBUTING.md](CONTRIBUTING.md#license).
 
 ## License
 
