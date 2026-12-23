@@ -243,7 +243,9 @@ int sm_count() {
 // blocks of k that fit on the planning device at once: its blocks per SM (the same on every card of the architecture,
 // read on the current one after raising the kernel's smem allowance there) times the planning device's SMs
 int resident(const Kernel& k) {
-    if (k.fn == nullptr) return sm_count();   // a kernel this build does not have (the NVFP4 window GEMM on AMD): one block an SM, so a plan can be made; launching it is still refused
+    // a kernel this build does not have (the NVFP4 window GEMM on AMD): one block an SM, so a plan can be made; launching it is still refused.
+    // Test entry(), not fn: the NVFP4 wide kernels are TMA-only (fn_tm set, fn null), and they must still get their smem allowance below.
+    if (k.entry() == nullptr) return sm_count();
     static std::mutex mu;
     static std::map<std::pair<int, const void*>, int> known;   // per device and kernel: blocks per SM
     int dev = 0;
