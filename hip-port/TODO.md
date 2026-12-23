@@ -43,12 +43,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
       12-17 00:51:38 basalt serve: warning: conversation cache: restoring a parked conversation failed (mtp: swapping the K/V failed); reading the prompt from the start
       12-17 00:51:38 basalt serve: error: mtp: swapping the K/V failed
       12-17 00:51:40 basalt crash: error: SIGSEGV at 0x1 in idle
-- [ ] [bug][serve][qwen4] SIGABRT when running qwen4 iq3 with 2x code-25k in parallel:
-      [server] s1 read  pp=26175/26180 3976t/s 7s
-      [server] s2 read  pp=26179/26180 13t/s 7s
-      [server] live | s1 tg=10/600 10.4t/s | s2 tg=7/600 11.9t/s | total 22t/s
-      [server] live | s1 tg=39/600 12.2t/s | s2 tg=28/600 9.9t/s | total 22t/s
-      12-22 19:27:56 basalt crash: error: SIGABRT in verify batch: waiting for the GPU to finish the window (10)
 - [ ] [bug][serve][qwen4][swift] serve shutdown SIGSEGV: `basalt serve --config` on both packs (W build, 2026-12-17) - request completes
       cleanly (end=stop / end=length, DRAFTS line printed), then on the server's stop the engine dies with
       "basalt crash: error: SIGSEGV at 0x1 in idle" before "[server] stopped".  Same signature as the 00:51

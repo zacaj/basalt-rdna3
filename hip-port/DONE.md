@@ -4,6 +4,12 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [bug][serve][qwen4] SIGABRT with 2 slots and speculation (IQ3_XXS, UD-IQ4_XS, EXL3-4.17; `Q5_K_M` unaffected), fixed 2026-12-23.
+  Batched verify windows exceed 8 rows, which reaches two "wide" paths that never worked on gfx1100: (1) the Q8_0 masked-MMA wide
+  GEMV passed its CUDA capability check on HIP and ran an unported body (GPU page fault at 0xdeb51000 = line 129 of
+  `native_mmvq_wide_q80.cu`); `launch_q80_wide` now declines on AMD, as the K-quant one does.  (2) EXL3: `q80p_mmvq`'s two-tile
+  wide head kernel needs >64 KiB of LDS ("q80p wide: shared-memory opt-in failed"); AMD now always uses the one-tile variant.
+  Checked with `bench.py run code-25k|code -j 2` on each pack; the slow 2-slot draft path is a separate item in TODO.md.
 - [x] [perf][exl3] re-ported the WMMA-layout accumulator (old d12edbc4) onto upstream's `band_rows` (mul1 and PAIR1, `rows_mma` / `kRowsNativeC` in `exl3_rows.cuh`; `band_rows_pair_dyn` left on the portable mma).  The upstream rebase had dropped it: `exl3_rows_kernel<8,0,8>` 79.9 -> 101.6 us a launch, decode code 119.3 -> 103.0, prose 88.1 -> 72.1 tok/s.  After: code 119.8, prose 85.1 (accept 0.52 vs 0.55); exl3 parity tests pass.
 - [x] upstream integration (2026-12-23): rebased the fork (155 commits, no merge commits) onto `upstream/main` 3033a4906; HIP build fixed site by site, `mistral5` decode indexer pinned to explicit roundings, `model_layering` comments; remaining test state in KNOWN_FAILING_TESTS.md.
 - [x] move finished items to a DONE.md to keep this file cleaner (or move them to the bottom if that's easier to read?)

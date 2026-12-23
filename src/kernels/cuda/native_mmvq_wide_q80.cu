@@ -177,6 +177,11 @@ namespace detail {
 
 bool launch_q80_wide(const void* weights, const void* x_q8_1, float* y,
                      int n_in, int n_out, int ncols, void* stream) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // the masked-MMA kernel has no AMD body (it traps): the caller's tiled launches run instead
+    (void) weights, (void) x_q8_1, (void) y, (void) n_in, (void) n_out, (void) ncols, (void) stream;
+    return false;
+#endif
     const int sms = wide_device_sms();
     const int cap = sms > 0 ? q80_wide_mma_ready() : 0;
     if (cap == 0) return false;
