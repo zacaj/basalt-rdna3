@@ -333,7 +333,15 @@ static inline void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, i
     a.tree_parent = tree_parent;
     if (on_wg(L.out.type)) a.y16 = (uint16_t*) b.xq;   // the out product's rows
     if (T == 1 && st.gdn_alt) a.state_out = st.gdn_alt + (size_t) gi * st.gdn_floats;   // the state after the row
+#if defined(BASALT_HIP)
+    // no thread-block clusters: the recurrence writes its raw output where y will go (the norm reads each head's values
+    // before it writes them), then the gated norm
+    a.o = a.y;
+    kernels::dec_gdn_rec_split(a, T, s);
+    kernels::dec_gdn_rec_norm(a, T, s);
+#else
     kernels::dec_gdn_rec(a, T, s);
+#endif
     prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), T, s), b.x, T, s);
 }
 

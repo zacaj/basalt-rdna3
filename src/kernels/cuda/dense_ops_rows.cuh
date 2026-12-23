@@ -515,5 +515,54 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
     cluster.sync();   // no block leaves while another still reads its partial sums
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+// The gating projection without clusters: a 32-thread block per (token, value head) takes that head's two rows of w
+// (alpha, then beta, HV rows further) over the whole of x's row, eight values a thread a step, and applies the gates.
+template <class In>
+__global__ void __launch_bounds__(32) gdn_gating_amd_kernel(const In* __restrict__ x, const uint16_t* __restrict__ w,
+                                                            const float* __restrict__ dt, const float* __restrict__ ssm_a,
+                                                            float* __restrict__ gate, float* __restrict__ beta, int HV,
+                                                            int64_t K) {
+    const int h = blockIdx.x, lane = threadIdx.x;
+    const int64_t t = blockIdx.y;
+    const In* xr = x + t * K;
+    const uint16_t* wa = w + (int64_t) h * K;
+    const uint16_t* wb = w + (int64_t) (HV + h) * K;
+    float a = 0.0f, b = 0.0f;
+    for (int64_t k = 8 * lane; k < K; k += 8 * 32) {
+        const uint4 ca = *reinterpret_cast<const uint4*>(wa + k), cb = *reinterpret_cast<const uint4*>(wb + k);
+        const __nv_bfloat162* pa = reinterpret_cast<const __nv_bfloat162*>(&ca);
+        const __nv_bfloat162* pb = reinterpret_cast<const __nv_bfloat162*>(&cb);
+        float v[8];
+        if constexpr (sizeof(In) == 4) {
+            const float4 lo = *reinterpret_cast<const float4*>(xr + k), hi = *reinterpret_cast<const float4*>(xr + k + 4);
+            v[0] = lo.x; v[1] = lo.y; v[2] = lo.z; v[3] = lo.w;
+            v[4] = hi.x; v[5] = hi.y; v[6] = hi.z; v[7] = hi.w;
+        } else {
+            const uint4 cx = *reinterpret_cast<const uint4*>(xr + k);
+            const __nv_bfloat162* px = reinterpret_cast<const __nv_bfloat162*>(&cx);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { v[2 * i] = __low2float(px[i]); v[2 * i + 1] = __high2float(px[i]); }
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            a = fmaf(v[2 * i], __low2float(pa[i]), a);
+            a = fmaf(v[2 * i + 1], __high2float(pa[i]), a);
+            b = fmaf(v[2 * i], __low2float(pb[i]), b);
+            b = fmaf(v[2 * i + 1], __high2float(pb[i]), b);
+        }
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+        a += __shfl_xor_sync(0xffffffffu, a, o);
+        b += __shfl_xor_sync(0xffffffffu, b, o);
+    }
+    if (lane != 0) return;
+    const float v = a + dt[h];
+    gate[t * HV + h] = (v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h];
+    beta[t * HV + h] = 1.0f / (1.0f + __expf(-b));
+}
+#endif
+
 }  // namespace
 }  // namespace basalt::kernels

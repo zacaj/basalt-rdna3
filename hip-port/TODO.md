@@ -90,9 +90,8 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [perf][mtp][qwen4] MTP draft chain is off (`cond_off_`, conditional graph nodes unavailable on HIP).  Checked 2026-12-23 (code): still true;
   slots.cpp sets `cond_off_` when `capture_cond` fails (~line 201) and drafts then run on per-step graphs.
 - [ ] [perf][mistral5] run code -j 1+2 bench with 150k context per, see if parallel 2 gains speed
-- [ ] [dense][feat][qwen27] HIP build of the dense engine (in progress 2026-12-23, worktree `~/bin/basalt-qwen27`, branch `qwen27-gguf`,
-      `plan-qwen27-gguf.md`): `MODELS=qwen35 ./build.sh` failed in 13 files.  Goes with the IQ item: port what a GGUF-quant pack runs;
-      NVFP4 / F8 window kernels only need to compile.
+- [ ] [dense][feat][qwen27] HIP dense engine: runs the unsloth IQ4_XS GGUF pack, greedy identical to llama.cpp (branch `qwen27-gguf`,
+      `plan-qwen27-gguf.md`).  Left: `serve`, windows over 16 rows (split recurrence), `--kv fp16` prompt kernel over 64 KB, `dense_ops_parity`.
 - [ ] [dense][feat][fmt][qwen27] GGUF support for qwen35: there is no `tools/convert/arch/qwen35.py`, packs come from checkpoints only.  Converting
       /var/mnt/S980-A/export/models/Qwen3.8-27B-UD-IQ4_XS-unsloth.gguf stops at "blk.64 has next-n tensors outside the 0 declared draft blocks of 0".
 - [ ] [dense][feat][perf][fmt][qwen27] IQ-quant support (IQ4_XS, IQ3) in the qwen35 dense engine, then optimize.  No IQ use in `src/dense` or `src/models/qwen35`;

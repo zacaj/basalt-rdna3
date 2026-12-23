@@ -15,12 +15,20 @@ namespace basalt::models::qwen35 {
 constexpr int kTypeF32 = 0, kTypeQ8_0 = 8, kTypeBf16 = 30, kTypeNvfp4 = 40, kTypeF8 = 44, kTypeNvfp4Planes = 45;
 
 /// Why `<base>.weight`, of tensor type `type` and rows x cols, is not a matrix the dense kernels read; empty when it is.
+/// The ggml quantized types of a llama.cpp GGUF that the prompt kernels (MMQ) multiply by as stored: Q4_0, Q5_0, Q5_1,
+/// Q2_K .. Q6_K and the IQ types (Q8_0 has its own, listed with the rest below).
+inline bool is_gguf_quant(uint32_t type) {
+    for (uint32_t t : {2u, 6u, 7u, 10u, 11u, 12u, 13u, 14u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u, 29u})
+        if (type == t) return true;
+    return false;
+}
+
 inline std::string linear_type_error(const std::string& base, uint32_t type, int64_t rows, int64_t cols) {
     if (type == kTypeNvfp4)
         return "qwen35: " + base + ".weight is NVFP4 in ggml blocks, from a pack older than NVFP4_PLANES: re-convert the "
                "pack (tools/convert/convert.py --checkpoint, docs/model-file.md)";
-    if (type != kTypeQ8_0 && type != kTypeNvfp4Planes && type != kTypeF8)
-        return "qwen35: " + base + ".weight is " + ggml_type_name(type) + "; the dense kernels read Q8_0, NVFP4_PLANES and F8_E4M3";
+    if (type != kTypeQ8_0 && type != kTypeNvfp4Planes && type != kTypeF8 && !is_gguf_quant(type))
+        return "qwen35: " + base + ".weight is " + ggml_type_name(type) + "; the dense kernels read Q8_0, NVFP4_PLANES, F8_E4M3 and GGUF quants";
     if (type == kTypeNvfp4Planes && !kernels::nvfp4p::fits(rows, cols))
         return "qwen35: " + base + ".weight: NVFP4_PLANES of " + std::to_string(rows) + " x " + std::to_string(cols) +
                " (planes need rows in 128s and 64-value groups)";
