@@ -72,6 +72,20 @@ __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], 
     ::basalt::kernels::mma_m16n8k16_f16_acc(d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], b0, b1);
 }
 
+// band_rows' accumulator product.  On gfx11 C keeps the WMMA's layout (no lane shuffles): lane l's d[i] is output
+// l & 15 of B column 2 i + (l >> 4).  Elsewhere it is mma16816's: outputs l / 4 (+ 8) of columns 2 (l % 4) (+ 1).
+#if defined(__HIP_PLATFORM_AMD__) && defined(__GFX11__)
+constexpr bool kRowsNativeC = true;
+__device__ __forceinline__ void rows_mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    ::basalt::kernels::hip_wmma::mma_m16n8k16_f16_native_c(d, a[0], a[1], a[2], a[3], b0, b1);
+}
+#else
+constexpr bool kRowsNativeC = false;
+__device__ __forceinline__ void rows_mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    mma16816(d, a, b0, b1);
+}
+#endif
+
 // One tile's A fragment from lane l's eight states.  mul1: lane l's eight steps are outputs l / 4 (steps 0..3) and
 // l / 4 + 8 (steps 4..7) against inputs 2 (l % 4) + {0, 1, 8, 9}, the fragment's rows g, g + 8 and columns 2 t,
 // 2 t + 1, 2 t + 8, 2 t + 9.  A weight is the mul1 codebook's fp16 value, two to an hfma2.  PAIR1: lane l's pairs
@@ -121,8 +135,13 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
     const size_t xrow = (row0 + min(eb, nc - 1)) * (size_t) n_in;
     const uint2* __restrict__ xh = (const uint2*) ((NARROW && gid >= 4 ? x.lo : x.hi) + xrow) + tig;
     const uint2* __restrict__ xl = (const uint2*) (x.lo + xrow) + tig;
-    const float* __restrict__ inv0 = x.inv + (row0 + min(ec0, nc - 1)) * (size_t) nb;
-    const float* __restrict__ inv1 = x.inv + (row0 + min(ec1, nc - 1)) * (size_t) nb;
+    // the entry's inverse scales for register j of d: its C column's entry (NARROW: columns 4..7 are entries 0..3 again)
+    const float* __restrict__ inv[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int e = !kRowsNativeC ? (j & 1 ? ec1 : ec0) : (2 * j + (lane >> 4)) & (NARROW ? 3 : 7);
+        inv[j] = x.inv + (row0 + min(e, nc - 1)) * (size_t) nb;
+    }
     float rh[4] = {0.f, 0.f, 0.f, 0.f}, rl[4] = {0.f, 0.f, 0.f, 0.f};
     if constexpr (N > 0) {
         float* p_rl = &part[0][0];
@@ -159,8 +178,8 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
                         for (int j = 0; j < LW::NW; ++j) w0[j] = cur[lw.idx[j]];
                         lw.states(w0, st);
                         tile_frag<K2, N>(st, a);
-                        mma16816(dh, a, h[i].x, h[i].y);
-                        if constexpr (!NARROW) mma16816(dl, a, l[i].x, l[i].y);
+                        rows_mma(dh, a, h[i].x, h[i].y);
+                        if constexpr (!NARROW) rows_mma(dl, a, l[i].x, l[i].y);
                     }
                     __syncwarp();
                 };
@@ -171,15 +190,29 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
 #pragma unroll 1
                     for (int half = 0; half < 2; ++half) do_half(half);
                 }
-                const float s0 = __ldg(inv0 + b), s1 = __ldg(inv1 + b);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const float sc = j & 1 ? s1 : s0;
+                    const float sc = __ldg(inv[j] + b);
                     rh[j] = fmaf(dh[j], sc, rh[j]);
                     if constexpr (!NARROW) p_rl[j * 32 + lane] = fmaf(dl[j], sc, p_rl[j * 32 + lane]);
                 }
             }
         }
+#if defined(__HIP_PLATFORM_AMD__) && defined(__GFX11__)
+        // every lane holds one output of columns 2 j + (lane >> 4); NARROW: registers 2, 3 are the lo parts of 0, 1
+        float lo[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) lo[j] = NARROW ? rh[(j + 2) & 3] : (b0 < b1 ? p_rl[j * 32 + lane] : 0.f);
+        if constexpr (!NARROW) __syncwarp();
+        {
+            const int m = lane & 15, odd = lane >> 4;
+#pragma unroll
+            for (int j = 0; j < (NARROW ? 2 : 4); ++j) {
+                const int e = 2 * j + odd;
+                if (e < nc) part[e][m] = rh[j] + lo[j];
+            }
+        }
+#else
         float run[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -190,13 +223,16 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
         if (NARROW && tig >= 2) return;
         if (ec0 < nc) { part[ec0][gid] = run[0]; part[ec0][gid + 8] = run[2]; }
         if (ec1 < nc) { part[ec1][gid] = run[1]; part[ec1][gid + 8] = run[3]; }
+#endif
     } else {
         (void) wsmem;
         (void) preloaded;
 #pragma unroll 1
         for (int b = b0; b < b1; ++b) {
             const uint32_t* __restrict__ tb = tiles + (size_t) (8 * b) * tile_stride<K2, N>();
-            const float s0 = __ldg(inv0 + b), s1 = __ldg(inv1 + b);
+            float sc[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) sc[j] = __ldg(inv[j] + b);
             float dh[4] = {0.f, 0.f, 0.f, 0.f}, dl[4] = {0.f, 0.f, 0.f, 0.f};
             uint32_t w[8][LW::NW];
             uint2 h[8], l[8];
@@ -214,15 +250,25 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
                 uint32_t st[8], a[4];
                 lw.states(w[i], st);
                 tile_frag<K2, N>(st, a);
-                mma16816(dh, a, h[i].x, h[i].y);
-                if constexpr (!NARROW) mma16816(dl, a, l[i].x, l[i].y);
+                rows_mma(dh, a, h[i].x, h[i].y);
+                if constexpr (!NARROW) rows_mma(dl, a, l[i].x, l[i].y);
             }
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                rh[j] = fmaf(dh[j], j & 1 ? s1 : s0, rh[j]);
-                if constexpr (!NARROW) rl[j] = fmaf(dl[j], j & 1 ? s1 : s0, rl[j]);
+                rh[j] = fmaf(dh[j], sc[j], rh[j]);
+                if constexpr (!NARROW) rl[j] = fmaf(dl[j], sc[j], rl[j]);
             }
         }
+#if defined(__HIP_PLATFORM_AMD__) && defined(__GFX11__)
+        {   // every lane holds one output of columns 2 j + (lane >> 4); NARROW: registers 2, 3 are the lo parts of 0, 1
+            const int m = lane & 15, odd = lane >> 4;
+#pragma unroll
+            for (int j = 0; j < (NARROW ? 2 : 4); ++j) {
+                const int e = 2 * j + odd;
+                if (e < nc) part[e][m] = rh[j] + (NARROW ? rh[j + 2] : rl[j]);
+            }
+        }
+#else
         float run[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j)   // NARROW: columns 4..7 (lanes with tig 2, 3) are the lo parts of columns 0..3
@@ -230,6 +276,7 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
         if (NARROW && tig >= 2) return;
         if (ec0 < nc) { part[ec0][gid] = run[0]; part[ec0][gid + 8] = run[2]; }
         if (ec1 < nc) { part[ec1][gid] = run[1]; part[ec1][gid + 8] = run[3]; }
+#endif
     }
 }
 
