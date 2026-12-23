@@ -85,5 +85,34 @@ class SourceModelReadTest(unittest.TestCase):
         self.assertIn("m-00002-of-00002.gguf", str(e.exception))
 
 
+class QuantizedToBf16Test(unittest.TestCase):
+    def test_chunks_give_the_whole_tensors_bytes(self):
+        import numpy as np
+
+        import ggufq
+        import model_sections as S
+
+        rng = np.random.default_rng(1)
+        keep = S.BF16_CHUNK_VALUES
+        self.addCleanup(setattr, S, "BF16_CHUNK_VALUES", keep)
+        for name in ("Q3_K", "Q8_0", "IQ2_S"):
+            block, block_bytes = ggufq.GGML_QUANT_SIZES[ggufq.GGMLQuantizationType[name]]
+            raw = rng.integers(0, 256, size=(64, block_bytes), dtype=np.uint8)
+            # finite block scales: every 16-bit half float of the scale fields set to 0.5
+            half = np.frombuffer(np.float16(0.5).tobytes(), dtype=np.uint8)
+            if name == "Q8_0":
+                raw[:, :2] = half
+            elif name == "Q3_K":
+                raw[:, -2:] = half
+            elif name == "IQ2_S":
+                raw[:, :2] = half
+            whole = S.bf16_bytes(raw, name)
+            S.BF16_CHUNK_VALUES = block * 5
+            data, _, worst = S.quantized_to_bf16(raw, name)
+            S.BF16_CHUNK_VALUES = keep
+            self.assertEqual(bytes(data), whole, name)
+            self.assertTrue(np.isfinite(worst), name)
+
+
 if __name__ == "__main__":
     unittest.main()

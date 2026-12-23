@@ -380,6 +380,11 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
                 bad(f"{name}: the dense index has kind {k} of {ln} bytes, the source {t.type_name} of {nb}")
         elif loc[0] in ("experts", "mtp/experts", "external-expert"):
             pass
+        elif arch.forms_in_gguf and loc[0] == "gguf" and name in converted:
+            e = loc[3]
+            if e["type"] != converted[name].get("dst_type") or e["bytes"] != t.elements * 2 \
+                    or [int(x) for x in e["shape"]] != [int(x) for x in t.shape] or loc[1] % TENSOR_ALIGN:
+                bad(f"{name}: meta.tensors entry {e} disagrees with {converted[name]}")
         else:
             e = loc[3]
             if e["bytes"] != nb or e["type_id"] != t.type_id or [int(x) for x in e["shape"]] != [int(x) for x in t.shape]:
@@ -439,11 +444,13 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
         t = src.where[name][1]
         converted_locs = []
         for loc in where_copied[name]:
-            if loc[0] in ("dense", "mtp/dense") and name in converted:
+            if name in converted and (loc[0] in ("dense", "mtp/dense") or (arch.forms_in_gguf and loc[0] == "gguf")):
                 q, sec_off, sec_size = m.at(loc[0])
                 if loc[1] < 0 or loc[2] < 0 or loc[1] + loc[2] > sec_size:
                     return name, False
-                converted_locs.append((q, sec_off + loc[1], loc[2], loc[3]))
+                # a dense index row's kind, or the kind of the type a `gguf` entry records
+                kind_at = S.KIND.get(converted[name].get("dst_type")) if loc[0] == "gguf" else loc[3]
+                converted_locs.append((q, sec_off + loc[1], loc[2], kind_at))
             elif not pack_range_equal(rng, loc):
                 return name, False
         if converted_locs:

@@ -29,6 +29,8 @@ class Arch:
         """Bytes of a tensor that gets a section of its own (default: the GGUF block geometry)."""
         return tensor.expected_bytes()
 
+    # the engine reads every tensor from `gguf`: a converted one replaces the source's bytes there, no dense pool
+    forms_in_gguf = False
     # drafter, hc8 and vision sections
     side_sections = True
     # only the vision projector section (vision/mmproj), written when --mmproj is given
@@ -81,6 +83,55 @@ class Arch:
         info) rows, for a value only the weights hold."""
 
 
+def drop_nextn(model, kv, arch_name):
+    """Some llama.cpp Qwen4 GGUFs (Unsloth's, bartowski's) store the next-n draft layer as the last `nextn_predict_layers`
+    blocks (block_count 41 for Qwen4-35B-A3B, `blk.40.nextn.*` beside an ordinary block's tensors). The engine reads no
+    drafter from a qwen4exp GGUF's blocks: kept, the layer would become one more main layer. So its tensors leave the source,
+    and the metadata reads as the GGUF without them (llama.cpp's own split of the same model: block_count 40, no
+    nextn_predict_layers, the per-layer arrays one entry shorter); the drafter comes from --sections-from or there is none.
+    Returns the metadata as the rest of the conversion reads it."""
+    k, n = int(kv.get(f"{arch_name}.nextn_predict_layers", 0) or 0), int(kv.get(f"{arch_name}.block_count", 0) or 0)
+    from model_sections import ConvertError
+    markers = {int(m[1]) for name in model.where if (m := re.match(r"blk\.(\d+)\.nextn\.", name))}
+    for block in sorted(markers):
+        if not n - k <= block < n:
+            raise ConvertError(f"blk.{block} has next-n tensors outside the {k} declared draft blocks of {n}")
+    if k <= 0:
+        return kv
+    if k >= n:
+        raise ConvertError(f"{arch_name}.nextn_predict_layers {k} leaves no main layer of block_count {n}")
+    drop = set(range(n - k, n))
+    layer = lambda name: int(m.group(1)) if (m := re.match(r"blk\.(\d+)\.", name)) else None
+    for L in sorted(drop):
+        if L not in markers:
+            raise ConvertError(f"blk.{L} is a next-n layer by qwen4exp.nextn_predict_layers but has no blk.{L}.nextn.* tensors")
+    gone = [name for name in model.where if layer(name) in drop]
+    for name in gone:
+        del model.where[name]
+
+    def trimmed(md):
+        out = {}
+        for key, v in md.items():
+            if key == f"{arch_name}.nextn_predict_layers":
+                continue
+            if key == f"{arch_name}.block_count":
+                v = n - k
+            # PLE arrays index heads, n-gram positions or selected layers, never the block table.
+            elif (key.startswith(arch_name + ".") and not key.startswith(arch_name + ".ple.")
+                  and isinstance(v, list) and len(v) == n):
+                v = v[:n - k]
+            out[key] = v
+        return out
+    # the shards' own metadata, which the tensor table and the pack's gguf_kv are read from
+    for g in getattr(model, "files", ()):
+        new = trimmed(g.metadata)
+        g.metadata.clear()
+        g.metadata.update(new)
+    print(f"note: blocks {', '.join(f'blk.{L}' for L in sorted(drop))} are the GGUF's next-n draft layer ({len(gone)} tensors): "
+          f"left out; the pack has {n - k} layers and takes its drafter from --sections-from, if given", flush=True)
+    return trimmed(kv)
+
+
 REGISTRY: dict[str, Arch] = {}
 
 
@@ -91,5 +142,5 @@ def register(arch: Arch, *names: str) -> None:
 
 def for_architecture(name) -> Arch:
     """The rules for `general.architecture`; an architecture without its own entry is converted as Flash-Next."""
-    from . import qwen4exp, deepseek41, hy4flash, glm5next, museglimmer  # noqa: F401  (register themselves)
+    from . import qwen4exp, qwen35, deepseek41, hy4flash, glm5next, museglimmer  # noqa: F401  (register themselves)
     return REGISTRY.get(name) or REGISTRY["qwen4exp"]

@@ -198,7 +198,7 @@ import model_sections as S  # noqa: E402
 from model_sections import fnv1a64  # noqa: E402
 import qwen4moe_spec as Q4  # noqa: E402
 import tiktoken_tokenizer as TT  # noqa: E402
-from model_file import TENSOR_ALIGN, ModelFile, ModelWriter  # noqa: E402
+from model_file import TENSOR_ALIGN, ModelFile, ModelWriter, Stream  # noqa: E402
 from convert_job import (DryWriter, Job, MTP_LAYER_SECTIONS, die, fingerprint, mtp_lost_matrices,  # noqa: E402
                          mtp_lost_note, source_record)
 from convert_splice import (add_dense_i8, add_dspark, check_dspark, dspark_record, splice_dense_i8,  # noqa: E402
@@ -356,9 +356,20 @@ def convert(a) -> None:
             experts = S.Experts(model, [l for l in range(min(mtp_ids)) if f"blk.{l}.ffn_gate_exps.weight" in model.where])
             mtp_gguf = (S.Dense(model, a.compat_bf16, arch, only=in_mtp), S.Experts(model, mtp_ids))
         else:
-            dense = S.Dense(model, a.compat_bf16, arch)
+            dense = None if arch.forms_in_gguf else S.Dense(model, a.compat_bf16, arch)
             # a dense model (no routed experts, qwen4exp's n_expert 0) has no experts section
             experts = S.Experts(model) if any(n.endswith("_exps.weight") for n in model.where) else None
+        # forms_in_gguf: what each tensor the engine reads in another type becomes, checked before anything is written
+        reform = {}
+        if arch.forms_in_gguf:
+            for n, _, _, _, t in tensors:
+                form = arch.form_of(n)
+                if form is None or form == t.type_name:
+                    continue
+                if form != "BF16" or not a.compat_bf16:
+                    raise S.ConvertError(f"{n} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
+                reform[n] = t
+        records = [] if dense is None else dense.records
         if thin and (experts is None or mtp_gguf is not None):
             raise S.ConvertError("--thin needs a GGUF with routed experts and no draft layer of its own to convert")
         mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else None
@@ -400,8 +411,9 @@ def convert(a) -> None:
             if draft_dir:
                 import checkpoint_deepseek41 as D
                 draft_sources = D.write_dspark(job, dspark, kv, a.name, a.workers, source_record)
-            job.chunks("dense", dense.chunks())
-            job.bytes("dense.index", dense.index_text())
+            if dense is not None:
+                job.chunks("dense", dense.chunks())
+                job.bytes("dense.index", dense.index_text())
             if experts is not None:
                 if not thin:
                     job.chunks("experts", experts.chunks(), experts.total)
@@ -413,7 +425,14 @@ def convert(a) -> None:
                 shard_of = {os.fspath(p): i for i, p in enumerate(model.paths)}
             else:
                 t = time.time()
-                offs = w.add_parts("gguf", [(src, off, size) for _, src, off, size, _ in tensors], TENSOR_ALIGN)
+                def reformed(n, t):
+                    got = S.convert_tensor(n, t.type_name, model.bytes(n), a.compat_bf16, arch)
+                    if isinstance(got, str):
+                        raise S.ConvertError(got)
+                    records.append({"name": n, **got[3]})
+                    yield got[1]
+                offs = w.add_parts("gguf", [Stream(t.elements * 2, reformed(n, t)) if n in reform else (src, off, size)
+                                            for n, src, off, size, t in tensors], TENSOR_ALIGN)
                 job._report("gguf", w.entries[-1][2], time.time() - t)
                 tensor_offsets = dict(zip((x[0] for x in tensors), offs))
             own_entries = {}
@@ -524,8 +543,11 @@ def convert(a) -> None:
                 "tensors": {**{n: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
                                    "bytes": nb, "offset": tensor_offsets[n],
                                    **({"shard": shard_of[os.fspath(src)]} if thin else {})}
-                               for n, src, _, nb, t in tensors}, **own_entries},
-                "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records},
+                               for n, src, _, nb, t in tensors},
+                            **{n: {"type": "BF16", "type_id": S.BF16_TYPE_ID, "shape": [int(d) for d in t.shape],
+                                   "bytes": t.elements * 2, "offset": tensor_offsets[n]} for n, t in reform.items()},
+                            **own_entries},
+                "conversions": {"compat_bf16": a.compat_bf16, "tensors": records},
                 "license": arch.license(kv),
                 **arch.meta_extra(kv, {n: t for n, _, _, _, t in tensors}, own),
                 "mtp": base_meta.get("mtp") if base is not None else None if mtp is None else {"source_sha256": mtp.source_sha256(),

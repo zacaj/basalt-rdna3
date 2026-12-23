@@ -29,6 +29,7 @@ import ggufq  # noqa: E402
 from arch import REGISTRY, for_architecture  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
 from model_file import ModelWriter  # noqa: E402
+BF16_TYPE_ID = int(ggufq.GGMLQuantizationType.BF16)
 from quant_codecs import (IQ4_NL_TABLE, Q6K_BLOCK, Q6K_BYTES, _FP8_E4M3_TABLE, _IQ4_NL_LANES,  # noqa: F401
                          _IQ4_NL_MID, _bf16_to_f32, fp8_e4m3_table, iq4_nl, q2_0, q6_k, q8_0)
 
@@ -255,6 +256,32 @@ def bf16_bytes(raw: np.ndarray, type_name: str) -> bytes:
     return ggufq.quantize(values, ggufq.GGMLQuantizationType.BF16).tobytes()
 
 
+# values dequantized at once by quantized_to_bf16: its temporaries are many times the values' own size, and a token
+# embedding is over a billion of them
+BF16_CHUNK_VALUES = 1 << 22
+
+
+def quantized_to_bf16(raw: np.ndarray, type_name: str) -> tuple[bytearray, bool, float]:
+    """(bf16_bytes of a quantized tensor, whether every value is kept exactly, the largest error), a run of blocks at a
+    time."""
+    block, block_bytes = ggufq.GGML_QUANT_SIZES[ggufq.GGMLQuantizationType[type_name]]
+    flat = raw.reshape(-1).view(np.uint8)
+    step = max(1, BF16_CHUNK_VALUES // block) * block_bytes
+    data = bytearray(flat.size // block_bytes * block * 2)
+    out = np.frombuffer(data, dtype="<u2")
+    at, exact, worst = 0, True, 0.0
+    for start in range(0, flat.size, step):
+        part = flat[start:start + step]
+        values = _dequantize(part, type_name)
+        half = np.frombuffer(bf16_bytes(part, type_name), dtype="<u2")
+        out[at:at + half.size] = half
+        got = (half.astype(np.uint32) << 16).view(np.float32)
+        exact = exact and bool(np.array_equal(got, values))
+        worst = max(worst, float(np.max(np.abs(got.astype(np.float64) - values))))
+        at += half.size
+    return data, exact, worst
+
+
 def f16_values(values: np.ndarray, name: str) -> np.ndarray:
     """values -> F16, nearest-even; refuses a value that is not finite or overflows F16."""
     if not np.isfinite(values).all():
@@ -272,6 +299,11 @@ def convert_tensor(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool
     form = arch.form_of(name)
     if form is None or form == type_name:
         return KIND[type_name], raw.tobytes(), raw.nbytes, None
+    if form == "BF16" and type_name not in FLOAT and compat_bf16:
+        data, exact, worst = quantized_to_bf16(raw, type_name)
+        return "4", data, len(data), {"src_type": type_name, "dst_type": form,
+                                      "method": "dequantize->bf16 round-to-nearest-even (--compat-bf16)",
+                                      "exact": exact, "max_abs_err": worst}
     values = _dequantize(raw, type_name)
     rec = {"src_type": type_name, "dst_type": form}
     if form == "BF16":
