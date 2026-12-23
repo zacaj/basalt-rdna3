@@ -45,7 +45,11 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
     };
 
     const int k = sampled_k(p.top_k, n_vocab);
+#if defined(__HIP_PLATFORM_AMD__)
+    if (k > kSelMax) BASALT_HIP_BODY_UNPORTED();   // a longer list is the wide path's; a trap hangs gfx1100, the marker faults cleanly
+#else
     if (k > kSelMax) __trap();   // a longer list is the wide path's (sample_tokens_impl)
+#endif
     __shared__ int sel_ids[kSelMax];
     __shared__ float sel_logit[kSelMax];
     __shared__ double ex[kSelMax];

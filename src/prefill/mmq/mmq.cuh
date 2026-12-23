@@ -659,7 +659,11 @@ static __global__ void mul_mat_q(
 
     // Skip unused template specializations for faster compilation:
     if (ggml_cuda_mmq_get_config(type, J, fallback).type == GGML_TYPE_COUNT) {
+#if defined(__HIP_PLATFORM_AMD__)
+        BASALT_HIP_BODY_UNPORTED();   // a trap hangs gfx1100, the marker faults cleanly
+#else
         __trap();
+#endif
         return;
     }
 

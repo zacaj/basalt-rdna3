@@ -5,6 +5,7 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 ## Misc
 
 - [x] move finished items to a DONE.md to keep this file cleaner (or move them to the bottom if that's easier to read?)
+- [x] [trap] audit of the trap sites (2026-12-23): 291 lines (262 `BASALT_HIP_BODY_UNPORTED()`, 28 raw `__trap()`/`__builtin_trap()`).  Raw ones are in branches HIP never compiles, except `sampler_split.cuh` (k > kSelMax) and `mmq.cuh` (unused specialization): both now use the marker on HIP.  Binary scan (`.hip_fatbin`, vgpr 0): 14 empty kernels left of 4345, all benign (`verify_attn` is `G == 8`-gated on the host, `dense_tc_l2_kernel` is a prefetch hint, `probe_kernel`) except `gdn_gating_proj_kernel` (thread-block cluster, silently empty): its host launchers now exit with a message on AMD and the kernel has the marker.  `__CUDA_ARCH__` guards without an `#else` are helpers whose callers already fail to compile or are intentional no-ops (`pdl_*`, `cp_async_*`).  Not traced: each marker's host-side gate (262 sites).
 
 ## Prefill
 

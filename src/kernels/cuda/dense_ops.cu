@@ -144,6 +144,10 @@ void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N
 void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {
     if (T <= 0) return;
+#if defined(__HIP_PLATFORM_AMD__)
+    basalt::log::error("basalt", "gdn_gating_proj: needs thread-block clusters, not ported to AMD (no gfx11 equivalent)");
+    std::exit(1);
+#endif
     if ((HV != 48 && HV != 32) || K % (32 * GP_AHEAD * GP_S) != 0) {
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);
@@ -156,6 +160,10 @@ void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, cons
 void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {
     if (T <= 0) return;
+#if defined(__HIP_PLATFORM_AMD__)
+    basalt::log::error("basalt", "gdn_gating_proj: needs thread-block clusters, not ported to AMD (no gfx11 equivalent)");
+    std::exit(1);
+#endif
     if ((HV != 48 && HV != 32) || K % (32 * GP_AHEAD * GP_S) != 0) {
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);
