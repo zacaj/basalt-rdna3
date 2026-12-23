@@ -33,10 +33,14 @@ __global__ void pair_layout(const uint8_t* __restrict__ src, uint8_t* __restrict
 }
 
 __device__ __forceinline__ unsigned conditional_word(const unsigned* p, unsigned mask) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return mask ? __builtin_nontemporal_load(p) : 0u;   // (PTX ld.global.cg: no gfx11 form; a plain predicated load)
+#else
     unsigned value = 0;
     asm("{ .reg .pred active; setp.ne.b32 active,%1,0; @active ld.global.cg.b32 %0,[%2]; }"
         : "+r"(value) : "r"(mask), "l"(p));
     return value;
+#endif
 }
 
 __device__ __forceinline__ unsigned all_columns(unsigned word) {

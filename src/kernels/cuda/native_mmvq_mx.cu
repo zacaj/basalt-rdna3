@@ -565,6 +565,12 @@ __global__ void __launch_bounds__(512) mx_mmvq_rows_kernel(const uint8_t* __rest
                                               x_col_words, 0, row0, 0, (int) threadIdx.x, s_part, list + (int64_t) c * cap);
 }
 
+// the integrated-GPU cp.async schedules run only where cp.async exists (their gfx11 bodies are empty)
+#if defined(__HIP_PLATFORM_AMD__)
+constexpr bool kCpAsyncOk = false;
+#else
+constexpr bool kCpAsyncOk = true;
+#endif
 template <int TY>
 void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ld_y, int ncols, void* stream) {
     if (n_in <= 0 || n_in % (TY == 46 ? 128 : 32) != 0)
@@ -587,7 +593,7 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
     const auto s = static_cast<cudaStream_t>(stream);
     if constexpr (TY == 46) {
         const MxDeviceInfo dev = device_info(s);
-        if (dev.integrated && (n_in % 512 == 0) && (reinterpret_cast<uintptr_t>(w) & 15) == 0) {
+        if (kCpAsyncOk && dev.integrated && (n_in % 512 == 0) && (reinterpret_cast<uintptr_t>(w) & 15) == 0) {
             if (ct == 1) {
                 const dim3 grid8((unsigned) (n_out / 8), (unsigned) y_tiles);
                 launch_pdl(mx_mmvq_cpasync_kernel<1, 16, 3, 8>, grid8, dim3(512), 0, s, w, x, y, n_in, (int64_t) ld_y,
@@ -847,6 +853,12 @@ void native_mxfp8_paired_mmvq(const uint8_t* w, const void* xq, float* y, int n_
 
 bool native_mxfp8_full32(const uint8_t* w, const void* xq, float* y, int K, int rows, bool paired,
                          void* scratch, size_t bytes, void* stream) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // the 32-column product's kernels (cp.async + mma.sync schedules) have no gfx11 body (they build empty): decline, and the
+    // caller's plain native_mxfp8_mmvq runs
+    (void) w, (void) xq, (void) y, (void) K, (void) rows, (void) paired, (void) scratch, (void) bytes, (void) stream;
+    return false;
+#endif
     if (!w || !xq || !scratch || !y || (rows % 16) != 0 || K <= 0 || bytes < (size_t) K * 36 ||
         (reinterpret_cast<uintptr_t>(scratch) & 127u) || (reinterpret_cast<uintptr_t>(w) & 7u) ||
         (reinterpret_cast<uintptr_t>(xq) & 3u) || (reinterpret_cast<uintptr_t>(y) & 3u))
@@ -919,7 +931,7 @@ void native_mxfp8_mmvq_relu2_q8_1(const void* weights, const void* x_q8_1, void*
     auto* q = static_cast<uint8_t*>(q_out);
     const auto s = static_cast<cudaStream_t>(stream);
     const MxDeviceInfo dev = device_info(s);
-    if (dev.integrated && (n_in % 512 == 0) && (reinterpret_cast<uintptr_t>(w) & 15) == 0) {
+    if (kCpAsyncOk && dev.integrated && (n_in % 512 == 0) && (reinterpret_cast<uintptr_t>(w) & 15) == 0) {
         if (ncols <= 8)
             launch_pdl(mx_mmvq_cpasync_relu2_q8_1_kernel<1, 8, 3>, dim3((unsigned) (n_out / 32)), dim3(256), 0, s, w,
                        x, q, n_in, n_out, ncols, cap);

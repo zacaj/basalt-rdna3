@@ -1,7 +1,7 @@
 """A thin mistral5 pack from a NemoChonk GGUF (arch `nemochonk`): the pack names the GGUF's quantized tensors and the engine reads
 them where they lie; only what has to be computed is stored in the pack.
 
-    python3 tools/convert/convert.py --gguf NemoChonk-...gguf --thin --no-vision --out THIN.basalt [--name NAME] [--external-path abs|relative]
+    python3 tools/convert/convert.py --gguf NemoChonk-...gguf --thin --no-vision --out THIN.basalt [--name NAME] [--external-path relative|abs]
     python3 tools/convert/convert.py --verify THIN.basalt --gguf NemoChonk-...gguf
 
 Format (`meta.external.format` 2; Qwen4's thin packs are format 1 and unchanged). The pack has `tokenizer/*`, `experts.layout`, a
@@ -380,8 +380,7 @@ def layout_text(plan: Plan) -> bytes:
 def shard_entry(src: Source, out: pathlib.Path, relative: bool) -> dict:
     with open(src.path, "rb") as f:
         head = f.read(src.g.data_start)
-    given = os.path.relpath(os.path.abspath(src.path), os.path.abspath(out.parent)) if relative else os.path.abspath(src.path)
-    return {"path": given, "bytes": src.path.stat().st_size, "header_bytes": src.g.data_start, "header_fnv1a64": S.fnv1a64(head)}
+    return {"path": S.shard_path(src.path, out, relative), "bytes": src.path.stat().st_size, "header_bytes": src.g.data_start, "header_fnv1a64": S.fnv1a64(head)}
 
 
 def external_meta(plan: Plan, out: pathlib.Path, relative: bool) -> dict:

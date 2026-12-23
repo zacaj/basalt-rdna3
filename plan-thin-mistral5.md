@@ -70,7 +70,7 @@ Stop and report after each.
 - Mistral 5 keeps every routed expert in page-locked RAM: about 34 GiB for this GGUF, minus what fits on the card.
 - `C:` had 42 GB free on 2026-12-19: not enough for the GGUFs (about 45 GB) or the official pack. Pick another drive.
 - Phase 0 done 2026-12-20: Qwen4 UD-IQ3_XXS thin pack built (needs `--compat-bf16`, use `.venv/Scripts/python.exe`), `--verify` OK, serves and answers (pp 158 t/s, tg ~100 t/s on the 5060 Ti, short prompt).
-- GGUFs are on the desktop in `/var/mnt/3TB-D/models/`; copy them over. A thin pack stores their absolute paths.
+- GGUFs are on the desktop in `/var/mnt/3TB-D/models/`; copy them over. A thin pack names them relative to itself by default, so keep them beside it.
 
 ## Out of scope
 

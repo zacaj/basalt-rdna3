@@ -143,7 +143,7 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
         const int n_ids = __ldg(a.steps + (size_t) row * kStepCount + kStepWidth);
         // the query heads as the B operand (dimensions x heads), fp16
         uint32_t qf[HD / 16][2];
-        constexpr bool NATIVE = kVNative && !FP4;
+        constexpr bool NATIVE = kVNative;
         if constexpr (!NATIVE) {
             const float* q = a.q + ((size_t) row * (a.n_kv_heads * G) + kvh * G + gid) * HD + 2 * lid;
 #pragma unroll
@@ -602,8 +602,7 @@ struct VSmem4Direct {
 };
 
 __device__ __forceinline__ void cp_async16_ca_zfill(void* dst, const void* src, bool valid) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
-                 :: "r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src), "r"(valid ? 16 : 0));
+    ::basalt::kernels::cp_async<16, false>((unsigned) __cvta_generic_to_shared(dst), src, valid ? 16 : 0);
 }
 __device__ __forceinline__ unsigned hmul2_u32_d(uint32_t a, __half2 b) {
     const __half2 r = __hmul2(*reinterpret_cast<const __half2*>(&a), b);

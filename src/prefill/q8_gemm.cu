@@ -335,9 +335,13 @@ static_assert(P_SMEM <= 99 * 1024, "the ring fits one SM's shared memory");
 constexpr int kMmaBias = 0x4B400000;   // 1.5 * 2^23 as a float's bits
 
 __device__ __forceinline__ unsigned sreg_tid() {
+#if defined(__HIP_PLATFORM_AMD__)
+    return threadIdx.x;
+#else
     unsigned v;
     asm volatile("mov.u32 %0, %%tid.x;" : "=r"(v));
     return v;
+#endif
 }
 
 // the TMA 64-byte swizzle of a [rows][64] tile
@@ -965,10 +969,10 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         basalt::log::error("basalt", "prefill q8: %d segments of %lld columns", nseg, (long long) w_cols);
         std::exit(1);
     }
-#if !defined(__HIP_PLATFORM_AMD__)   // the Blackwell kernels' shared-memory opt-in
-    static std::atomic<bool> configured[64];
     int dev = 0;
     cudaGetDevice(&dev);
+#if !defined(__HIP_PLATFORM_AMD__)   // the Blackwell kernels' shared-memory opt-in
+    static std::atomic<bool> configured[64];
     if (dev >= 0 && dev < 64 && !configured[dev].load(std::memory_order_acquire)) {
         cudaFuncSetAttribute(gemm_64x64_ws_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<64, 64>());
         cudaFuncSetAttribute(gemm_persist_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, P_SMEM);

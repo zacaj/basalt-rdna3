@@ -204,6 +204,10 @@ class ThinExternalTest(unittest.TestCase):
             self.assertTrue(all(r[3] == 8 and r[2] == tensors[0].expected_bytes() for r in row))
             rel = convert.thin_external(model, experts, d / "out.basalt", relative=True)
             self.assertEqual([x["path"] for x in rel["shards"]], ["m-00001.gguf", "m-00002.gguf"])
+            # a folder reached through a symlink still gives the plain relative name
+            (d / "link").symlink_to(d, target_is_directory=True)
+            rel = convert.thin_external(model, experts, d / "link" / "out.basalt", relative=True)
+            self.assertEqual([x["path"] for x in rel["shards"]], ["m-00001.gguf", "m-00002.gguf"])
 
     def test_fnv1a64_matches_the_engines(self):
         # the same vectors as tests/core/model_file_test.cpp

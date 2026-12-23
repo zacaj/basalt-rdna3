@@ -607,8 +607,7 @@ def thin_external(model: S.SourceModel, experts, out: Path, relative: bool) -> d
     for p, g in zip(model.paths, model.files):
         with open(p, "rb") as f:
             head = f.read(g.data_start)
-        given = os.path.relpath(os.path.abspath(p), os.path.abspath(out.parent)) if relative else os.path.abspath(p)
-        shards.append({"path": given, "bytes": Path(p).stat().st_size, "header_bytes": g.data_start,
+        shards.append({"path": S.shard_path(p, out, relative), "bytes": Path(p).stat().st_size, "header_bytes": g.data_start,
                        "header_fnv1a64": S.fnv1a64(head)})
     index = {os.fspath(p): i for i, p in enumerate(model.paths)}
     layers = {}

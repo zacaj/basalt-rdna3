@@ -18,7 +18,7 @@ void q4_product(const Q4Mat& m, const void* q8, float* y, int rows, cudaStream_t
 }
 }  // namespace
 
-void Session::body_q4k(int rows, int head, int64_t full_keys, float* logits, bool tree) {
+void Session::body_q4k(int rows, int head, float* logits, bool tree) {
     Shared& x = *x_;
     const int E = g_.n_embd, qd = g_.n_head * g_.hd, kd = g_.n_kv * g_.hd;
     const int32_t* tok = x.io;
@@ -69,7 +69,7 @@ void Session::body_q4k(int rows, int head, int64_t full_keys, float* logits, boo
         Attn a;
         a.q = x.qp, a.pos = pos, a.gate = yg, a.ld_gate = qd, a.sh = s, a.kv_type = m_.layer_kv_type(l);
         a.kv = p.kv;
-        a.max_keys = s.window > 0 ? s.window : full_keys;
+        a.max_keys = s.window > 0 ? s.window : std::max<int64_t>(1024, m_.context());   // (upstream sizes it so: no full_keys parameter)
         a.scratch = x.attn_scr;
         a.act = x.act;   // the gated output as bf16 rows
         a.tree = p.tree;

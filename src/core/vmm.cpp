@@ -75,9 +75,10 @@ hipMemAllocationProp device_prop(int dev) {
 
 // On ROCm, hipMemcpyPeerAsync / SDMA P2P accesses require the peer GPU to also be in hipMemSetAccess(),
 // otherwise SDMA0/gfxhub raises PERMISSION_FAULTS: 0x5 on VMM-backed buffers (e.g., TP2 ElasticArray).
-std::vector<hipMemAccessDesc> device_access_descs(int dev) {
+std::vector<hipMemAccessDesc> device_access_descs(int dev, bool read_only = false) {
+    const hipMemAccessFlags flags = read_only ? hipMemAccessFlagsProtRead : hipMemAccessFlagsProtReadWrite;
     std::vector<hipMemAccessDesc> desc;
-    desc.push_back({{hipMemLocationTypeDevice, dev}, hipMemAccessFlagsProtReadWrite});
+    desc.push_back({{hipMemLocationTypeDevice, dev}, flags});
     int count = 0;
     if (hipGetDeviceCount(&count) != hipSuccess) {
         (void) hipGetLastError();
@@ -91,7 +92,7 @@ std::vector<hipMemAccessDesc> device_access_descs(int dev) {
             continue;
         }
         if (can != 0) {
-            desc.push_back({{hipMemLocationTypeDevice, d}, hipMemAccessFlagsProtReadWrite});
+            desc.push_back({{hipMemLocationTypeDevice, d}, flags});
         }
     }
     return desc;
@@ -128,7 +129,7 @@ uint64_t granularity() {
 }
 
 uint64_t host_granularity() { return 0; }
-uint8_t* alloc_host(uint64_t /*bytes*/, uint64_t& mapped) { mapped = 0; return nullptr; }
+uint8_t* alloc_host(uint64_t /*bytes*/, uint64_t& mapped, bool /*all_devices*/) { mapped = 0; return nullptr; }
 void free_host(uint8_t* /*ptr*/, uint64_t /*mapped*/) {}
 
 uint8_t* reserve(uint64_t bytes, uint64_t align) {
@@ -252,25 +253,15 @@ unsigned long long create(uint64_t bytes, bool* out_of_memory) {
     return group_to_ull(grp);
 }
 
-bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle) {
+bool map_only(uint8_t* va, uint64_t bytes, unsigned long long handle) {
     if (handle == 0 || va == nullptr || bytes == 0) return false;
     const HandleGroup* grp = ull_to_group(handle);
     const size_t n_parts = grp->parts.size();
     if (n_parts == 0 || bytes % n_parts != 0) return false;
     const size_t piece = static_cast<size_t>(bytes / n_parts);
-    const std::vector<hipMemAccessDesc> access = device_access_descs(current_device());
     for (size_t i = 0; i < n_parts; ++i) {
-        uint8_t* const at = va + static_cast<uint64_t>(i) * piece;
-        if (hipMemMap(at, piece, 0, grp->parts[i], 0) != hipSuccess) {
+        if (hipMemMap(va + static_cast<uint64_t>(i) * piece, piece, 0, grp->parts[i], 0) != hipSuccess) {
             (void) hipGetLastError();
-            for (size_t j = 0; j < i; ++j) {
-                if (hipMemUnmap(va + static_cast<uint64_t>(j) * piece, piece) != hipSuccess) (void) hipGetLastError();
-            }
-            return false;
-        }
-        if (hipMemSetAccess(at, piece, access.data(), access.size()) != hipSuccess) {
-            (void) hipGetLastError();
-            if (hipMemUnmap(at, piece) != hipSuccess) (void) hipGetLastError();
             for (size_t j = 0; j < i; ++j) {
                 if (hipMemUnmap(va + static_cast<uint64_t>(j) * piece, piece) != hipSuccess) (void) hipGetLastError();
             }
@@ -278,6 +269,23 @@ bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle) {
         }
     }
     return true;
+}
+
+bool set_access(uint8_t* va, uint64_t bytes, bool read_only) {
+    if (va == nullptr || bytes == 0) return false;
+    const std::vector<hipMemAccessDesc> access = device_access_descs(current_device(), read_only);
+    if (hipMemSetAccess(va, static_cast<size_t>(bytes), access.data(), access.size()) != hipSuccess) {
+        (void) hipGetLastError();
+        return false;
+    }
+    return true;
+}
+
+bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle, bool read_only) {
+    if (!map_only(va, bytes, handle)) return false;
+    if (set_access(va, bytes, read_only)) return true;
+    (void) unmap_only(va, bytes);
+    return false;
 }
 
 bool unmap_only(uint8_t* va, uint64_t bytes) {

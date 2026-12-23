@@ -6,6 +6,7 @@
 #include "basalt/kernels/fp_contract.hpp"
 #include "basalt/kernels/mxfp4_scale.hpp"
 #include "basalt/kernels/packed_byte.hpp"
+#include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/log.hpp"
 
 #include <cuda_fp16.h>
@@ -84,8 +85,8 @@ __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_
 // E2M1 values doubled to signed bytes via register prmt.b32 (zero LUT/constant loads).
 __device__ __forceinline__ uint32_t mx4_four(uint32_t x) {
     uint32_t a, b;
-    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(a) : "r"(0x8281807fu), "r"(0x8b878583u), "r"(x));
-    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(b) : "r"(0x7d7e7f7fu), "r"(0x74787a7cu), "r"(x ^ 0x8888u));
+    a = ::basalt::kernels::prmt_b32(0x8281807fu, 0x8b878583u, x);
+    b = ::basalt::kernels::prmt_b32(0x7d7e7f7fu, 0x74787a7cu, x ^ 0x8888u);
     return a + b - 0x7f7f7f7fu;
 }
 __device__ __forceinline__ int2 mx4_join(uint32_t lo, uint32_t hi) {

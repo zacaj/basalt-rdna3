@@ -83,9 +83,15 @@ __device__ __forceinline__ float sq4(float4 v) { return v.x * v.x + v.y * v.y + 
 
 __device__ __forceinline__ float4 ld_cv_v4_f32(const float4* p) {
     float4 v;
-    asm volatile("ld.global.cv.v4.f32 {%0, %1, %2, %3}, [%4];"
+    
+#if defined(__HIP_PLATFORM_AMD__)
+BASALT_HIP_BODY_UNPORTED();   // two-card tensor-parallel / TMA-class primitive: no gfx11 form (--gpu-mode tensor is refused on HIP)
+#else
+asm volatile("ld.global.cv.v4.f32 {%0, %1, %2, %3}, [%4];"
                  : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
                  : "l"(p));
+#endif
+
     return v;
 }
 
@@ -280,7 +286,7 @@ __device__ __forceinline__ bool doorbell_spin_tp(const uint32_t* flag, uint32_t 
             until_abort = abort_every;
         }
         if (bk::doorbell_load_relaxed(flag) == want) {
-            cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+            bk::fence_acquire_system();
             return true;
         }
         spin_pause();

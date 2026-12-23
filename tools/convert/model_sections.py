@@ -208,6 +208,20 @@ class SourceModel:
         return p, g.data_start + t.offset, self.size_of(name, t)
 
 
+def shard_path(shard, out, relative: bool) -> str:
+    """How a thin pack at `out` names the source file `shard`: relative to the pack's folder, so the two can move
+    together, else absolute (asked for, or on another Windows drive). Only the folders are resolved: a shard that is a
+    symlink keeps its own name."""
+    shard = os.path.abspath(shard)
+    if relative:
+        real = os.path.join(os.path.realpath(os.path.dirname(shard)), os.path.basename(shard))
+        try:
+            return os.path.relpath(real, os.path.realpath(os.path.dirname(os.path.abspath(out))))
+        except ValueError:
+            pass
+    return shard
+
+
 def fnv1a64(data: bytes) -> int:
     """FNV-1a 64 as the engine computes it (core::fnv1a64) over a thin pack's source-GGUF headers.  The seed is the engine's,
     which is not the standard offset basis."""

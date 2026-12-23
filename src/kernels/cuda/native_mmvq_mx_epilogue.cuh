@@ -11,7 +11,7 @@
 
 namespace basalt::kernels::mx_epi {
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIP_PLATFORM_AMD__)
 /// The clamped ReLU^2 of x (cap * tanh(x / cap) above 0, squared; 0 at or below 0 and for NaN), quantized into the q8_1
 /// block `blk` (36 bytes: half2 (d, sum) then 32 codes) from a warp, lane l holding value l: native_quantize_q8_1's
 /// block arithmetic (amax and sum over the warp's xor tree, q8_1_finite scale) on the activation's exact IEEE bits.

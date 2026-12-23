@@ -41,13 +41,13 @@ __device__ __forceinline__ void quantize_latent(const float* lat, Q81* q8, int i
 #pragma unroll
     for (int o = 16; o; o >>= 1) {
         const float a = __shfl_xor_sync(~0u, amax, o), b = __shfl_xor_sync(~0u, sum, o);
-        asm("max.ftz.f32 %0, %1, %2;" : "=f"(amax) : "f"(amax), "f"(a));
-        asm("add.rn.ftz.f32 %0, %1, %2;" : "=f"(sum) : "f"(sum), "f"(b));
+        amax = bk::max_ieee(amax, a);
+        sum = bk::add_ftz(sum, b);
     }
     float scale, code;
-    asm("div.approx.ftz.f32 %0, %1, %2;" : "=f"(scale) : "f"(amax), "f"(127.f));
+    scale = bk::div_approx_ftz(amax, 127.f);
     const float d = bk::q8_1_finite(scale);
-    asm("div.approx.ftz.f32 %0, %1, %2;" : "=f"(code) : "f"(x), "f"(d));
+    code = bk::div_approx_ftz(x, d);
     const float q = amax == 0.f ? 0.f : roundf(code);
     q8[i / 32].qs[i % 32] = (int8_t) (q > 127.f ? 127.f : q < -127.f ? -127.f : q);
     if (i % 32 == 0) q8[i / 32].ds = bk::q8_1_ds(d, sum);

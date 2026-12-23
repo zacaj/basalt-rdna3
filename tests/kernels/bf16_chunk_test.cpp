@@ -289,7 +289,7 @@ int main() {
             uint16_t b;
             std::memcpy(&b, yn2h.data() + 2 * i, 2);
             const double v = from_bf(b);
-            const __half h = __double2half(std::min(65504., std::max(-65504., v)));
+            const __half h = __float2half((float) std::min(65504., std::max(-65504., v)));
             std::memcpy(&expected[i], &h, 2);
         }
         for (int64_t rows : {T, T - 7}) {

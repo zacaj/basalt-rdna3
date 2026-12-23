@@ -61,15 +61,16 @@ Each pack's sections, inputs and converter command are on the page for its model
 
 ```sh
 python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --thin --sections-from FULL.basalt --out THIN.basalt \
-    [--compat-bf16] [--external-path abs|relative]
+    [--compat-bf16] [--external-path relative|abs]
 ```
 
 A thin pack (qwen4exp GGUFs only) has no `gguf` and no `experts` section: the engine reads the quantized tensors from the
 source GGUF where it lies, and at load gathers the routed experts from it into RAM. The pack is a few GiB at most instead
 of the model's size. The GGUF stays usable by other engines.
 
-- **The GGUF must stay put and unchanged.** `meta.external` names each shard (absolute by default, or relative to the
-  pack) with its size and a hash of its header; a missing or different file ends the start with an error naming it. There
+- **The GGUF must stay unchanged, and in place relative to the pack.** `meta.external` names each shard (relative to the
+  pack's folder by default, so the two move together; `--external-path abs` for a GGUF that stays put while the pack
+  moves) with its size and a hash of its header; a missing or different file ends the start with an error naming it. There
   is no search.
 - **All experts are held in RAM.** `--mmap-experts`, `--resident-experts`, `--resident-cpu-experts` and
   `--resident-budget-gib` are refused: they read an `experts` section. The RAM needed is the experts' whole size.

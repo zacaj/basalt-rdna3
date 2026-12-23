@@ -49,7 +49,7 @@ __host__ __device__ constexpr size_t sp_smem_bytes(int ng, int ch) { return sp_a
 
 __device__ __forceinline__ void sp_cp_async_4(void* smem_ptr, const void* glob_ptr) {
     const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(a), "l"(glob_ptr));
+    ::basalt::kernels::cp_async<4, false>(a, glob_ptr);
 }
 
 template<int CH>

@@ -62,6 +62,23 @@ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_byte
     const unsigned short sh = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) scale_byte, __NV_E4M3).x;
     const unsigned sc2 = (unsigned) sh | ((unsigned) sh << 16);
     uint4 out;
+#if defined(__HIP_PLATFORM_AMD__)
+    // gfx11 has no cvt.e2m1: the same exact conversion in integer ops ({0, .5, 1, 1.5, 2, 3, 4, 6}, bit 3 the sign)
+    const auto nib = [](uint32_t n) -> uint32_t {
+        const uint32_t mag = n & 7u;
+        const uint32_t v = mag < 2u ? (mag ? 0x3800u : 0u) : ((((mag >> 1) + 14u) << 10) | ((mag & 1u) << 9));
+        return ((n >> 3) << 15) | v;
+    };
+    uint32_t t[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t byte = (codes >> (8 * j)) & 0xFFu;
+        const uint32_t pair = nib(byte & 15u) | (nib(byte >> 4) << 16);
+        const __half2 r = __hmul2(*reinterpret_cast<const __half2*>(&pair), *reinterpret_cast<const __half2*>(&sc2));
+        t[j] = *reinterpret_cast<const uint32_t*>(&r);
+    }
+    out.x = t[0], out.y = t[1], out.z = t[2], out.w = t[3];
+#else
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
         ".reg .b32 t0, t1, t2, t3;\n"
@@ -77,6 +94,7 @@ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_byte
         "}\n"
         : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
         : "r"(codes), "r"(sc2));
+#endif
     return out;
 }
 

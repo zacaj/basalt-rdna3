@@ -291,7 +291,7 @@ bool Mistral5Model::thin_draft_head(const std::vector<int32_t>& ids, core::LoadP
         it.device = device_;
         reads.add(it);
     }
-    dhead_[0] = {w, n, E, kTypeBF16};
+    dhead_[0] = {w, n, E, false, kTypeBF16};
     dmap_[0] = map;
     weight_bytes_ += (uint64_t) n * (uint64_t) rb;
     basalt::log::info("basalt mistral5", "draft head: %lld of %lld tokens, BF16 rows of the drafter's GGUF (%.1f MiB)", (long long) n,
@@ -542,6 +542,10 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     fd_ = platform::open_fd_utf8(path);
     if (fd_ < 0) return fail("cannot open " + path);
     const int file = reads.file_fd(fd_);
+#if defined(__HIP_PLATFORM_AMD__)
+    // the tensor pair's kernels (TMA bulk copies, mbarriers, block-scaled MMA, the two-card exchange flags) have no gfx11 form
+    if (tensor) return fail("--gpu-mode tensor is not available on the HIP build (see hip-port/TODO.md)");
+#endif
     if (tensor) return plan_tp2(req, reads, file);
     const int64_t E = g.n_embd, V = g.n_vocab;
 
@@ -889,18 +893,18 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
 }
 
 bool Mistral5Model::restore_tier(cudaStream_t st, std::string& err, int64_t boundary) {
-    core::ExpertTier* tier = tier();
+    core::ExpertTier* const t = this->tier();
     if (boundary >= 0) {
-        if (!tier->reclaim_to(boundary, err)) return false;
+        if (!t->reclaim_to(boundary, err)) return false;
     } else {
         // Only a capacity shortfall can leave the copies lent. Decode windows can still read the experts from RAM.
         bool no_room = false;
-        if (!tier->reclaim(err, true, &no_room)) {
+        if (!t->reclaim(err, true, &no_room)) {
             if (!no_room) return false;
             basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", err.c_str());
             err.clear();
         }
-        tier->grow();
+        t->grow();
     }
     if (!experts()->prompt_begin(st, err)) return false;
     if (cudaStreamSynchronize(st) == cudaSuccess) return true;

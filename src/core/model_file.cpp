@@ -675,7 +675,7 @@ bool ModelFile::register_gguf_view(std::string& err) const {
     if (const Json* ext = meta_.get("external")) {
         gguf_paths_.clear();
         const Json* fmt = ext->get("format");
-        // format 2 (mistral5): the pack holds some tensors itself (its gguf section) and names the rest in the source GGUF by parts,
+        // format 2 (the thin pack): the pack holds some tensors itself (its gguf section) and names the rest in the source GGUF by parts,
         // which the model reads; its view is the pack's own tensors
         const bool own = fmt != nullptr && fmt->type == Json::Type::Int && !fmt->neg && fmt->u64() == 2;
         if (!own) {

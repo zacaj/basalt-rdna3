@@ -96,7 +96,11 @@ template <int N> __device__ __forceinline__ void cp_async(void* smem, const void
 }
 __device__ __forceinline__ void cp_commit() { ::basalt::kernels::cp_async_commit(); }
 template <int N> __device__ __forceinline__ void cp_wait() { ::basalt::kernels::cp_async_wait<N>(); }
-#if !defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__)
+// the tensor-copy (TM) forms have no gfx11 equivalent and are never instantiated there: names for the code they guard
+__device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
+__device__ __forceinline__ void mbar_wait(unsigned long long*, unsigned) { __builtin_trap(); }
+#else
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void mbar_wait(unsigned long long* b, unsigned parity) {
     asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.try_wait.parity.shared::cta.b64 d, [%0], %1;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
@@ -504,7 +508,11 @@ __global__ void __launch_bounds__((Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW), 
             // and the last ticket acquires every preceding slice before the second barrier.
             __syncthreads();
             if (threadIdx.x == 0)
+#if defined(__HIP_PLATFORM_AMD__)
+                last = __hip_atomic_fetch_add(gtick + tile, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == ks - 1;
+#else
                 last = __nv_atomic_fetch_add(gtick + tile, 1, __NV_ATOMIC_ACQ_REL, __NV_THREAD_SCOPE_DEVICE) == ks - 1;
+#endif
             __syncthreads();
             final_block = last;
             if (final_block) {

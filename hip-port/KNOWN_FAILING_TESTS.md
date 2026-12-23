@@ -4,6 +4,25 @@ State of the C++ test targets on the HIP build (`./build.sh`, gfx1100 / 7900 XT)
 (2026-12-18).  The whole tree builds (`./build.sh` exits 0).  GPU tests need the card: run them under the lock,
 e.g. `llm sh 15 -- ctest -R <name> --timeout 300` from `build-hip/`.
 
+## After the 2026-12-23 upstream integration (501 upstream commits replayed under the fork)
+
+Full `ctest -j1` run: 398 ran, 21 failed before the fixes below.  Fixed in the integration: `mistral5_kernels_parity` + the `idx_scores` parts of `mistral5_sdsa_parity`
+(decode stage now uses `__fmul_rn`/`__fadd_rn` like upstream's rewritten wide stage: clang's HIP `-ffp-contract=fast` fused them), `model_layering` (comments).
+
+| test | status |
+|---|---|
+| `mistral5_sdsa_parity` | 6 checks: `sdsa_attend vs fp64 reference` (mc_rows 5.1e-3 vs 5e-3, fp8/int8) and the new `test_attend_stress` (fp8/int8: ~8e-2): the tensor-core attend is not ported, the bf16-MMA fallback is less precise on its extreme data (TODO) |
+| `museglimmer_kv_nvfp4_parity` | 2 old (decode NVFP4 rows alone == together) + 15 new `prompt staged == inline`: HIP's `attn_prompt` runs `attn_decode` and never writes the staging planes (`written_ok`), so the TMA staging checks cannot hold |
+| `museglimmer_glue_parity` | `rows alone kv 0 window 2048 pos 5000 rows 16` (old, 1 check) + `wrapped path` (same byte, new) |
+| `museglimmer_split_test` | `stq_decode_scratch_bytes scales with batch window rows` (old failure, unchanged) |
+| `museglimmer_{vision_pack,forward,draft,batch_draft,kv_state,attn_w4a4}` | "no Muse Glimmer pack": skipped without a pack (reported Failed) |
+| `museglimmer_stq_{dense,prompt}_parity` | abort: STQ kernels are stubs on HIP |
+| `ds41_attn_mqa_parity` | `drafter f16/f32 T4`: fused Q8_1 output != `native_quantize_q8_1` (tiny-magnitude data, max_abs 2e-7; the q8_1_fm / amax path, likely denormal handling) |
+| `prefill_native_bf16_test` | 1972 one-ulp bf16 differences (new upstream test of `Gemm::native_bf16`: Q6_K dequant -> `f16()` gemm -> narrow); the HIP f16 gemm sums differently from the test's exact-FP32 assumption |
+| `native_expert_parity --lead-peer` | 4 failures: needs two like cards (the box has the 7900 XT + an iGPU) |
+| `pdl_order_museglimmer` | needs `cuobjdump` (no HIP form) |
+| `mmvq_multi_parity`, `qsa_scores_parity`, `dec_moe_parity_kq` (timeout) | as listed before the integration |
+
 ## Known failing (investigated)
 
 | test | status | priority |

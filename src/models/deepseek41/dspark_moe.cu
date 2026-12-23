@@ -3,6 +3,7 @@
 #include "models/deepseek41/dspark_kernels.hpp"
 
 #include "basalt/kernels/mxfp4_scale.hpp"
+#include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/kernels/q8_1_fm.cuh"
 
 #include <cuda_fp16.h>
@@ -50,16 +51,16 @@ __device__ __forceinline__ float warp_sum(float v) {
 
 __device__ __forceinline__ void cp_async_ca_16(void* smem_ptr, const void* glob_ptr) {
     const unsigned smem_addr = static_cast<unsigned>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr), "l"(glob_ptr));
+    ::basalt::kernels::cp_async<16, false>(smem_addr, glob_ptr);
 }
 
 __device__ __forceinline__ void cp_async_commit() {
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
+    ::basalt::kernels::cp_async_commit();
 }
 
 template <int N>
 __device__ __forceinline__ void cp_async_wait() {
-    asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
+    ::basalt::kernels::cp_async_wait<N>();
 }
 
 void check_cuda(const char* what) {

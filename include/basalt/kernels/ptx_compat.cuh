@@ -28,6 +28,26 @@ __device__ __forceinline__ uint32_t shared_offset(const void* p) {
 __device__ __forceinline__ void* shared_ptr(uint32_t a) { return (void*) (__attribute__((address_space(3))) char*) (uintptr_t) a; }
 #endif
 
+/// PTX prmt.b32 in its default mode: selector nibble i picks byte (0..3 of a, 4..7 of b) of output byte i; a nibble's bit 3 replicates
+/// the picked byte's sign bit across the output byte (unlike __byte_perm, whose HIP form drops it).
+__device__ __forceinline__ uint32_t prmt_b32(uint32_t a, uint32_t b, uint32_t s) {
+#if defined(__HIP_PLATFORM_AMD__)
+    uint32_t r = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t n = (s >> (4 * i)) & 15u, k = n & 7u;
+        uint32_t byte = ((k < 4 ? a >> (8 * k) : b >> (8 * (k - 4)))) & 0xffu;
+        if (n & 8u) byte = (byte & 0x80u) ? 0xffu : 0u;
+        r |= byte << (8 * i);
+    }
+    return r;
+#else
+    uint32_t r;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(s));
+    return r;
+#endif
+}
+
 /// Asks for the line at `p` to be fetched into L2 (a hint; nothing waits on it).
 __device__ __forceinline__ void prefetch_l2(const void* p) {
 #if defined(__HIP_PLATFORM_AMD__)

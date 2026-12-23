@@ -20,6 +20,28 @@
 // The ldmatrix, mbarrier and TMA primitives are fp8_tma/common.cuh's.
 #include "basalt/prefill/mx8_dense.hpp"
 
+#if defined(__HIP_PLATFORM_AMD__)
+// RDNA3 has neither the TMA tiles nor the block-scaled FP8 MMA this file is built on (see TODO.md: an fp16-WMMA dense
+// product over the pack's MXFP8 blocks, the way moe_mxfp8.cu runs them). Every product reports that it does not fit, so
+// callers keep to their existing path (moe_mxfp8::run with n = 1, the decode products); the launches themselves refuse.
+#include "basalt/log.hpp"
+
+#include <cstdlib>
+
+namespace basalt::prefill::mxfp8 {
+bool dense_fits(int64_t, const DenseOut*, int) { return false; }
+bool dense_paired_shape_fits(int64_t, int64_t, const void*) { return false; }
+bool dense_paired_fits(int64_t, const DenseOut&) { return false; }
+bool dense_relu2_fits(int64_t, const void*, int64_t, const void*) { return false; }
+static void unsupported(const char* what) {
+    basalt::log::error("basalt", "mx8_dense %s: needs TMA and block-scaled FP8 MMA, which gfx11 lacks (callers must check *_fits)", what);
+    std::exit(1);
+}
+void dense(const DenseOut*, int, int64_t, const void*, int64_t, bool, void*) { unsupported("dense"); }
+void dense_paired(const DenseOut&, int64_t, const void*, int64_t, bool, void*) { unsupported("dense_paired"); }
+void dense_relu2_mxfp8(const void*, int64_t, int64_t, const void*, int64_t, float, void*, void*) { unsupported("dense_relu2_mxfp8"); }
+}  // namespace basalt::prefill::mxfp8
+#else
 #include "basalt/kernels/fp8_tma/common.cuh"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mxfp8_scale.cuh"
@@ -626,3 +648,4 @@ void dense_relu2_mxfp8(const void* w, int64_t rows, int64_t cols, const void* ac
 }
 
 }  // namespace basalt::prefill::mxfp8
+#endif  // !__HIP_PLATFORM_AMD__

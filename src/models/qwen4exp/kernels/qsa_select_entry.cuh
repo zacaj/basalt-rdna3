@@ -240,6 +240,9 @@ enum class ClusterProbe { kOk, kUnsupported, kTransientError };
 template <int CL_N>
 ClusterProbe query_active_clusters(int& out_cap) {
     out_cap = 0;
+#if defined(__HIP_PLATFORM_AMD__)
+    return ClusterProbe::kUnsupported;   // RDNA3 has no thread-block clusters: the non-cluster top-k path runs
+#else
     cudaFuncAttributes fa{};
     const auto kern = block_topk_cluster_kernel<CL_N>;
     const cudaError_t ae = cudaFuncGetAttributes(&fa, kern);
@@ -273,6 +276,7 @@ ClusterProbe query_active_clusters(int& out_cap) {
     if (max_cl <= 0) return ClusterProbe::kUnsupported;
     out_cap = max_cl > 65535 ? 65535 : max_cl;
     return ClusterProbe::kOk;
+#endif
 }
 
 // Per device (a layer split runs on several): packs state (bits 0..1: 0=uninit, 1=ok, 2=unsupported) and the

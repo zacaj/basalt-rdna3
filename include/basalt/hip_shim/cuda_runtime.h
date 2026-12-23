@@ -108,6 +108,7 @@ using cudaFunction_t = hipFunction_t;
 #define cudaDevAttrMaxSharedMemoryPerBlockOptin hipDeviceAttributeSharedMemPerBlockOptin
 #define cudaDevAttrWarpSize hipDeviceAttributeWarpSize
 #define cudaDevAttrIntegrated hipDeviceAttributeIntegrated
+#define cudaDevAttrUnifiedAddressing hipDeviceAttributeUnifiedAddressing
 #define cudaDevAttrComputeCapabilityMinor hipDeviceAttributeComputeCapabilityMinor
 #define cudaDevAttrMaxSharedMemoryPerBlock hipDeviceAttributeMaxSharedMemoryPerBlock
 #define cudaDevAttrCooperativeLaunch hipDeviceAttributeCooperativeLaunch
@@ -149,6 +150,8 @@ inline cudaError_t cudaMemcpyBatchAsync(void* const* dsts, const void* const* sr
 #define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
 #define cudaDeviceCanAccessPeer hipDeviceCanAccessPeer
 #define cudaDeviceEnablePeerAccess hipDeviceEnablePeerAccess
+#define cudaDeviceDisablePeerAccess hipDeviceDisablePeerAccess
+#define cudaDeviceGraphMemTrim hipDeviceGraphMemTrim
 #define cudaDeviceGetStreamPriorityRange hipDeviceGetStreamPriorityRange
 #define cudaDeviceSynchronize hipDeviceSynchronize
 #define cudaStreamCreate hipStreamCreate

@@ -923,6 +923,7 @@ static bool pair_heads() {
     return sms >= 48 && sms < 96;
 }
 
+#if !DM_REC_NO_CLUSTERS
 template<int NJ>
 static void launch_tree32(const DecRecArgs& a, int n_tok, dim3 grid, dim3 block, cudaStream_t s) {
     constexpr size_t smem = sizeof(RecSmem<NJ, 32>);
@@ -935,6 +936,7 @@ static void launch_tree32(const DecRecArgs& a, int n_tok, dim3 grid, dim3 block,
     }
     launch_pdl(rec_tree32_kernel<NJ>, grid, block, smem, s, a, n_tok);
 }
+#endif
 
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     if (n_tok < 1 || n_tok > kRecBlockRows || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || mapped_heads(a) < 1) {

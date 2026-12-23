@@ -5,9 +5,13 @@ namespace {
 // Skip loads of inactive groups, keeping the original lane and reduction
 // order. The zero input still contributes a zero integer product.
 __device__ __forceinline__ int sector_load(const unsigned short* p, int active) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return active ? (int) *p : 0;
+#else
     int q = 0;
     asm("{ .reg .pred take; setp.ne.b32 take, %1, 0; @take ld.global.cg.u16 %0, [%2]; }" : "+r"(q) : "r"(active), "l"(p));
     return q;
+#endif
 }
 
 __device__ __forceinline__ float sector_scale(uint8_t e) {

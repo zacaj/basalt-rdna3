@@ -254,7 +254,7 @@ void PromptPath::free_all() {
     hold_ = false;
 }
 
-int PromptPath::pass_limit() { return kPassChunks; }
+int PromptPath::pass_limit() const { return kPassChunks; }
 
 void PromptPath::use(int s) {
     const bool tail = s >= pass_cap();   // the short last chunk's
@@ -719,7 +719,7 @@ void PromptPath::experts_thin(int l, const float* lat, const int32_t* ids, int r
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
     const auto& el = m_.pack().experts[(size_t) l];
-    bk::moe_sort(ids, rows, g.n_used, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, eb_.exp, st);
+    bk::moe_sort(ids, rows, g.n_used, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, nullptr, st);
     std::vector<int32_t> bh((size_t) NE + 1), local((size_t) NE + 1);
     if (cudaMemcpyAsync(bh.data(), eb_.bounds, bh.size() * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
         cudaStreamSynchronize(st) != cudaSuccess)

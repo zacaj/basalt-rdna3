@@ -308,7 +308,11 @@ struct CmRegs {
 };
 __device__ __forceinline__ uint4 ld_cg_u4(const void* p) {
     uint4 r;
+#if defined(__HIP_PLATFORM_AMD__)
+    r = *reinterpret_cast<const uint4*>(p);
+#else
     asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];\n" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+#endif
     return r;
 }
 __device__ __forceinline__ void cm_load(CmRegs& r, const uint8_t* w_src, int64_t w_rows, int kt, int rb) {

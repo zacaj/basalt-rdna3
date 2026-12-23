@@ -418,8 +418,12 @@ __global__ void __launch_bounds__(BS, NT * PPT > 24 ? 1 : 2)
         const uintptr_t end = reinterpret_cast<uintptr_t>(w + (size_t) min(r0 + R, n_out) * N_IN);
         const uintptr_t lo = (base + 15) & ~(uintptr_t) 15;
         const uintptr_t hi_end = end & ~(uintptr_t) 15;
+#if !defined(__HIP_PLATFORM_AMD__)   // (a hint only: gfx11 has no bulk L2 prefetch)
         if (hi_end > lo)
             asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(lo), "r"((uint32_t) (hi_end - lo)) : "memory");
+#else
+        (void) lo, (void) hi_end;
+#endif
     }
     pdl_wait();
     const int k0 = blockIdx.y * NT;

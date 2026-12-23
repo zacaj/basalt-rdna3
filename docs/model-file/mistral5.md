@@ -78,7 +78,7 @@ small synthetic release and shows that a flipped byte in any section kind is ref
 ## Thin pack from a NemoChonk GGUF
 
 ```sh
-python3 tools/convert/convert.py --gguf NemoChonk-Nano-95B-A7B-....gguf [--gguf mtp-NemoChonk-....gguf] --thin --no-vision --out NemoChonk-thin.basalt [--external-path abs|relative]
+python3 tools/convert/convert.py --gguf NemoChonk-Nano-95B-A7B-....gguf [--gguf mtp-NemoChonk-....gguf] --thin --no-vision --out NemoChonk-thin.basalt [--external-path relative|abs]
 python3 tools/convert/convert.py --verify NemoChonk-thin.basalt --gguf NemoChonk-Nano-95B-A7B-....gguf [--gguf mtp-NemoChonk-....gguf]
 ```
 

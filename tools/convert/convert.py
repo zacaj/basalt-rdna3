@@ -626,8 +626,9 @@ def main():
                          "quantized tensors and experts (about 1.5 GiB instead of the model's size); the GGUF must stay where "
                          "it is, unchanged (its size and header are checked at every start). --mmap-experts and the resident "
                          "modes are refused on it")
-    ap.add_argument("--external-path", choices=("abs", "relative"), default="abs",
-                    help="with --thin: how the pack names the GGUF files: absolute paths (default) or relative to the pack")
+    ap.add_argument("--external-path", choices=("abs", "relative"), default="relative",
+                    help="with --thin: how the pack names the GGUF files: relative to the pack (default; they move "
+                         "together) or absolute paths")
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
     ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")

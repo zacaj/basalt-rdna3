@@ -5,7 +5,9 @@
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "sdsa_attend.cuh"
+#if !defined(__HIP_PLATFORM_AMD__)   // the FP8/int8 tensor-core attend (e4m3 block-scaled MMA, cp.async): no gfx11 form
 #include "sdsa_attend_tc.cuh"
+#endif
 #include "sdsa_sampled.cuh"
 #include "sdsa_topk.cuh"
 
@@ -219,13 +221,13 @@ __device__ __forceinline__ void key_tile_store(const uint32_t (&kw)[(kKeys * kKe
 }
 
 __device__ __forceinline__ void cp_async4(void* dst, const void* src, int bytes) {   // a word, or zeros when `bytes` is 0
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src), "r"(bytes));
+    ::basalt::kernels::cp_async<4, false>((unsigned) __cvta_generic_to_shared(dst), src, bytes);
 }
 __device__ __forceinline__ void cp_async16(void* dst, const void* src, int bytes) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src), "r"(bytes));
+    ::basalt::kernels::cp_async<16, true>((unsigned) __cvta_generic_to_shared(dst), src, bytes);
 }
-__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
+__device__ __forceinline__ void cp_async_commit() { ::basalt::kernels::cp_async_commit(); }
+__device__ __forceinline__ void cp_async_wait_all() { ::basalt::kernels::cp_async_wait_all(); }
 
 // Branch-free, div-free tile issue: 16 B cp.async.cg for 16 B-aligned caches (pooled), uniform 4 B cp.async otherwise.
 __device__ __forceinline__ void score_tile_issue(uint8_t (*sb)[kScoreLd], float* sks, const uint8_t* __restrict__ idx, int64_t cs,
@@ -437,11 +439,12 @@ __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const floa
         for (int j = 0; j < kDecWarpKeys / 8; ++j)
 #pragma unroll
             for (int e = 0; e < 2; ++e) {
-                float v = w * fmaxf(acc[j][2 * half + e], 0.0f);
-                v += __shfl_xor_sync(0xffffffffu, v, 4);
-                v += __shfl_xor_sync(0xffffffffu, v, 8);
+                // explicit roundings: the wide stage pins its own, and clang's HIP default (-ffp-contract=fast) would fuse these
+                float v = __fmul_rn(w, fmaxf(acc[j][2 * half + e], 0.0f));
+                v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 4));
+                v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 8));
                 const int kk = wbase + j * 8 + 2 * t + e;
-                if (h == 0 && key0 + kk < n) scores[(size_t) r * ld + key0 + kk] = v * sks[kk];
+                if (h == 0 && key0 + kk < n) scores[(size_t) r * ld + key0 + kk] = __fmul_rn(v, sks[kk]);
             }
     }
 }
@@ -650,6 +653,9 @@ __global__ void __launch_bounds__(kAttnThreads, 2) attend_rows_small_kernel(
     const int32_t n = pos[r] + 1;
     const int32_t nk = n > top_k ? top_k : n;
     constexpr bool kCanTc = (F == KvFmt::Int8)
+#if defined(__HIP_PLATFORM_AMD__)
+                            && false   // no tensor-core attend on gfx11: attend_rows_kernel takes every length
+#endif
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
                             || (F == KvFmt::Fp8)
 #endif
@@ -664,10 +670,15 @@ __global__ void __launch_bounds__(kAttnThreads, 2) attend_rows_small_kernel(
 template <KvFmt F, int MAX_H>
 void launch_attend_rows_tc(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads,
                            int top_k, float scale, const uint8_t* kv, int64_t cs, float* out, cudaStream_t st) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // no tensor-core attend on gfx11 (TODO.md): the per-row kernel for every length, as the BF16 cache takes
+    attend_rows_kernel<F, MAX_H><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale, kv, cs, out, 0);
+#else
     static_assert(kAttnChunk == 64, "sdsa_attend_tc threshold must match kAttnChunk");
     launch_attend_rows_tc_only<F, MAX_H>(q, ld_q, pos, sel, rows, heads, top_k, scale, kv, cs, out, st);
     attend_rows_small_kernel<F, MAX_H><<<(unsigned) rows, kAttnThreads, 0, st>>>(
         q, ld_q, pos, sel, heads, top_k, scale, kv, cs, out, 0);
+#endif
 }
 
 template <bool Q8>

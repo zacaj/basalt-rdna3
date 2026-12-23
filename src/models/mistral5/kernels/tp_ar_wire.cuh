@@ -28,11 +28,23 @@ namespace {
 constexpr int kWireF32 = 0, kWireBF16 = 1;
 
 __device__ __forceinline__ void st_wt_v2_u32(uint2* p, uint2 v) {
-    asm volatile("st.global.wt.v2.u32 [%0], {%1, %2};" ::"l"(p), "r"(v.x), "r"(v.y) : "memory");
+    
+#if defined(__HIP_PLATFORM_AMD__)
+BASALT_HIP_BODY_UNPORTED();   // two-card tensor-parallel / TMA-class primitive: no gfx11 form (--gpu-mode tensor is refused on HIP)
+#else
+asm volatile("st.global.wt.v2.u32 [%0], {%1, %2};" ::"l"(p), "r"(v.x), "r"(v.y) : "memory");
+#endif
+
 }
 __device__ __forceinline__ uint2 ld_cg_v2_u32(const uint2* p) {
     uint2 v;
-    asm volatile("ld.global.cg.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p) : "memory");
+    
+#if defined(__HIP_PLATFORM_AMD__)
+BASALT_HIP_BODY_UNPORTED();   // two-card tensor-parallel / TMA-class primitive: no gfx11 form (--gpu-mode tensor is refused on HIP)
+#else
+asm volatile("ld.global.cg.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p) : "memory");
+#endif
+
     return v;
 }
 

@@ -74,14 +74,14 @@ __global__ void __launch_bounds__(512, 1)
     // Immediate barrier IDs (1..8, one per query warp pair): avoids CTA-wide barriers during softmax handoff.
     const auto pair_sync = [&]() {
         switch (qidx) {
-            case 0: asm volatile("bar.sync 1, 64;\n" ::: "memory"); break;
-            case 1: asm volatile("bar.sync 2, 64;\n" ::: "memory"); break;
-            case 2: asm volatile("bar.sync 3, 64;\n" ::: "memory"); break;
-            case 3: asm volatile("bar.sync 4, 64;\n" ::: "memory"); break;
-            case 4: asm volatile("bar.sync 5, 64;\n" ::: "memory"); break;
-            case 5: asm volatile("bar.sync 6, 64;\n" ::: "memory"); break;
-            case 6: asm volatile("bar.sync 7, 64;\n" ::: "memory"); break;
-            default: asm volatile("bar.sync 8, 64;\n" ::: "memory"); break;
+            case 0: BASALT_PTX_ONLY(asm volatile("bar.sync 1, 64;\n" ::: "memory")); break;
+            case 1: BASALT_PTX_ONLY(asm volatile("bar.sync 2, 64;\n" ::: "memory")); break;
+            case 2: BASALT_PTX_ONLY(asm volatile("bar.sync 3, 64;\n" ::: "memory")); break;
+            case 3: BASALT_PTX_ONLY(asm volatile("bar.sync 4, 64;\n" ::: "memory")); break;
+            case 4: BASALT_PTX_ONLY(asm volatile("bar.sync 5, 64;\n" ::: "memory")); break;
+            case 5: BASALT_PTX_ONLY(asm volatile("bar.sync 6, 64;\n" ::: "memory")); break;
+            case 6: BASALT_PTX_ONLY(asm volatile("bar.sync 7, 64;\n" ::: "memory")); break;
+            default: BASALT_PTX_ONLY(asm volatile("bar.sync 8, 64;\n" ::: "memory")); break;
         }
     };
 

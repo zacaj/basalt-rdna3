@@ -82,7 +82,15 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [perf][mtp][qwen4] MTP draft chain is off (`cond_off_`, conditional graph nodes unavailable on HIP).  Checked 2026-12-23 (code): still true;
   slots.cpp sets `cond_off_` when `capture_cond` fails (~line 201) and drafts then run on per-step graphs.
 - [ ] [perf][mistral5] run code -j 1+2 bench with 150k context per, see if parallel 2 gains speed
-- [ ] [dense][feat][qwen27] onboard+optimize dense support using /var/mnt/S980-A/export/models/Qwen3.8-27B-UD-IQ4_XS-unsloth.gguf
+- [ ] [dense][feat][qwen27] HIP build of the dense engine (in progress 2026-12-23, worktree `~/bin/basalt-qwen27`, branch `qwen27-gguf`,
+      `plan-qwen27-gguf.md`): `MODELS=qwen35 ./build.sh` failed in 13 files.  Goes with the IQ item: port what a GGUF-quant pack runs;
+      NVFP4 / F8 window kernels only need to compile.
+- [ ] [dense][feat][fmt][qwen27] GGUF support for qwen35: there is no `tools/convert/arch/qwen35.py`, packs come from checkpoints only.  Converting
+      /var/mnt/S980-A/export/models/Qwen3.8-27B-UD-IQ4_XS-unsloth.gguf stops at "blk.64 has next-n tensors outside the 0 declared draft blocks of 0".
+- [ ] [dense][feat][perf][fmt][qwen27] IQ-quant support (IQ4_XS, IQ3) in the qwen35 dense engine, then optimize.  No IQ use in `src/dense` or `src/models/qwen35`;
+      existing kernels to reuse: `native_mmvq` (IQ4_XS), qwen4exp `dense_tc` (IQ4_XS, IQ3_S).
+- [ ] [dense][feat][fmt][qwen27] thin packs for dense models: `--thin` takes only qwen4exp with routed experts (and NemoChonk).  Needs a pack with
+      no `meta.external.experts` and a qwen35 loader that reads the GGUF in place.  After the two items above.
 - [ ] [dense][feat][inkling2] onboard+optimize inkling support using /var/mnt/S980-A/export/models/3TB-D/Inkling-2-Mini-UD-IQ3_XXS-unsloth.gguf
 - [ ] [perf][kv][qwen4][nas] `--max-context` costs decode speed even with `--kv-resident` (found 2026-12-16, MTP pack, `--spec 3`, sampled, 3 seeds): code on the NAS 5060 Ti
   135 tok/s with no context flags, ~125 at max-context 300000, ~108-113 at 400000 (kv-resident 20480 or 32768 makes no difference in that range);
@@ -173,6 +181,22 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   offset-binary bytes), Q4 / int4, and an AMD form of NVFP4 KV (the `FP4` template path of `verify_attn`, the union/split-D kernels and `kv_stream`
   are still emulated or trapped here).  Smaller KV matters at long context; check quality and the 64 KiB LDS limit for each.
 - [ ] [perf][prefill][mxfp8] `prefill::mxfp8` (gfx1100, `src/prefill/moe_mxfp8.cu`) is correct but slow (~1 TOP/s on the MXFP4 products, measured before c7f946a39; `kNS = 1` still at moe_mxfp8.cu:25 on 2026-12-23, re-measure first): double-buffer the W8 weights (kNS=1 now) and drop the per-MMA scale shuffles (hoist them out of the k32 loop).
+
+- [ ] [feat][perf][mxfp8][mistral5] upstream integration 2026-12-23: Blackwell-only paths compiled out or refused on HIP (each falls back to the previous path; RDNA3 potential noted).
+  * `mx8_dense` (TMA + block-scaled MXFP8 MMA dense product): stubs on HIP (`*_fits` false, callers fall back to `native_mxfp8_mmvq`).  Potential: fp16 WMMA over the MXFP8 blocks
+    like `moe_mxfp8.cu` (decode the e4m3 codes to fp16 exactly, scale per 32 block); medium win for mistral5 / glimmer MXFP8 prompts.
+  * `sdsa_attend_tc` (fp8/int8 tensor-core attend, e4m3 block-scale MMA): `attend_rows_kernel` for every length.  Potential: WMMA fp16/int8 attend (RDNA3 has `wmma_i32_16x16x16_iu8`).
+    The new upstream `test_attend_stress` (scale-15 keys) fails on the bf16-MMA fallback (max_rel ~8e-2) for the same reason.
+  * `gdn_window` `rec_tree32` and the qsa cluster top-k (`query_active_clusters` -> `kUnsupported`): thread-block clusters; the unfused path runs.  No RDNA3 form (no DSMEM).
+  * `--gpu-mode tensor` two-card TP2 (mistral5 `plan_tp2`, `gdp_scan_tc`, `prefill_tp2_ops`, `tp_ops`, `tp_ar_wire`): refused with an error on HIP; every `asm` there is `BASALT_HIP_BODY_UNPORTED`.
+  * `mx_vhead` (MXFP8 vocab-proxy scorer, `mx_vhead_supported` false on HIP), `native_mxfp8_full32` (declines), `mx_mmvq_cpasync*` on integrated GPUs (`kCpAsyncOk` false):
+    the exact-head / plain MMVQ paths run.  Potential: the vhead proxy halves the head's bytes at decode (an LDS-pipelined, dp4a-free port of `mx_vscore_kernel`).
+  * `dec_gdnf` fused recurrences, `kv_fp4` decode (software E2M1->fp16, `kv4_decode8`: perf unmeasured), `vmm::alloc_host` all-devices form (stub).
+  * `exl3_rows.cuh`: the rebase DROPPED the "MMA accumulator in WMMA layout" optimization (old commit d12edbc4, -30% mul1 rows kernel) because upstream rewrote the loop;
+    re-port it onto upstream's `do_half` structure (`rows_mma` / `hip_wmma.cuh` pieces remain, unused).
+  * `q80_vhead.cu`: upstream dropped `kWideMt`; the fork's HIP `kWideMt=1` (LDS 64 KiB) was not re-applied: check the q80p wide pass's shared memory on gfx11.
+  * empty-kernel audit of this build (vgpr_count 0 in the gfx1100 images): only kernels behind the guards above (`mx_vscore*`, `mx_packed32`, `pair_down`, `mx_mmvq_cpasync*`, `dense_tc_l2`, `vision::probe_kernel`) plus `q4_flash::verify_attn*`, which is empty by design (`if constexpr (G == 8)` is false in that namespace and its launches are gated `G == 8`).
+
 
 ## Deferred (parked on purpose)
 

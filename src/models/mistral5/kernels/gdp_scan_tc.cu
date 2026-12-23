@@ -41,35 +41,83 @@ void check_tc(const char* what) {
 
 __device__ __forceinline__ uint32_t su32(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void mbar_init(uint64_t* b, int n) {
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su32(b)), "r"(n) : "memory");
+    
+#if defined(__HIP_PLATFORM_AMD__)
+BASALT_HIP_BODY_UNPORTED();   // two-card tensor-parallel / TMA-class primitive: no gfx11 form (--gpu-mode tensor is refused on HIP)
+#else
+asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su32(b)), "r"(n) : "memory");
+#endif
+
 }
 __device__ __forceinline__ void mbar_expect(uint64_t* b, uint32_t bytes) {
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su32(b)), "r"(bytes) : "memory");
+    
+#if defined(__HIP_PLATFORM_AMD__)
+BASALT_HIP_BODY_UNPORTED();   // two-card tensor-parallel / TMA-class primitive: no gfx11 form (--gpu-mode tensor is refused on HIP)
+#else
+asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su32(b)), "r"(bytes) : "memory");
+#endif
+
 }
 __device__ __forceinline__ void mbar_arrive(uint64_t* b) {
-    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(su32(b)) : "memory");
+    
+#if defined(__HIP_PLATFORM_AMD__)
+BASALT_HIP_BODY_UNPORTED();   // two-card tensor-parallel / TMA-class primitive: no gfx11 form (--gpu-mode tensor is refused on HIP)
+#else
+asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(su32(b)) : "memory");
+#endif
+
 }
 __device__ __forceinline__ void mbar_wait(uint64_t* b, uint32_t parity) {
     uint32_t done = 0;
     while (!done)
-        asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2, 0x989680; selp.u32 %0, 1, 0, p; }"
+        
+#if defined(__HIP_PLATFORM_AMD__)
+BASALT_HIP_BODY_UNPORTED();   // two-card tensor-parallel / TMA-class primitive: no gfx11 form (--gpu-mode tensor is refused on HIP)
+#else
+asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2, 0x989680; selp.u32 %0, 1, 0, p; }"
                      : "=r"(done)
                      : "r"(su32(b)), "r"(parity)
                      : "memory");
+#endif
+
 }
 __device__ __forceinline__ void bulk_copy(void* dst, const void* src, uint32_t bytes, uint64_t* b) {
-    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(su32(dst)),
+    
+#if defined(__HIP_PLATFORM_AMD__)
+BASALT_HIP_BODY_UNPORTED();   // two-card tensor-parallel / TMA-class primitive: no gfx11 form (--gpu-mode tensor is refused on HIP)
+#else
+asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(su32(dst)),
                  "l"(src), "r"(bytes), "r"(su32(b))
                  : "memory");
+#endif
+
 }
 __device__ __forceinline__ void cp_async16_cg(void* dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(su32(dst)), "l"(src) : "memory");
+    
+#if defined(__HIP_PLATFORM_AMD__)
+BASALT_HIP_BODY_UNPORTED();   // two-card tensor-parallel / TMA-class primitive: no gfx11 form (--gpu-mode tensor is refused on HIP)
+#else
+asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(su32(dst)), "l"(src) : "memory");
+#endif
+
 }
 __device__ __forceinline__ void cp_async_mbar_noinc(uint64_t* b) {
-    asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(su32(b)) : "memory");
+    
+#if defined(__HIP_PLATFORM_AMD__)
+BASALT_HIP_BODY_UNPORTED();   // two-card tensor-parallel / TMA-class primitive: no gfx11 form (--gpu-mode tensor is refused on HIP)
+#else
+asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(su32(b)) : "memory");
+#endif
+
 }
 
-__device__ __forceinline__ void consumer_sync() { asm volatile("bar.sync 1, 256;" ::: "memory"); }
+__device__ __forceinline__ void consumer_sync() { 
+#if defined(__HIP_PLATFORM_AMD__)
+BASALT_HIP_BODY_UNPORTED();   // two-card tensor-parallel / TMA-class primitive: no gfx11 form (--gpu-mode tensor is refused on HIP)
+#else
+asm volatile("bar.sync 1, 256;" ::: "memory");
+#endif
+ }
 
 __device__ __forceinline__ uint32_t pack_bf16x2(float a, float b) {
     const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
@@ -77,26 +125,50 @@ __device__ __forceinline__ uint32_t pack_bf16x2(float a, float b) {
 }
 
 __device__ __forceinline__ void mma_bf16(float d[4], const uint32_t a[4], const uint32_t b[2]) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+    
+#if defined(__HIP_PLATFORM_AMD__)
+BASALT_HIP_BODY_UNPORTED();   // two-card tensor-parallel / TMA-class primitive: no gfx11 form (--gpu-mode tensor is refused on HIP)
+#else
+asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
+
 }
 
 __device__ __forceinline__ void ldsm_x4(uint32_t r[4], const void* p) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+    
+#if defined(__HIP_PLATFORM_AMD__)
+BASALT_HIP_BODY_UNPORTED();   // two-card tensor-parallel / TMA-class primitive: no gfx11 form (--gpu-mode tensor is refused on HIP)
+#else
+asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(su32(p)));
+#endif
+
 }
 __device__ __forceinline__ void ldsm_x2(uint32_t r[2], const void* p) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+    
+#if defined(__HIP_PLATFORM_AMD__)
+BASALT_HIP_BODY_UNPORTED();   // two-card tensor-parallel / TMA-class primitive: no gfx11 form (--gpu-mode tensor is refused on HIP)
+#else
+asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
                  : "=r"(r[0]), "=r"(r[1])
                  : "r"(su32(p)));
+#endif
+
 }
 __device__ __forceinline__ void ldsm_x2_trans(uint32_t r[2], const void* p) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n"
+    
+#if defined(__HIP_PLATFORM_AMD__)
+BASALT_HIP_BODY_UNPORTED();   // two-card tensor-parallel / TMA-class primitive: no gfx11 form (--gpu-mode tensor is refused on HIP)
+#else
+asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n"
                  : "=r"(r[0]), "=r"(r[1])
                  : "r"(su32(p)));
+#endif
+
 }
 
 __device__ __forceinline__ int swz_bf16(int row, int col) { return col ^ ((row & 7) << 3); }
@@ -434,7 +506,13 @@ gdp_scan_tc_stage_b_kernel(const PackedPre* __restrict__ pre, const float* __res
             mbar_init(&sm.full[i], kProdArrivals);
             mbar_init(&sm.empty[i], kTcCWarps);
         }
-        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        
+#if defined(__HIP_PLATFORM_AMD__)
+BASALT_HIP_BODY_UNPORTED();   // two-card tensor-parallel / TMA-class primitive: no gfx11 form (--gpu-mode tensor is refused on HIP)
+#else
+asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
+
     }
     __syncthreads();
 
@@ -615,7 +693,13 @@ gdp_scan_tc_stage_b_kernel(const PackedPre* __restrict__ pre, const float* __res
             mma_bf16(s1, a[s_], b1[s_]);
         }
         // SM120 TMA safety invariant: fence async proxy + syncwarp before releasing empty mbarrier.
-        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        
+#if defined(__HIP_PLATFORM_AMD__)
+BASALT_HIP_BODY_UNPORTED();   // two-card tensor-parallel / TMA-class primitive: no gfx11 form (--gpu-mode tensor is refused on HIP)
+#else
+asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#endif
+
         __syncwarp();
         if (lane == 0) mbar_arrive(&sm.empty[sl]);
         consumer_sync();

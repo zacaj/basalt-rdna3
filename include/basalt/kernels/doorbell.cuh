@@ -8,6 +8,21 @@
 
 namespace basalt::kernels {
 
+// Acquire fences at device (agent) and system scope, and a relaxed device-scope word load, spelled the same on both backends.
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ void fence_acquire_device() { __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent"); }
+__device__ __forceinline__ void fence_acquire_system() { __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, ""); }
+__device__ __forceinline__ unsigned int ld_relaxed_device(const unsigned int* word) {
+    return __hip_atomic_load(const_cast<unsigned int*>(word), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+#else
+__device__ __forceinline__ void fence_acquire_device() { cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_device); }
+__device__ __forceinline__ void fence_acquire_system() { cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system); }
+__device__ __forceinline__ unsigned int ld_relaxed_device(const unsigned int* word) {
+    return cuda::atomic_ref<unsigned int, cuda::thread_scope_device>(*const_cast<unsigned int*>(word)).load(cuda::memory_order_relaxed);
+}
+#endif
+
 #if defined(__HIP_PLATFORM_AMD__)
 __device__ __forceinline__ uint32_t doorbell_load_relaxed(const uint32_t* word) {
     return __hip_atomic_load(const_cast<uint32_t*>(word), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);

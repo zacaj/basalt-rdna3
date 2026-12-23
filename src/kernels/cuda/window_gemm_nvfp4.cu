@@ -33,6 +33,7 @@ const Kernel& nvfp4_swiglu() {
 const Kernel& nvfp4_wide(int) { return nvfp4(); }
 
 const Kernel& nvfp4_swiglu_wide(int) { return nvfp4_swiglu(); }
+const Kernel& nvfp4_swiglu_wide(int nt, int64_t, int64_t) { return nvfp4_swiglu_wide(nt); }
 #else
 namespace {
 constexpr int F = (int) Format::Nvfp4, CH = 256, ST = 4, MW = 1;
