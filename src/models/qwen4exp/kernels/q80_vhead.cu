@@ -364,10 +364,16 @@ void launch_wide_tiles(const void* w, const void* x, float* y, int n_out, int nc
 
 // A single column group uses one compute warp. Give it one row tile so another block can load while
 // that warp reduces. With more column groups, share the activation fragments across two tiles.
+// HIP always takes one tile: gfx11 has 64 KiB of LDS, two tiles of the 2048-wide head are 73 KiB (the tiles are
+// independent: the same bits).
 template <int NB>
 void launch_wide(const void* w, const void* x, float* y, int n_out, int ncols, cudaStream_t s) {
+#if defined(__HIP_PLATFORM_AMD__)
+    launch_wide_tiles<NB, 1>(w, x, y, n_out, ncols, s);
+#else
     if (ncols <= 8) launch_wide_tiles<NB, 1>(w, x, y, n_out, ncols, s);
     else launch_wide_tiles<NB, 2>(w, x, y, n_out, ncols, s);
+#endif
 }
 
 // ---- the screen

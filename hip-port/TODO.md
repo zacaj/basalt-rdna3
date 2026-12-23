@@ -105,6 +105,15 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   sized by max-context in VRAM (per-cell index / selection buffers) that takes room from the expert cache; find it and see if it can be trimmed
   or kept on the host.  The user runs `max-running 2`, so a high max-context is needed.  Measure with hip-port/bench_mtp.py-style runs plus
   `--max-context N` at 100k/200k/300k/400k, and check VRAM use and the expert-cache size the start-up prints.
+  RE-MEASURED 2026-12-23 (NAS 5060 Ti, cc49baa70, served, IQ4_XS MTP pack (no IQ3_XXS one there), `spec 3`, `max-running 2`, kv-resident 32768,
+  sampled, 3 seeds): the big drop did NOT reproduce.  Short prompts, code/prose tok/s: default ctx 181.6/126.1, 100k 177.8/125.5, 200k 174.5/129.6,
+  300k 173.2/127.2, 400k 174.4/125.4.  A 15.8k-token source-file prompt: 100k 130.2/134.1, 400k 130.2/130.7.  Warm expert-cache hit ~99% throughout;
+  first cold 15.8k request 114.5 (100k) vs 107.1 (400k), one sample each.  Different pack, prompts and build from the Dec 16 run; which explains
+  the gap is not known.  400k without kv-resident not re-run.
+  The VRAM cost is real: expert slots 7238 (default) / 6501 / 6333 / 6164 / 5999 (400k), ~168 slots (0.27 GiB) per 100k with 2 slots.  Cause: the
+  indexer's pooled keys (fp32 x 128 per 4 cells per QSA layer = 1.28 KB a cell per session, `qsa_state_bytes`), allocated whole in VRAM for
+  max-context; kv-resident streams K/V only.  Possible fix: back them only as a conversation grows (as the elastic KV does) and lend the rest to
+  the expert cache.  Not worth it for speed on these numbers; revisit if real sessions slow down or longer contexts are needed.
 - [ ] [perf][decode][qwen4] other Strata deltas (ms/token): bf16 matvec +0.67 (basalt bf16_f32_mmvf_pair 16-24 us vs Strata's 4 us class), hc8 +0.5, Q8_0 dense +0.4 (packed layout), GDN +0.3.
 - [ ] [perf][decode][qwen4] next: fuse the 111 quantize_q8_1 launches into their producers, fewer/larger small_q80 launches, look at what Strata's decode launches per token
   (profile its engine under rocprofv3) for the kernel count to aim for.
