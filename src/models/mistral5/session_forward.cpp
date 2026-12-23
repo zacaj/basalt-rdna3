@@ -426,7 +426,7 @@ void Session::glu(Work& w, float* h, int64_t n) {
 }
 
 void Session::window_mlp(Work& w, const Mx8& up, const Mx8& down, int rows, bool xq) {
-    if (!up.paired && rows <= 16 && up.K % 128 == 0 && up.rows % 16 == 0) {
+    if (up.type == 46 && down.type == 46 && !up.paired && rows <= 16 && up.K % 128 == 0 && up.rows % 16 == 0) {   // MXFP8 rows only: a thin pack's K-quants take mx8()
         if (!xq) bk::native_quantize_q8_1(w.xf, w.xq, (int) up.K, rows, stream_);
         bk::native_mxfp8_mmvq_relu2_q8_1(up.w, w.xq, w.ffh, (int) up.K, (int) up.rows, rows, g_.clamp, stream_);
         if (down.paired) bk::native_mxfp8_paired_mmvq(down.w, w.ffh, w.upd, (int) down.K, rows, stream_);

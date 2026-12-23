@@ -441,7 +441,7 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
         return false;
     }
     if (!load_tensor(*t, p, reads, file, err)) return false;
-    m = {static_cast<const uint8_t*>(p), rows, K, t->type};
+    m = {static_cast<const uint8_t*>(p), rows, K, false, (int) t->type};
     weight_bytes_ += t->bytes;
     return true;
 }
