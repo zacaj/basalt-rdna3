@@ -2,8 +2,7 @@
 # Configure and build basalt (HIP, 7900 XT) into bin/, plus the server's .venv. Incremental.
 #
 #   ./build.sh [cmake --build args...]     e.g. ./build.sh -j 8, ./build.sh --clean-first, ./build.sh -v
-#
-# Default models: qwen4exp (both Qwen4-35B-A3B and Qwen3.8-Flash-Next) and deepseek41. MODELS=all (or a ;-list, see cmake/models.cmake) for others.
+
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

@@ -1,0 +1,204 @@
+# Done
+
+Finished items moved out of TODO.md, grouped under the TODO section they came from.
+
+## Misc
+
+- [x] move finished items to a DONE.md to keep this file cleaner (or move them to the bottom if that's easier to read?)
+
+## Prefill
+
+- [x] `union_attn_kernel_wmma` (qsa_prompt_union_tile.cuh, int8 pool, GATE/BF variants): 127 -> 37 ms (3172 -> 918 us a call), prefill
+  ~1885 tok/s, GPU 927 ms.  Native 16x16x16 F16 WMMA: QK^T with the decoded K tile as A and the resident queries as B, PV with V
+  decoded transposed; 32-key stages (queries stay in LDS).  `BASALT_UNION_EMU=1` selects the old kernel.  Not bit-identical (softmax
+  order): vs the old kernel on the 2048-token prompt mean|dlogit| 0.30, same top-1 on all 9 rows, and the 8 generated tokens match the
+  CUDA build.  Further: P goes through 32 shuffles a 32-key tile and scores through 16 - an LDS round trip may be cheaper.
+
+- [x] `gdn_chunk_kernel_wmma` (gdn_prompt.cu) - done: 112 ms -> 38 ms (BASALT_GDN_FMA=1 = the old FP32 kernel).  Further: a wave per
+  16-column tile is serial over chunks (~313 us a call); splitting the keys over waves would add parallelism.
+
+- [x] Q8 gemm `gemm_amd_wmma_kernel<TM, TN>` (q8_gemm.cu): picks 128x128 / 64x128 / 64x64 tiles so the card fills (a 512-token chunk over a
+  2048-row weight was 64 blocks on 84 CUs): 76 -> 67 ms, bit-identical.  It is at ~14% of the int8 peak, for the same reason as MMQ: the
+  per-element scale epilogue (cvt + mul + fma per accumulator per 32-K block) costs about as much as the two WMMAs it follows.
+
+- [x] memset fills: not a prefill cost - the 43 ms were two 21 ms start-up zeroings of the expert cache (cache_size.cpp / cache_fill.cpp);
+  the 140 fills during prefill total ~1 ms.
+
+## Decode
+
+- [x] hc8_down (AMD form) ran the four streams one after another in one 256-thread block; now one 1024-thread block, a 256-thread group a stream
+  (bit-identical row hashes): 13.5 -> 10.5 us, plain decode 78.6 -> 80.2 tok/s.  Still latency bound (bandwidth floor ~3 us).
+
+- [x] MoE down for 16-call rows (IQ3_S / IQ4_XS at n_ff 512): `native_down_sub16_kernel` (iq_kernels_down.cuh, AMD-only dispatch in launch_down): the 32-lane
+  generic path left lanes 16..31 idle; now 16 lanes a row, 2 rows a warp, 64 rows a block, the group's activations in LDS.  Bit-identical row hashes;
+  down<21> 33 -> 20 us, down<23> 25 -> 21.5 us; plain decode 80.2 -> 82.8 tok/s.  Strata's native_down_lds is ~14.5 us: the rest is its staged
+  codebook (Split<21>::load<STAGE_GRID> takes the grid + sign masks from LDS: `(g ^ m) + (m & 0x01010101)`; basalt's Split<21> ignores STAGE_GRID).
+
+- [x] shim `__vcmpne4` / `__vcmpeq4` / `__vsub4` as SWAR (exact: 524M random pairs checked on the GPU, row hashes identical): NO decode gain (82.6-83.5 either
+  way), kept because it is exact and cheaper.  Like `__vsubss4`: these kernels are bound by memory access / structure, not byte-SIMD ALU.
+
+- [x] MoE gate/up structure experiments (2026-12-16), all NEGATIVE: gate/up stays ~32 us a launch (IQ3_XXS; Strata's ~20) whatever the row mapping.
+  (1) `native_gu_rows2_kernel` (two rows a warp, existing, `--exp gu_rows2=1`) extended to IQ3_XXS/IQ3_S/IQ4_XS: bit-identical, 5 interleaved pairs 81.7 vs 80.1 tok/s (noise / slightly worse).
+  (2) `g_gu_stage` (native_gu_multi_sx_kernel, activations in LDS): bit-identical, ~77 vs 82 tok/s.
+  (3) 16-lane sub-warp per gate+up pair (4 calls a lane, calls (t, t+32) and (t+16, t+48) paired so the bits equal the 32-lane butterfly's): bit-identical,
+  `<18>` 32.2 us (same), `<21>` 34.7 (worse), `<23>` IQ4_XS 56 us (much worse: the table-lookup decode of 8 loads in flight).
+  So the gap is not MLP, activation reads or reduction shuffles.  Still untested: Strata's fused SwiGLU + q8_1 epilogue (saves the gate/up round trip and
+  the 2 us swiglu launch, ~0.5%), fewer/fatter blocks (Strata: 64 rows a block, ours 8: 1024 blocks a launch, each re-staging the grid), and whether Strata's
+  20 us was measured on the same expert mix (re-profile its gu kernels per format before more work).
+
+- [x] long context (code-25k, 26180-token tool-use prompt, bench/bench.py via `basalt serve`, temp 1.0 / top-p 0.95 / top-k 20, 600 tokens, 3-4 runs, 7900 XT,
+  max-context 131072, kv int8, kv-resident 32768).  FIRST it crashed: `split_d_kernel` (qsa_prompt_union_split_d.cuh, the union-attention fallback for a tile whose
+  union passed the cap; reached from ~13k tokens of prompt) used `bar.sync N, 64` named barriers = `__builtin_trap()` on AMD (HSA exception 0x1016 at chunk 13312).
+  Fixed: `pair_sync` is `__syncthreads()` on AMD (every thread runs the same stage loop, bound `end`).  CHECKED (2026-12-16): an 11245-token prompt (code-25k's text), prefill 2048,
+  `BASALT_QSA_UNION_CAP=1` (every tile through split-D) vs the default cap (union kernel): top-5 logits of the three comparable positions differ by 0.06 / 0.08 / 0.16 mean
+  (worst 0.35 on a near-tie), the size of the AMD-vs-CUDA noise floor (~0.14); the split-D run is bit-identical across 3 repeats (no barrier race).  Not compared with CUDA
+  directly.
+  Results: basalt MTP spec 3 148.5 tok/s median (142.4-153.5, accepted 0.77-0.85); basalt spec 0 (MTP pack, drafter unused) ~99.7 steady (the first two
+  runs 62 / 82 were warm-up of the expert adaptation); prompt eval 3000-3400 tok/s (first, uncached run).  Strata, same prompt and card, the user's terminal config
+  (STRATA_ATTN_PRE75=1, _SLOTS=1, ATTN_LANECELL=0): spec 3 137.2 (126.8-138.3, accepted 0.81, avg depth 1.7), spec off 92.7; same with PRE75=0/SLOTS=0: 128.7
+  (101.8-132.8) = the PRE75 attention kernel is worth ~6% there.  So at 26k basalt is AHEAD of Strata (MTP +8%, plain +7%) while on the short prompts plain is
+  behind (83 vs 94): different expert routing per prompt, so do not read the two as one trend.  NOTE: the plain pack (no drafter) was gone from
+  /mnt/S980-A/export/models when this was run (only the -mtp pack remains); bench_mtp.py's "off" rows need it.
+
+- [x] SERVED plain decode profile (2026-12-16; plain pack, spec 0, rocprofv3 on the engine via a wrapper passed as `python -m serve.server --engine-bin WRAP --config ...`, then SIGINT the
+  server so the trace flushes; 1200 decode tokens): 1120 launches / 10.5 ms of kernel time a token (profiled; 84 tok/s profiled vs 101 unprofiled).  By duration: <4 us 399
+  launches 0.84 ms, 4-10 us 307 launches 2.1 ms, 10-30 us 336 launches 4.3 ms, >=30 us 78 launches 3.3 ms.  Top kernels: native_q6_k_mmvq 1.93 ms (61/token; the 8192-row
+  launches 27 us ~60% of bandwidth, LM head 664 us ~78%), native_small_q80 1.67 ms (150/token), hc8_up 0.85, hc8_down 0.63, gu<18> 0.45 + gu<21>/<23> 0.32, bf16 mmvf 0.73,
+  down 0.55, verify_attn 0.32, route_plan1 0.23.  Steady 60 ms window: kernels merge to 72% busy (28% idle, part of it profiler gaps), 6.3 ms of 49.5 ms summed kernel time is
+  overlap between queues.  The "tail" kernels (gdn_commit_layers_dyn 204 us, gdn_commit_finish 198 us) are ~100% overlapped by main-stream work (their own queue): FREE.  The one
+  real tail cost is `wait_flag_ge_kernel` ~225 us/token, ~196 us of it not overlapped = the GPU spinning on the host flag between tokens (logits -> CPU sampler -> next token):
+  ~2%.  Candidates: GPU-side sampling (remove the round trip), fusing the ~150 quantize_q8_1 launches a token (~0.3 ms + their gaps), small_q80, route_plan/combine/sigmoid_scale.
+  Q6_K with 2 / 4 rows a block: bit-identical, 98.9-99.4 vs 100.5-100.7 tok/s (no gain, reverted).
+  The per-token flag wait is NOT sampling (basalt samples on the GPU: sampler_greedy/sort/split/wide + Philox; the sort sampler was ported to AMD in 763b942d7) and NOT the n-gram (PLE)
+  rows: served A/B (6 runs each, interleaved twice) `ple-io ram` 101.2 vs `direct` 101.1 tok/s, `exp: "ple_dev=1"` (device gather; the served config accepts `"exp"`) 101.5 / 101.3 vs 101.0 / 101.1 =
+  noise.  One wait a token, not one per MoE layer, so not the CPU expert pool; probably the inter-graph hand-off (record_inputs.cpp:93, `m_flag_ + 12`).  ~2%, left alone.
+
+- [x] quantize_q8_1 fusion into hc8_up (2026-12-16), no gain on the 7900 XT, KEPT behind `--exp hc8_q8=1` (served config: `"exp": "hc8_q8=1"`; default off; AMD only, `hc8_gr_q8_ok`; try it on other cards): hc8_up with 32 columns / 1024 threads a CTA so a whole q8_1 block of `mixed` is in one CTA (smem transpose, one warp a
+  token quantizes), flag `FusedGrArgs.xq`, `hc8_gr_q8_ok()`, recorder skips the quantize after the half-0 read (40 of the ~112 quantize launches a token).  Bit-identical (row hashes),
+  but served plain decode 100.6-100.8 code / 100.0-100.8 prose vs 101.2 / 100.5 before: hc8_up got ~1.3 us slower (15.4 vs 14.1 in 2-token windows), which cancels the 1.6 us launch.
+  Lesson: removing a launch is worth ~its kernel time on the GPU (~1.5 us), NOT an extra 2-3 us of "gap"; fusing the other tiny kernels (route_plan 5.7 us, combine 2.4, sigmoid_scale 3.3,
+  quantize 1.4-2.1) can pay at most ~their own time, ~1-2% in total, so it is not worth the plumbing unless the fused kernel is also faster.
+  Useful side result: on AMD, `q8_1_fm.cuh`'s `fm_div` is a plain IEEE division, which differs from native_quantize_q8_1 (built with -ffast-math) in 8 of 524,288 random blocks; the bits of
+  the fast-math build are `d = amax * (1/127)`, `q = round(xi * __builtin_amdgcn_rcpf(d))` (0 differences over 16.7M values, test in the 2026-12-16 session scratchpad q8t/).  Anyone using
+  q8_1_store_fm on AMD to match native_quantize (gemma4 glue, deepseek41, qwen4exp qsa_dec_attn) gets 1-in-65k-block mismatches.
+
+- [x] Other quants (2026-12-16): UD-IQ4_XS (IQ4_XS gate/up, Q4_K down) and Heretic Q5_K_M (Q5_K gate/up, Q6_K or Q5_K down) packs, `configs/`. Both logged "device-planned MoE tail is off: an expert format the kernels do not cover" (host-planned path: ~480 more launches/token, ~2 ms/token more idle than IQ3 in rocprof). Fix: Q4_K (12) added to DM_D_FMTS, pairs (23,12) and (13,13) to DM_PAIRS (dec_moe_experts.cuh); the warning is gone. UNCOMMITTED. IQ4_XS: row hashes identical, served speed unchanged (spec 3 ~145-150 either way). Heretic: served +8-9% at spec 0 (~87 -> ~96), +12-20% at spec 3 (~134 -> ~154), BUT its logits change (mean |dlogit| 0.24, max 1.7 over the top-5 of 41 positions, same top-1 at all 41; both builds repeat exactly). Cause (strong evidence, not isolated): the numbers only move when experts live in RAM (IQ4_XS is bit-identical with ~0 RAM experts, differs with `--vram-reserve-mib 5000` = 24% in RAM). Heretic 60-token kernel counts, old -> new: fetch_blobs 1280 -> 0, doorbell_publish_res 1280 -> 0, native_gu_multi<13> 2560 -> 1280, native_down_multi 1280 -> 640, dm_combine4 0 -> 1280: the host-planned path fetched each missed expert into VRAM and ran a second grouped GPU pass; the tail runs only resident experts on the GPU and combines the experts it computes elsewhere (CPU pool dots, other rounding), which is also where the speedup comes from. Not a Q5_K kernel bug. Not run: dec_moe_parity (hangs on layer 0 under HIP, its host-ring harness; needs `#define cudaLaunchHostFunc hipLaunchHostFunc` in the shim to even build; --a3b-kq could take (23,12) and (13,13) in its fmt table).
+
+- [x] Strata comparison on the other quants (2026-12-16, served, 600 tokens, temp 1.0/top_p 0.95/top_k 20, median of 5 after dropping the first; Strata = its terminal configs, MTP spec 3 and `qwen4_mtp_mode off`; basalt = `configs/`, the -mtp pack at spec 3 and spec 0): basalt is AHEAD everywhere, so nothing to port from Strata for these quants. code/prose tok/s, IQ4_XS: spec 3 Strata 140/100, basalt 161/116; no spec 84/84 vs 93/93. Heretic Q5_K_M (with the tail change above): spec 3 115/87 vs 157/116; no spec 83/82 vs 98/96. Draft acceptance on code matches (0.81-0.82 vs 0.82, Heretic 0.82 vs 0.79); on prose basalt accepts less (0.57-0.58 vs 0.67-0.68) and is still faster. Caveats: basalt's no-spec rows use the MTP pack at spec 0 (a plain pack is faster, none built for these quants); Strata's no-MTP mode still logs draft acceptance 0.13-0.29 (something else drafts, not checked). Per-launch kernels: Q5_K mmvq and Q6_K equal to Strata (IQ4_XS Q5_K 0.95 vs 0.93 ms/token, Q6_K 0.62 vs 0.60; Heretic Q5_K 1.47 vs 1.45). Strata's "UD-Q5_K_XL" trunk GGUF is the Heretic Q5_K_M trunk (741 shared tensors identical in type and shape); renamed to `Qwen4-35B-A3B-UD-Q5_K_XL-heretic-strata.gguf`. Kernel-time gaps left on IQ4_XS (Strata ahead by ~1.2 ms/token in the trace, invisible end to end): MoE gate/up+down 0.25, Q8_0 dense 0.3, bf16 mmvf 0.19.
+
+- [x] Achieved bandwidth per quant family on the 7900 XT (decode kernels, bytes from GGUF shapes, 8 experts a token, hc tensors counted as 8-bit; peak ~800 GB/s): Q6_K dense 585-670 GB/s, Q5_K dense 450-545, Q8_0 dense ~410, MoE gate/up 390-490, MoE down 280-340, hc8 ~250 and bf16 are latency-bound (small bytes). Dense K-quants are near the limit; the headroom is Q8_0 dense and the MoE kernels (down especially), which every quant uses.
+
+- [x] Architecture-gate audit (2026-12-16, by reading code + the built binary, no CUDA trace): 105 `__CUDA_ARCH__` gates. Method for later: `objcopy -O binary --only-section=.hip_fatbin bin/basalt fat.bin`, split on `__CLANG_OFFLOAD_BUNDLE__`, `clang-offload-bundler --unbundle --targets=hip-amdgcn-amd-amdhsa--gfx1100`, `llvm-readelf --notes` -> per-kernel vgpr/spill/scratch/LDS; join with a rocprof stats csv by demangled name. Result: 4006 kernels, 442 EMPTY (vgpr 0: the sm_80+/sm_90+ bodies), none of them launched in decode on IQ3/IQ4_XS/Q5_K_M (spec 0), so the stale-output bug class (native_q80_mma) is not present on those paths; decode kernels with scratch/spill are 1.1-1.3% of time (verify_attn_merge 160 B, sampler_sort, block_topk) - no spill problem like the upstream gfx1201 port found; hot kernels use 12-62 VGPRs (full occupancy), only verify_attn (210) and the GDN kernels (160-180) are register heavy. Not covered: prompt path, other flags, spec windows.
+  The CUDA-only paths this found are separate items below, each with why it is deferred.
+
+- [x] Spec-3 window profile (2026-12-16, IQ3_XXS -mtp pack, CLI `--drafter mtp --spec 3`, 400 tokens, 177 rounds, 2.27 tokens/round, rocprof; the served spec-3 run SEGFAULTS at SIGINT shutdown under rocprof ("basalt crash: SIGSEGV at 0x1 in idle") and writes no trace - profile the CLI instead; compare with the spec-0 served profile). One round = 14.3 ms of kernel time (12.4 merged busy) vs 9.75 ms (8.5 busy) for one plain token, i.e. 1.47x the cost for 2.27x the tokens. Where the extra 4.6 ms/round goes: Q6_K dense +1.39 ms (1.77x; includes the MTP draft head, 5 Q6_K single-row launches ~1.3 ms/round, and the 3-column `native_mmvq_multi_kernel<Q6KTraits,3,4,1>`: 43 launches x 34 us vs ~19 us a launch for the 1-column kernel on the same bytes, i.e. ~350 GB/s instead of ~600), experts +0.82 (1.56x, the union of 3 rows' experts: mostly inherent), hc8 +0.67 (1.47x; `hc8_up<3>` 15 us vs 10 us), Q8_0 dense +0.58 (1.34x, `native_small_q80<..,3>` is fine), bf16 mmvf +0.38 (1.56x), GDN +0.23, attention +0.20, sampler +0.13. Idle between kernels per round is about the same as per token (~3.7 ms profiled), so windows do not add launch gaps. Leads, best first: (1) the multi-column Q6_K kernel is off the bandwidth line, BUT Strata's `rdna_q6k_kernel<NC>` is no better (Strata spec-3 profile, same model, 150-token window: NC=3 28 us vs ours 34 us, NC=2 35 us vs our 30 us; per generated token Strata spends 1.90 ms in Q6_K vs our 1.41, total kernel time 7.68 vs our 6.32 ms/token; families per token basalt/Strata: Q8_0 1.01/1.06, hc 0.92/1.16, bf16 0.46/0.33, experts+routing 1.01/1.48, attention 0.36/0.33, GDN 0.44/0.56) - so nothing to port; only an original multi-column Q6_K kernel (weights loaded once, all columns accumulated) could win the ~0.7 ms/round (~5%), unproven; (2) the draft head, ~1.3 ms/round (~9%): 5 sequential Q6_K launches over the 65k frspec vocabulary, cannot be batched since each draft token feeds the next; only a smaller frspec would shrink it (changes acceptance); (3) hc8 up/down and bf16 multi-column kernels at ~1.5x for 3 columns. The sm_80 mma wide kernels are NOT a visible gap: Q8_0 dense at 3 columns costs 1.34x and experts 1.56x, both reasonable.
+
+- [x] BASELINE 2026-12-16 21:00-21:13 (HEAD e59340df7 build; served, bench.py `code`/`prose`/`code-25k` `-n 5`, 600 tokens, temp 1.0 / top_p 0.95 / top_k 20 / presence 0, thinking off; basalt = `configs/*.json` (-mtp pack, kv int8, kv-resident 32768, spec 3, adapt-swaps 12), Strata = its terminal configs (MTP on, K 3, as on disk); one arm at a time on the 7900 XT). Median tok/s of 5 (min-max), basalt vs Strata:
+  | model | prompt | basalt | Strata | basalt vs Strata |
+  | IQ3_XXS | code | 168.8 (166-177) | 154.3 (152-156) | +9% |
+  | IQ3_XXS | prose | 120.1 (111-127) | 116.3 (114-121) | +3% |
+  | IQ3_XXS | code-25k | 162.1 (156-171) | 142.7 (139-146) | +14% |
+  | UD-IQ4_XS | code | 151.0 (142-158) | 138.8 (137-147) | +9% |
+  | UD-IQ4_XS | prose | 117.3 (104-119) | 104.3 (102-111) | +12% |
+  | UD-IQ4_XS | code-25k | 143.4 (136-161) | 126.8 (125-137) | +13% |
+  | Heretic Q5_K_M | code | 149.9 (144-153) | 115.2 (97-120) | +30% |
+  | Heretic Q5_K_M | prose | 110.3 (105-113) | 87.7 (80-90) | +26% |
+  | Heretic Q5_K_M | code-25k | 136.7 (127-148) | 107.9 (98-113) | +27% |
+  Basalt is ahead in all 9 cells. Draft acceptance (median per run): code 0.76-0.82 vs 0.78-0.81 (equal); prose 0.57-0.58 vs 0.65-0.70 for Strata, which gates drafts with `--spec-min-p 0.3` (so its ratio counts fewer, more confident drafts and is not directly comparable; prose is also where basalt's lead is smallest, +3% on IQ3_XXS: LEAD, check whether basalt has an equivalent confidence gate / what tokens-per-round each gets). Caveat on absolute numbers: they move ~+-8% between sessions (this sweep: IQ3 basalt code 169 and Strata 154, earlier sessions 148-152 and ~143 on similar settings), the ratio between engines stays ~+9-14%, so compare within one sweep. Raw logs: scratchpad `ab4/` (results.jsonl, bench_*.log per arm), not copied into model-configs/bench/results.jsonl.
+
+- [x] Verify-window cost vs width with PERFECT drafts (2026-12-16, plain IQ3_XXS pack, CLI greedy `--spec N --spec-oracle FILE`, code prompt; the oracle file is the greedy continuation (token ids from the `output :` line of a CLI run, indexed by generated position); the plain pack's own output matches it for the first ~185 tokens then a near-tie flips, so only `--max-new 180` is valid, check acceptance ~0.96-1.0). Round cost = tokens/round / tok/s: width 3: 216 tok/s, 2.94 tok/round, 13.6 ms; width 5: 243, 4.79, 19.7 ms; width 6: 270, 5.69, 21.1 ms; width 8: 308 tok/s, 7.71 tok/round, 25.1 ms (plain 1-row ~10.5 ms). So an 8-row window costs ~2.4x a 1-row one and the ceiling with free perfect drafts is ~300 tok/s vs 169 for MTP spec 3 on code: wide windows are cheap on this card because all IQ3 experts are resident (no PCIe/CPU for the union of 8 rows' experts). A real block drafter pays its own draft cost and misses; the upstream doc says DFlash 2 (RadixArk/Qwen4-35B-A3B-Dflash2, 0.8 GB, default drafter in the official packs, `convert.py --drafter DIR --into PACK --undo-dir DIR`) is much faster than MTP on structured output (>7 tokens a window) and a little slower on prose; our packs carry only the MTP drafter, so we have never run it. The NAS reportedly finds it slower: plausibly a 16 GB card spills experts, so wide windows touch many non-resident experts (hypothesis, not checked). Odd and unexplained: `--spec 2` and `--spec 4` with the oracle accept only ~5% (output diverges from the oracle after ~10 tokens) while 3, 5, 6, 8 accept 96-100%; a window-shape-specific numeric flip? Not investigated.
+
+- [x] DFlash 2 block drafter on HIP (2026-12-16 22:10; works, measured, NOT a win on this card). Weights `RadixArk/Qwen4-35B-A3B-Dflash2` (Apache-2.0) in `/var/mnt/S980-A/export/models/Qwen4-35B-A3B-Dflash2/`; pack = COPY of the IQ3 MTP pack with the section added: `Qwen4-35B-A3B-IQ3_XXS-mtp-dflash2.basalt` (`convert.py --drafter DIR --into COPY --undo-dir UNDO`; UNDO must not exist beforehand). Serve it with `"drafter": "dflash2", "spec": 8` (config key `drafter`; the CLI `--drafter dflash2` only runs the drafter-less lookup path: `load/decode.cpp` wires MTP only, so CLI "0 accepted" runs mean nothing). Three AMD bugs found and fixed (all uncommitted): (1) `window_gemm.cu` `resident()` queried occupancy on the NVFP4 stub (`fn == nullptr`): now returns `sm_count()` for a null kernel. (2) `window_gemm_f8.cu`: the BF16 window gemm's 4 stages are exactly 64 KiB dynamic smem, plus the kernel's static smem it is past gfx1100's 64 KiB LDS and the launch fails ("window gemm: invalid argument"): AMD uses 3 stages (only copy/compute overlap changes). (3) `q8_mma.cu` `takes()` returns false on AMD (tiles are sized for NVIDIA's 99 KiB, cp.async/ldmatrix; launch failed as a lazily reported "dyn_conv2_add: invalid argument" because `check()` reports whatever error is pending, so the culprit was the previous launch, found by checking after every statement). MTP re-checked after the changes: code 155-173 tok/s, acceptance 0.82 (unchanged). RESULT (served, bench.py, 600 tokens, temp 1 / top_p .95 / top_k 20, 3 runs): code 167-171 tok/s, acceptance 0.61-0.66 vs MTP 168.8 / 0.80; prose 104-108 tok/s, acceptance 0.48-0.49 (1.7 tokens/window) vs MTP 120.1: equal on code, ~13% slower on prose, matching the upstream note ("a little slower on prose"). The oracle ceiling (~300 tok/s with perfect 8-row drafts) needs acceptance far above 0.65, so on this card the block drafter's drafts are too wrong to pay for the wider windows; the NAS finding (slower) is consistent. Possible follow-ups, none started: `--spec 5/6` or a gate to shrink windows when the draft is unsure; the drafter's own cost (not profiled); drafter + MTP combos (`dmtp`: "the MTP's first token plus a block" is the default in packs that hold both) not tried.
+
+## MTP drafter
+
+- [x] MTP drafting works on the 7900 XT: new pack `Qwen4-35B-A3B-IQ3_XXS-mtp.basalt` (reconverted from the UD-IQ3_XXS gguf with
+  `convert.py --gguf ... --mtp-source /mnt/S980-A/export/mtp-qwen4-35b-a3b-bf16 --compat-bf16 --no-vision`, 62 s; the BF16 `mtp.*` tensors from
+  `mtp_fetch.py fetch --repo Qwen/Qwen4-35B-A3B`).  `draft_attn_chunk` needed a one-buffer tile on AMD (two were 79 KiB of LDS).  Prompt p_a,
+  `--drafter mtp`: --spec 2: 101 tok/s, --spec 3: 105 (best), --spec 4: 98, --spec 6: 96 (no MTP: 91.9); acceptance ~0.57 of drafts;
+  drafting 1.5-2.7 ms/round (per-step graphs: HIP has no conditional graph nodes).  Not bitwise the same as drafting off (window shapes pick
+  different kernels): mean |dlogit| 0.26 over 370 top-5 logits, one near-tie flip at token 79 (gap 0.02).
+  Next: profile the draft path (emulated MMA in draft_attn_chunk, per-step graph launches), other prompts (code, structured output) for acceptance.
+
+- [x] MTP acceptance gap vs CUDA (found 2026-12-16): the same pack on the NAS 5060 Ti (CUDA) accepted 0.80 (code) / 0.59 (prose) of drafts, the
+  7900 XT 0.69 / 0.49.  Drafts made from the same context as a *prompt* were equal on both builds (first draft right 10/12 on each), but drafts
+  made in decode after a `T >= 2` window (T=2 any `a`, T=3 with a=1) were weak (p0 mean 0.39-0.61 vs 0.9) - AMD only.  Cause:
+  `native_q80_mma_kernel` (and the `_seg_`, IQ3_S and IQ4_XS MMA kernels) have bodies under `#if __CUDA_ARCH__ >= 800`, which hipcc never
+  defines, so they compile to nothing, while `mmvq_mma_sms()` read the shim's cc 8.0 and sent any Q8_0 product of >= 7 columns there: the
+  draft layer's `fc_hidden` / `fc_embedding` (4 columns a row, so any window of 2+ rows) left their outputs stale.  `mmvq_mma_sms()` now
+  returns 0 under HIP (iq_kernels_launch.cuh, native_mmvq_iq4xs_mma.cuh).  Greedy code: acceptance 0.754 -> 0.826, 2.03 -> 2.50 tokens a
+  round, 127 -> 147 tok/s.  LESSON: a kernel whose body is `__CUDA_ARCH__`-guarded compiles to an empty kernel here, with no trap; audit the
+  other `__CUDA_ARCH__ >= 800/900` bodies (dense_tc_*, mx_mma, nvfp4_grouped_mma, expert_tma, moe_fused_*) for a launcher the shim's cc lets
+  through.  `BASALT_DRAFT_TRACE=1` prints one `DT pos T a n tok:prob...` line a draft round (CUDA and AMD) - how this was found.
+
+## Flash-Next (Qwen3.8) prefill
+
+- [x] **Attention was 43% of FN prefill and ran the wrong kernel - fixed 2026-12-17 by the native prompt-attention kernel (W)**.
+  Diagnosis (kept): the union WMMA kernel's guard (`qsa_prompt_union.cu` `union_impl`: `s.n_head != UHEADS * s.n_head_kv`,
+  UHEADS=8) needs 8 q heads per KV head - Q4 is 16/2 = 8, FN is 24/2 = **12** - so prefill fell back to the v3 warp kernel
+  (`qsa_prompt_attn_body_warp.inc`): **12 calls x 550 ms = 6.6 s** (per token per QSA layer FN 33 us vs Q4's union 5.3 us).  On AMD
+  the warp kernel's m16n8 MMA is the shuffle-emulated helper class (~24-40 shuffles an MMA), its cp.async staging is the shim's
+  synchronous load, and 42.5 KiB of LDS left one 4-wave CTA per CU with 824 B of scratch spills.
+  Fix: `qsa_prompt_attn_body_native.inc` - an AMD-native per-(query, KV head) kernel modeled on Strata's
+  `prompt_attn_wmma_kernel` (the reference RDNA3 implementation): q and the K codes load STRAIGHT into wave32 WMMA fragments from
+  global memory (no fragment rearrangement), only each wave's 64-dim V slice goes through LDS (72-byte trimmed rows), the next
+  chunk's gathers prefetch in registers, 17,984 B of LDS fits three CTAs a CU, and one M16 tile takes any G <= 16.  It takes the
+  int8-union-decline path for any geometry; the warp kernel stays the fallback (`BASALT_QSA_NATIVE=0`).  Declines now say why
+  (`include/basalt/kernels/fastpath.hpp`, `BASALT_FASTPATH_WARN` 0/1/2 - once per reason per process by default).
+  Results (same command, same profiler as the basis above; re-profile `~/tmp/basalt-prefill-1217/perf/fn-native/`): attention
+  6604 ms -> **476 ms** (12 x 39.7 ms, 13.9x; vgpr 184, zero spills, 2.38 us/token/QSA-layer vs Q4's union 5.3); prefill
+  15497 -> **8206 ms = 2031.6 tok/s** (bare CLI 1191 -> 2080) - past Strata's 1690-1950 for this model, so the items below are
+  the next levers, not gates to 2k.  Q4 untouched: the union guards only gained decline logging (logically identical conditions),
+  greedy A/B identical (620 tokens over 3 requests), CLI 3431 vs 3342 tok/s before.  FN native-vs-warp greedy is noise class: the
+  engine is deterministic across processes (control run: all 3 prompts identical), the `fact` prompt is identical, and both
+  divergences decode to plausible near-ties (token 0: "The user wants a" / "We need to write"; token 90: a mid-reasoning style
+  split on a word problem).  temp=1 serve is coherent on both configs (FN 70 tok/s with MTP drafts 75%; Q4 127 tok/s, spec 4,
+  drafts 49%).  Known traps hit while verifying (all pre-existing, see the crash entries above): the serve warmup reads latch
+  "invalid argument" at --max-context 8192 on FN, and the shutdown SIGSEGV.  Decline path checked with
+  `BASALT_QSA_UNION_CAP=1` on both packs (both clean): FN declines (heads) and runs native; Q4 stays on the union's own
+  split-D (2974 vs 3431 tok/s - the cap narrows the union's internal tile limit, not a decline), and native at G=8 is
+  unreachable for Q4 in production anyway (the union accepts int8 G=8; every other KV format branches before the
+  int8 dispatch).
+
+- [x] gemm16 dense products (FN): 1502 calls, 1642.9 ms profiled after the block-order swap (e519d575a, 2026-12-17: the larger
+  operand now rides the grid's fast axis so it is read once - the two big shapes were DRAM-bound on W re-reads at ~90% of peak;
+  swapped shapes -26.9 ms, bits identical).  WORKSTREAM CLOSED - every other lever measured and rejected, all recorded in the
+  kernel comment + plan-gemm16-amd.md (untracked): BN=64 tiles lose to the per-wave ILP drop (the ~75 TF/s ceiling is
+  intra-wave-ILP-bound at 2 waves/SIMD - every 2-CTA/CU tile split has the same problem); 2-deep register prefetch spills
+  (live set ~288 > 256 cap, 2.6x slower); ~6% of calls hit a stochastic 2.3-2.5x slow mode (~65 ms, positions random across
+  runs, timeline serialized, no clock event - no code fix found); tile-blocked (super-tile) scheduling for T16671xN12288
+  TRIED AND REVERTED 2026-12-17 (bits-proven after fixing a non-surjective remap that dropped 78 tiles; clean-run win only
+  -2.9 ms vs -13 predicted - 2.3 in-flight regions thrash the 8 MB cache - and BLOCKED=false codegen drifted +6.6 ms net;
+  see plan file for the padded-grid bijection and the run-contamination currency lesson).  thin_kernel_amd<false> separately:
+  96 calls / 23.9 ms (N<=256).
+
+## DeepSeek V4.1 Flash (deepseek41)
+
+- [x] **HIP page-wipe wait stalled long prompts after prefill** (`core/vmm.cpp`): 10 ms of slack was added per released 2 MiB page, so a
+  10 GiB tier lend (5188 pages) queued 57.3 s and the reclaim slept out what prefill had not used. The margin is now added once. Measured on the
+  cold 17.5k prompt, time after the last chunk: 24.6 s -> 0.6 s (other runs, where prefill itself outlasted the wait, showed none). The six VRAM
+  memory tests pass x5, but on kernel 7.3.9 they also pass with no wait at all, and a standalone repro found no corruption: the
+  shorter wait is argued from the original measurements (still >= 2.5x each), not re-proven. Cold code-25k after the fix: 24.4 s to first token (52 s before); one reading on a busier box took 73 s, all of it in the chunks.
+
+## Formats not working yet / never tested on AMD
+
+- [x] MXFP4 mmq: fixed. The HIP/WMMA branch of the MMQ function table in `src/prefill/mmq/mmq.cuh` had no MXFP4 case (null load/dot/write-back functions, so the kernel wrote nothing).  `prefill_mmq_tiles_test` and `prefill_mmq_mxfp4_test` pass.  The MXFP4 decode and expert kernels are covered by `iq_multi_parity` and `native_expert_parity_mxfp4` (synthetic weights, passing); not yet run on AMD: a real MXFP4 model end to end.
+
+- [x] EXL3 grouped decode and fp16 dequantizer: fixed (`exl3_gpu_parity` passes at every bitrate). Two causes: the shim only had the signed `__dp4a` (the mul1 codebook needs the unsigned overload) and the dequantizer's 128 x 129 float LDS tile (66 KiB) exceeds gfx11's 64 KiB (the padding column is dropped on HIP).  A real EXL3 pack runs end to end (2026-12-22): Qwen4-35B-A3B EXL3-4.17 via `configs/basalt-qwen4-35b-a3b-exl3.json`, coherent
+  output; `serve` with `spec: 0`, bench.py code / prose prompts: 77.0 / 75.0 tok/s (decode, median of 3 warm runs). Speculation not retried.
+
+- [x] Unsigned `__dp4a` (EXL3 `mul1` byte sum) is now one `v_dot4_u32_u8` on gfx11 instead of a scalar loop. `exl3_gpu_parity`
+  passes; same bench: 78.9 / 77.1 tok/s (+2.5% / +2.8%, one before/after pass, not ABBA, run spread up to 3 tok/s). So the loop
+  was not the main reason EXL3 trails IQ4_XS; profile next.
+  Profile (2026-12-22, spec 0, 600 tokens): GPU busy 7.2 of 9.4 s; `exl3_rows_kernel<8,0,8>` 2.0 s (25% of summed kernel time,
+  ~40 us a launch, 80 a token), `native_small_q80_kernel<false,false,1>` 1.7 s (20%), hc8 up+down 0.9 s, `dm_route` 0.5 s.
+  The 0.41-0.45x above compares against IQ4_XS WITH drafting; without it IQ4_XS was ~93 tok/s (LLM-INDEX, 12-16), so ~0.85x.
+  Like-for-like (2026-12-22, same build, median of 4 warm runs, code / prose tok/s; `-mtp` pack = `convert.py --sections-from
+  <IQ3 mtp-dflash2 pack> --exl3 ... --ngram-from-base`, the drafter IQ4_XS uses): spec 0 EXL3 79.7 / 78.2 vs IQ4_XS (mtp-thin
+  pack) 100.8 / 102.8 (0.79x / 0.76x); MTP spec 4 126.3 / 91.6 vs 160.7 / 115.7 (0.79x both), accepted 76% / 57% vs 75% / 56%.
+  So the gap is decode cost, not drafting; the 0.41-0.45x and 47% acceptance did not reproduce. This supersedes both estimates above.
+  Configs: `configs/basalt-qwen4-35b-a3b-exl3{,-mtp}.json`. KLD still not compared.
+
+## Startup
+
+- [x] qwen4 iq3 boot warning `fallback: dense_tc projection on native_mmvq (types 2 / 14, 32 / 8)`: suppressed on HIP in 45b8a0751 (dense_tc does not exist on AMD, so there is no fallback to report).  Checked by the commit, not yet by a boot.
