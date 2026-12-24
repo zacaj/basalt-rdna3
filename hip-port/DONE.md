@@ -4,6 +4,9 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [perf][decode][stq] `band_rows_pair_dyn` (STQ-PAIR1 experts) takes `rows_mma`'s native gfx11 C layout, as
+  `band_rows` does (2026-12-23). The pair kernel: 3.51 -> 2.58 ms/token no-spec (64 -> 69.5 t/s, level with EXL3), 2.58
+  -> 1.92 with MTP (101 -> 105). `exl3_gpu_parity` passes; the greedy no-spec reply is unchanged.
 - [x] [feat][stq][qwen4] Qwen4-35B-A3B-STQ-4.000bpw runs on the 7900 XT (2026-12-23). Three gaps: (1) its HC matrices
   are FP8 only; gfx11 has no FP8 MMA, so they become 8-bit copies at load (`hc8_from_fp8`). (2) int8-row GEMVs of 4+
   columns (MTP windows) ran the tensor-core kernel; now 3 columns a launch. (3) the prompt-path int8 GEMM was TMA +

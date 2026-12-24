@@ -469,8 +469,13 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
     const size_t xrow = (row0 + min(eb, nc - 1)) * (size_t) n_in;
     const uint2* __restrict__ xh = (const uint2*) ((NARROW && gid >= 4 ? x.lo : x.hi) + xrow) + tig;
     const uint2* __restrict__ xl = (const uint2*) (x.lo + xrow) + tig;
-    const float* __restrict__ inv0 = x.inv + (row0 + min(ec0, nc - 1)) * (size_t) nb;
-    const float* __restrict__ inv1 = x.inv + (row0 + min(ec1, nc - 1)) * (size_t) nb;
+    // the entry's inverse scales for register j of d (rows_mma's C layout, as band_rows)
+    const float* __restrict__ inv[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int e = !kRowsNativeC ? (j & 1 ? ec1 : ec0) : (2 * j + (lane >> 4)) & (NARROW ? 3 : 7);
+        inv[j] = x.inv + (row0 + min(e, nc - 1)) * (size_t) nb;
+    }
     float rh[4] = {0.f, 0.f, 0.f, 0.f};
     float* p_rl = &part[0][0];
     if (b0 < b1) {
@@ -505,8 +510,8 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
 #pragma unroll
                     for (int j = 0; j < LW::NW; ++j) w0[j] = cur[lw.idx[j]];
                     lw.frag(w0, mult, mask0, mask1, a);
-                    mma16816(dh, a, h[i].x, h[i].y);
-                    if constexpr (!NARROW) mma16816(dl, a, l[i].x, l[i].y);
+                    rows_mma(dh, a, h[i].x, h[i].y);
+                    if constexpr (!NARROW) rows_mma(dl, a, l[i].x, l[i].y);
                 }
                 __syncwarp();
             };
@@ -517,15 +522,27 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
 #pragma unroll 1
                 for (int half = 0; half < 2; ++half) do_half(half);
             }
-            const float s0 = __ldg(inv0 + b), s1 = __ldg(inv1 + b);
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const float sc = j & 1 ? s1 : s0;
+                const float sc = __ldg(inv[j] + b);
                 rh[j] = fmaf(dh[j], sc, rh[j]);
                 if constexpr (!NARROW) p_rl[j * 32 + lane] = fmaf(dl[j], sc, p_rl[j * 32 + lane]);
             }
         }
     }
+#if defined(__HIP_PLATFORM_AMD__) && defined(__GFX11__)
+    // every lane holds one output of columns 2 j + (lane >> 4); NARROW: registers 2, 3 are the lo parts of 0, 1
+    float lo[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) lo[j] = NARROW ? rh[(j + 2) & 3] : (b0 < b1 ? p_rl[j * 32 + lane] : 0.f);
+    if constexpr (!NARROW) __syncwarp();   // p_rl shares part's storage
+    const int m = lane & 15, odd = lane >> 4;
+#pragma unroll
+    for (int j = 0; j < (NARROW ? 2 : 4); ++j) {
+        const int e = 2 * j + odd;
+        if (e < nc) part[e][m] = rh[j] + lo[j];
+    }
+#else
     float run[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -536,6 +553,7 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
     if (NARROW && tig >= 2) return;
     if (ec0 < nc) { part[ec0][gid] = run[0]; part[ec0][gid + 8] = run[2]; }
     if (ec1 < nc) { part[ec1][gid] = run[1]; part[ec1][gid + 8] = run[3]; }
+#endif
 }
 
 template<int KIND, int NWARP>

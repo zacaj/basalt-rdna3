@@ -6,7 +6,13 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Todos (higher priority first)
 
-- [ ] [feat][stq][qwen4] test /mnt/3TB-D/models/Qwen4-35B-A3B-STQ-4.000bpw-24GB-florian862-art.basalt
+- [ ] [correctness][stq][qwen4] STQ-4.000bpw pack follow-ups (runs since 2026-12-23, see DONE): check what the FP8 ->
+  8-bit HC requantize costs in quality.  (MTP vs no-spec greedy replies diverge after ~230 characters on EXL3 too, so
+  that is not STQ's.)
+- [ ] [perf][decode][stq][qwen4] STQ vs EXL3, what is left (2026-12-23; MTP 9.5 vs 8.7 ms/token, no-spec equal): int8
+  GEMVs of 4+ columns run 3 columns a launch (0.77 ms/token in MTP); a wide kernel would read the weights once.  The
+  pack's own drafter is not the lever: with the EXL3 pack's grafted on, drafts lengthen (2.3 -> 3.5 a window on code)
+  but t/s barely moves (code 117 -> 114, code-25k 102 -> 110, prose 89 -> 85).
 - [ ] [correctness][perf][qwen4] `q80_vhead.cu`: upstream dropped `kWideMt`; the fork's HIP `kWideMt=1` (keeps the q80p wide pass within 64 KiB LDS) was not re-applied in the rebase.  Check the
       wide pass's shared memory on gfx11 (may fail to launch or lose occupancy), re-apply if needed.
 - [ ] [feat][perf][mistral5] vocab-proxy head (`mx_vhead`: `mx_vscore_kernel`, `mx_packed32`): `mx_vhead_supported` returns false on HIP, so decode scores the full head.  A gfx11 port
