@@ -15,6 +15,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include "basalt/kernels/ptx_compat.cuh"
 
 namespace basalt::kernels {
@@ -72,19 +73,6 @@ __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], 
     ::basalt::kernels::mma_m16n8k16_f16_acc(d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], b0, b1);
 }
 
-// band_rows' accumulator product.  On gfx11 C keeps the WMMA's layout (no lane shuffles): lane l's d[i] is output
-// l & 15 of B column 2 i + (l >> 4).  Elsewhere it is mma16816's: outputs l / 4 (+ 8) of columns 2 (l % 4) (+ 1).
-#if defined(__HIP_PLATFORM_AMD__) && defined(__GFX11__)
-constexpr bool kRowsNativeC = true;
-__device__ __forceinline__ void rows_mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    ::basalt::kernels::hip_wmma::mma_m16n8k16_f16_native_c(d, a[0], a[1], a[2], a[3], b0, b1);
-}
-#else
-constexpr bool kRowsNativeC = false;
-__device__ __forceinline__ void rows_mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    mma16816(d, a, b0, b1);
-}
-#endif
 
 // One tile's A fragment from lane l's eight states.  mul1: lane l's eight steps are outputs l / 4 (steps 0..3) and
 // l / 4 + 8 (steps 4..7) against inputs 2 (l % 4) + {0, 1, 8, 9}, the fragment's rows g, g + 8 and columns 2 t,
@@ -115,14 +103,102 @@ __device__ __forceinline__ void tile_frag(const uint32_t (&st)[8], uint32_t (&a)
     }
 }
 
+// One tile's product of its A fragment (`a`, tile_frag's) with the entries' activations into the lane's accumulators,
+// for the rows kernels below.
+#if defined(__HIP_PLATFORM_AMD__) && defined(__GFX11__)
+// gfx11 takes no tensor cores here: a 16 x 16 x 16 WMMA has 16 columns and an entry fills two (hi and lo), so for the
+// few entries an expert has in a window it idles most of the unit; the kernel was bound by exactly that.  Each lane sums
+// its two output rows (gid and gid + 8, against its four inputs 2 tig + {0, 1, 8, 9}) over COLS (1, 2 or 4) entries
+// with v_dot2, and thin_part adds the four lanes of a row after the last block.  d[c] is row gid of entry c's hi part,
+// d[COLS + c] row gid + 8, d[2 COLS + c] and d[3 COLS + c] the same of its lo part: hi and lo stay apart to the end, as
+// with the mma, so that the block sums stay exact and do not depend on how the blocks are split over warps.  An entry's
+// sums are the same sequence whatever COLS and the other entries: its result does not depend on the window's width.
+template<bool NARROW, int COLS>
+struct RowsOp {
+    static constexpr int kAcc = 4 * COLS;
+    struct Tile { int index; };
+    const uint2* __restrict__ xh[COLS];
+    const uint2* __restrict__ xl[COLS];
+    __device__ __forceinline__ RowsOp(const ActRef& x, size_t row0, int nc, int n_in, int lane) {
+#pragma unroll
+        for (int c = 0; c < COLS; ++c) {   // a column past the entries reads the last entry's row and is never written
+            const size_t xrow = (row0 + min(c, nc - 1)) * (size_t) n_in;
+            xh[c] = (const uint2*) (x.hi + xrow) + (lane & 3);
+            xl[c] = (const uint2*) (x.lo + xrow) + (lane & 3);
+        }
+    }
+    // the activations are read in add(), a tile at a time: eight tiles of eight columns would not fit the registers
+    __device__ __forceinline__ void load(int tile, Tile& t) const { t.index = tile; }
+    static __device__ __forceinline__ float dot2(float acc, uint32_t a, uint32_t b) {
+        using half2 = _Float16 __attribute__((ext_vector_type(2)));
+        return __builtin_amdgcn_fdot2(__builtin_bit_cast(half2, a), __builtin_bit_cast(half2, b), acc, false);
+    }
+    __device__ __forceinline__ void add(float (&dh)[kAcc], float (&)[kAcc], const uint32_t (&a)[4], const Tile& t) const {
+#pragma unroll
+        for (int c = 0; c < COLS; ++c) {   // a[0], a[2]: row gid's inputs; a[1], a[3]: row gid + 8's
+            const uint2 h = __ldg(xh[c] + 4 * t.index), l = __ldg(xl[c] + 4 * t.index);
+            dh[c] = dot2(dot2(dh[c], a[0], h.x), a[2], h.y);
+            dh[COLS + c] = dot2(dot2(dh[COLS + c], a[1], h.x), a[3], h.y);
+            dh[2 * COLS + c] = dot2(dot2(dh[2 * COLS + c], a[0], l.x), a[2], l.y);
+            dh[3 * COLS + c] = dot2(dot2(dh[3 * COLS + c], a[1], l.x), a[3], l.y);
+        }
+    }
+    static __device__ __forceinline__ int scale_entry(int j, int) { return j % COLS; }
+};
+
+// The bands' sums (RowsOp's accumulators, scaled) into part[entry][output]: the four lanes of a row added, then the
+// hi and lo parts.
+template<int COLS>
+__device__ __forceinline__ void thin_part(float (&rh)[4 * COLS], int nc, float (*part)[16], int lane) {
+    const int gid = lane >> 2;
+#pragma unroll
+    for (int j = 0; j < 4 * COLS; ++j) {
+        rh[j] += __shfl_xor_sync(0xffffffffu, rh[j], 1);
+        rh[j] += __shfl_xor_sync(0xffffffffu, rh[j], 2);
+    }
+    if ((lane & 3) != 0) return;
+#pragma unroll
+    for (int c = 0; c < COLS; ++c)
+        if (c < nc) part[c][gid] = rh[c] + rh[2 * COLS + c], part[c][gid + 8] = rh[COLS + c] + rh[3 * COLS + c];
+}
+#else
+// The m16n8 mma, one for the hi and lo parts of up to four entries (NARROW) or one each for five to eight.
+template<bool NARROW, int COLS>
+struct RowsOp {
+    static constexpr int kAcc = 4;
+    struct Tile { uint2 h, l; };
+    const uint2* __restrict__ xh;
+    const uint2* __restrict__ xl;
+    __device__ __forceinline__ RowsOp(const ActRef& x, size_t row0, int nc, int n_in, int lane) {
+        const int gid = lane >> 2, tig = lane & 3;
+        const size_t xrow = (row0 + min(NARROW ? (gid & 3) : gid, nc - 1)) * (size_t) n_in;
+        xh = (const uint2*) ((NARROW && gid >= 4 ? x.lo : x.hi) + xrow) + tig;
+        xl = (const uint2*) (x.lo + xrow) + tig;
+    }
+    __device__ __forceinline__ void load(int tile, Tile& t) const {
+        t.h = __ldg(xh + 4 * tile);
+        if constexpr (!NARROW) t.l = __ldg(xl + 4 * tile);
+    }
+    __device__ __forceinline__ void add(float (&dh)[4], float (&dl)[4], const uint32_t (&a)[4], const Tile& t) const {
+        mma16816(dh, a, t.h.x, t.h.y);
+        if constexpr (!NARROW) mma16816(dl, a, t.l.x, t.l.y);
+    }
+    // the entry of accumulator j: mma16816's C columns 2 (lane % 4) (+ 1), four entries repeating in NARROW
+    static __device__ __forceinline__ int scale_entry(int j, int lane) {
+        const int tig = lane & 3, ec0 = NARROW ? (2 * tig) & 3 : 2 * tig;
+        return j & 1 ? ec0 + 1 : ec0;
+    }
+};
+#endif
+
 // One warp, blocks [b0, b1) of 128 inputs of one band of 16 outputs, entries row0 .. row0 + nc - 1 (nc <= 8) of
 // one expert: a block's tile words and activations are loaded first, then the tensor cores sum its hi and lo parts,
 // and each block's hi and lo sums are scaled into running sums, added at the end.  Up to four entries (NARROW) share
 // one mma, columns 0..3 their hi parts and 4..7 their lo parts; five to eight take an mma for the hi parts and one
 // for the lo parts, with the same sums in the same order, so an entry's result does not depend on the others.  A
 // column past the entries reads the last entry's row and is never written.  The warp's sums go to
-// part[entry][output].
-template<int K2, int N, bool NARROW>
+// part[entry][output].  (On gfx11: RowsOp's dot products instead, whatever the count.)
+template<int K2, int N, bool NARROW, int COLS = 0>
 __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, int b0, int b1, const ActRef& x,
                                           size_t row0, int nc, int n_in, float (*part)[16],
                                           uint32_t (*wsmem)[4][32], int lane, bool preloaded) {
@@ -131,18 +207,15 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
     const LW lw(lane);
     const int gid = lane >> 2, tig = lane & 3, nb = n_in / kHad;
     // the entry of B column gid, and of C columns 2 tig, 2 tig + 1
-    const int eb = NARROW ? (gid & 3) : gid, ec0 = NARROW ? (2 * tig) & 3 : 2 * tig, ec1 = ec0 + 1;
-    const size_t xrow = (row0 + min(eb, nc - 1)) * (size_t) n_in;
-    const uint2* __restrict__ xh = (const uint2*) ((NARROW && gid >= 4 ? x.lo : x.hi) + xrow) + tig;
-    const uint2* __restrict__ xl = (const uint2*) (x.lo + xrow) + tig;
-    // the entry's inverse scales for register j of d: its C column's entry (NARROW: columns 4..7 are entries 0..3 again)
-    const float* __restrict__ inv[4];
+    const int ec0 = NARROW ? (2 * tig) & 3 : 2 * tig, ec1 = ec0 + 1;
+    using Op = RowsOp<NARROW, COLS>;
+    constexpr int kAcc = Op::kAcc;
+    const Op op(x, row0, nc, n_in, lane);
+    // the entry's inverse scales for accumulator j
+    const float* __restrict__ inv[kAcc];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int e = !kRowsNativeC ? (j & 1 ? ec1 : ec0) : (2 * j + (lane >> 4)) & (NARROW ? 3 : 7);
-        inv[j] = x.inv + (row0 + min(e, nc - 1)) * (size_t) nb;
-    }
-    float rh[4] = {0.f, 0.f, 0.f, 0.f}, rl[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int j = 0; j < kAcc; ++j) inv[j] = x.inv + (row0 + min(Op::scale_entry(j, lane), nc - 1)) * (size_t) nb;
+    float rh[kAcc] = {}, rl[kAcc] = {};
     if constexpr (N > 0) {
         float* p_rl = &part[0][0];
         if (b0 < b1) {
@@ -157,16 +230,13 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
             if (!preloaded) issue_half(0, 2 * b0);
 #pragma unroll 1
             for (int b = b0; b < b1; ++b) {
-                float dh[4] = {0.f, 0.f, 0.f, 0.f}, dl[4] = {0.f, 0.f, 0.f, 0.f};
+                float dh[kAcc] = {}, dl[kAcc] = {};
                 auto do_half = [&](int half) {
                     const bool has_next = (half == 0) || (b + 1 < b1);
                     if (has_next) issue_half(half ^ 1, 2 * b + half + 1);
-                    uint2 h[4], l[4];
+                    typename Op::Tile xt[4];
 #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        h[i] = __ldg(xh + 32 * b + 16 * half + 4 * i);
-                        if constexpr (!NARROW) l[i] = __ldg(xl + 32 * b + 16 * half + 4 * i);
-                    }
+                    for (int i = 0; i < 4; ++i) op.load(8 * b + 4 * half + i, xt[i]);
                     if (has_next) rows_cp_async_wait<1>();
                     else rows_cp_async_wait<0>();
                     __syncwarp();
@@ -178,8 +248,7 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
                         for (int j = 0; j < LW::NW; ++j) w0[j] = cur[lw.idx[j]];
                         lw.states(w0, st);
                         tile_frag<K2, N>(st, a);
-                        rows_mma(dh, a, h[i].x, h[i].y);
-                        if constexpr (!NARROW) rows_mma(dl, a, l[i].x, l[i].y);
+                        op.add(dh, dl, a, xt[i]);
                     }
                     __syncwarp();
                 };
@@ -191,7 +260,7 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
                     for (int half = 0; half < 2; ++half) do_half(half);
                 }
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
+                for (int j = 0; j < kAcc; ++j) {
                     const float sc = __ldg(inv[j] + b);
                     rh[j] = fmaf(dh[j], sc, rh[j]);
                     if constexpr (!NARROW) p_rl[j * 32 + lane] = fmaf(dl[j], sc, p_rl[j * 32 + lane]);
@@ -199,19 +268,7 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
             }
         }
 #if defined(__HIP_PLATFORM_AMD__) && defined(__GFX11__)
-        // every lane holds one output of columns 2 j + (lane >> 4); NARROW: registers 2, 3 are the lo parts of 0, 1
-        float lo[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) lo[j] = NARROW ? rh[(j + 2) & 3] : (b0 < b1 ? p_rl[j * 32 + lane] : 0.f);
-        if constexpr (!NARROW) __syncwarp();
-        {
-            const int m = lane & 15, odd = lane >> 4;
-#pragma unroll
-            for (int j = 0; j < (NARROW ? 2 : 4); ++j) {
-                const int e = 2 * j + odd;
-                if (e < nc) part[e][m] = rh[j] + lo[j];
-            }
-        }
+        thin_part<COLS>(rh, nc, part, lane);
 #else
         float run[4];
 #pragma unroll
@@ -230,44 +287,33 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
 #pragma unroll 1
         for (int b = b0; b < b1; ++b) {
             const uint32_t* __restrict__ tb = tiles + (size_t) (8 * b) * tile_stride<K2, N>();
-            float sc[4];
+            float sc[kAcc];
 #pragma unroll
-            for (int j = 0; j < 4; ++j) sc[j] = __ldg(inv[j] + b);
-            float dh[4] = {0.f, 0.f, 0.f, 0.f}, dl[4] = {0.f, 0.f, 0.f, 0.f};
+            for (int j = 0; j < kAcc; ++j) sc[j] = __ldg(inv[j] + b);
+            float dh[kAcc] = {}, dl[kAcc] = {};
             uint32_t w[8][LW::NW];
-            uint2 h[8], l[8];
+            typename Op::Tile xt[8];
 #pragma unroll
             for (int i = 0; i < 8; ++i)
 #pragma unroll
                 for (int j = 0; j < LW::NW; ++j) w[i][j] = __ldg(tb + i * tile_stride<K2, N>() + lw.idx[j]);
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                h[i] = __ldg(xh + 32 * b + 4 * i);
-                if constexpr (!NARROW) l[i] = __ldg(xl + 32 * b + 4 * i);
-            }
+            for (int i = 0; i < 8; ++i) op.load(8 * b + i, xt[i]);
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 uint32_t st[8], a[4];
                 lw.states(w[i], st);
                 tile_frag<K2, N>(st, a);
-                rows_mma(dh, a, h[i].x, h[i].y);
-                if constexpr (!NARROW) rows_mma(dl, a, l[i].x, l[i].y);
+                op.add(dh, dl, a, xt[i]);
             }
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
+            for (int j = 0; j < kAcc; ++j) {
                 rh[j] = fmaf(dh[j], sc[j], rh[j]);
                 if constexpr (!NARROW) rl[j] = fmaf(dl[j], sc[j], rl[j]);
             }
         }
 #if defined(__HIP_PLATFORM_AMD__) && defined(__GFX11__)
-        {   // every lane holds one output of columns 2 j + (lane >> 4); NARROW: registers 2, 3 are the lo parts of 0, 1
-            const int m = lane & 15, odd = lane >> 4;
-#pragma unroll
-            for (int j = 0; j < (NARROW ? 2 : 4); ++j) {
-                const int e = 2 * j + odd;
-                if (e < nc) part[e][m] = rh[j] + (NARROW ? rh[j + 2] : rl[j]);
-            }
-        }
+        thin_part<COLS>(rh, nc, part, lane);
 #else
         float run[4];
 #pragma unroll
@@ -280,6 +326,29 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
     }
 }
 
+// The entries of one expert a band block takes a pass.  gfx11 takes four: eight columns of dot products do not fit the
+// registers (the kernels spilled).
+#if defined(__HIP_PLATFORM_AMD__) && defined(__GFX11__)
+constexpr int kRowsEntries = 4;
+#else
+constexpr int kRowsEntries = 8;
+#endif
+
+// Calls f with band_rows' width for nc (1 .. kRowsEntries) entries as (NARROW, COLS) constants: gfx11 sums 1, 2 or 4
+// entries with dot products (COLS, NARROW unused), elsewhere one mma for up to four entries, two above.
+template<typename F>
+__device__ __forceinline__ void rows_by_width(int nc, F& f) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__GFX11__)
+    constexpr std::true_type yes{};
+    if (nc == 1) f(yes, std::integral_constant<int, 1>{});
+    else if (nc == 2) f(yes, std::integral_constant<int, 2>{});
+    else f(yes, std::integral_constant<int, 4>{});
+#else
+    if (nc <= 4) f(std::true_type{}, std::integral_constant<int, 0>{});
+    else f(std::false_type{}, std::integral_constant<int, 0>{});
+#endif
+}
+
 // Up to 8 entries of one expert on one band: each of the block's NWARP warps takes a run of the band's 128-input
 // blocks, and their sums are added in warp order.
 template<int K2, int N, int NWARP>
@@ -288,12 +357,12 @@ __device__ __forceinline__ void band_entries(const uint32_t* __restrict__ tiles,
                                              float (*part)[8][16], uint32_t (*wsmem)[2][4][32], bool preloaded,
                                              bool more) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nb = n_in / kHad;
-    if (nc <= 4)
-        band_rows<K2, N, true>(tiles, warp * nb / NWARP, (warp + 1) * nb / NWARP, x, row0, nc, n_in, part[warp],
-                               N > 0 ? wsmem[warp] : nullptr, lane, preloaded);
-    else
-        band_rows<K2, N, false>(tiles, warp * nb / NWARP, (warp + 1) * nb / NWARP, x, row0, nc, n_in, part[warp],
-                                N > 0 ? wsmem[warp] : nullptr, lane, preloaded);
+    auto rows = [&](auto narrow, auto cols) {
+        band_rows<K2, N, decltype(narrow)::value, decltype(cols)::value>(
+            tiles, warp * nb / NWARP, (warp + 1) * nb / NWARP, x, row0, nc, n_in, part[warp],
+            N > 0 ? wsmem[warp] : nullptr, lane, preloaded);
+    };
+    rows_by_width(nc, rows);
     __syncthreads();
     if (threadIdx.x < 16 * nc) {
         const int c = threadIdx.x >> 4, o = threadIdx.x & 15;
@@ -355,10 +424,10 @@ __device__ __forceinline__ void exl3_rows_stage(const RowsArgs& a, unsigned bx, 
                                 band_words<K2, N>(band, kt_n);
         const int e0 = a.grp_start[g], e1 = a.grp_start[g + 1];
         const bool more_groups = bi + (int) gridDim.y < ng;
-        for (int e = e0; e < e1; e += 8)
-            band_entries<K2, N, NWARP>(tiles, xm, (size_t) e, min(8, e1 - e), a.n_in, om + (size_t) e * a.n_out, a.n_out,
+        for (int e = e0; e < e1; e += kRowsEntries)
+            band_entries<K2, N, NWARP>(tiles, xm, (size_t) e, min(kRowsEntries, e1 - e), a.n_in, om + (size_t) e * a.n_out, a.n_out,
                                        band, part, wsmem, preloaded && (bi == (int) by) && (e == e0),
-                                       e + 8 < e1 || more_groups);
+                                       e + kRowsEntries < e1 || more_groups);
     }
 }
 
@@ -456,7 +525,7 @@ struct PairLaneWin {
     }
 };
 
-template<int KIND, bool NARROW>
+template<int KIND, bool NARROW, int COLS = 0>
 __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ tiles, int n, uint32_t mult,
                                                    uint32_t mask0, uint32_t mask1, int b0, int b1, const ActRef& x,
                                                    size_t row0, int nc, int n_in, float (*part)[16],
@@ -465,18 +534,15 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
     const LW lw(lane, n);
     const int W = n >> 1;
     const int gid = lane >> 2, tig = lane & 3, nb = n_in / kHad;
-    const int eb = NARROW ? (gid & 3) : gid, ec0 = NARROW ? (2 * tig) & 3 : 2 * tig, ec1 = ec0 + 1;
-    const size_t xrow = (row0 + min(eb, nc - 1)) * (size_t) n_in;
-    const uint2* __restrict__ xh = (const uint2*) ((NARROW && gid >= 4 ? x.lo : x.hi) + xrow) + tig;
-    const uint2* __restrict__ xl = (const uint2*) (x.lo + xrow) + tig;
-    // the entry's inverse scales for register j of d (rows_mma's C layout, as band_rows)
-    const float* __restrict__ inv[4];
+    const int ec0 = NARROW ? (2 * tig) & 3 : 2 * tig, ec1 = ec0 + 1;
+    using Op = RowsOp<NARROW, COLS>;
+    constexpr int kAcc = Op::kAcc;
+    const Op op(x, row0, nc, n_in, lane);
+    // the entry's inverse scales for accumulator j (as band_rows)
+    const float* __restrict__ inv[kAcc];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int e = !kRowsNativeC ? (j & 1 ? ec1 : ec0) : (2 * j + (lane >> 4)) & (NARROW ? 3 : 7);
-        inv[j] = x.inv + (row0 + min(e, nc - 1)) * (size_t) nb;
-    }
-    float rh[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int j = 0; j < kAcc; ++j) inv[j] = x.inv + (row0 + min(Op::scale_entry(j, lane), nc - 1)) * (size_t) nb;
+    float rh[kAcc] = {};
     float* p_rl = &part[0][0];
     if (b0 < b1) {
         if constexpr (!NARROW) {
@@ -490,16 +556,13 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
         if (!preloaded) issue_half(0, 2 * b0);
 #pragma unroll 1
         for (int b = b0; b < b1; ++b) {
-            float dh[4] = {0.f, 0.f, 0.f, 0.f}, dl[4] = {0.f, 0.f, 0.f, 0.f};
+            float dh[kAcc] = {}, dl[kAcc] = {};
             auto do_half = [&](int half) {
                 const bool has_next = (half == 0) || (b + 1 < b1);
                 if (has_next) issue_half(half ^ 1, 2 * b + half + 1);
-                uint2 h[4], l[4];
+                typename Op::Tile xt[4];
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    h[i] = __ldg(xh + 32 * b + 16 * half + 4 * i);
-                    if constexpr (!NARROW) l[i] = __ldg(xl + 32 * b + 16 * half + 4 * i);
-                }
+                for (int i = 0; i < 4; ++i) op.load(8 * b + 4 * half + i, xt[i]);
                 if (has_next) rows_cp_async_wait<1>();
                 else rows_cp_async_wait<0>();
                 __syncwarp();
@@ -510,8 +573,7 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
 #pragma unroll
                     for (int j = 0; j < LW::NW; ++j) w0[j] = cur[lw.idx[j]];
                     lw.frag(w0, mult, mask0, mask1, a);
-                    rows_mma(dh, a, h[i].x, h[i].y);
-                    if constexpr (!NARROW) rows_mma(dl, a, l[i].x, l[i].y);
+                    op.add(dh, dl, a, xt[i]);
                 }
                 __syncwarp();
             };
@@ -523,7 +585,7 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
                 for (int half = 0; half < 2; ++half) do_half(half);
             }
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
+            for (int j = 0; j < kAcc; ++j) {
                 const float sc = __ldg(inv[j] + b);
                 rh[j] = fmaf(dh[j], sc, rh[j]);
                 if constexpr (!NARROW) p_rl[j * 32 + lane] = fmaf(dl[j], sc, p_rl[j * 32 + lane]);
@@ -531,17 +593,7 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
         }
     }
 #if defined(__HIP_PLATFORM_AMD__) && defined(__GFX11__)
-    // every lane holds one output of columns 2 j + (lane >> 4); NARROW: registers 2, 3 are the lo parts of 0, 1
-    float lo[4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) lo[j] = NARROW ? rh[(j + 2) & 3] : (b0 < b1 ? p_rl[j * 32 + lane] : 0.f);
-    if constexpr (!NARROW) __syncwarp();   // p_rl shares part's storage
-    const int m = lane & 15, odd = lane >> 4;
-#pragma unroll
-    for (int j = 0; j < (NARROW ? 2 : 4); ++j) {
-        const int e = 2 * j + odd;
-        if (e < nc) part[e][m] = rh[j] + lo[j];
-    }
+    thin_part<COLS>(rh, nc, part, lane);
 #else
     float run[4];
 #pragma unroll
@@ -563,12 +615,12 @@ __device__ __forceinline__ void band_entries_pair_dyn(const uint32_t* __restrict
                                                       float (*part)[8][16], uint32_t (*wsmem)[2][4][32], bool preloaded,
                                                       bool more) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nb = n_in / kHad;
-    if (nc <= 4)
-        band_rows_pair_dyn<KIND, true>(tiles, n, mult, mask0, mask1, warp * nb / NWARP, (warp + 1) * nb / NWARP, x,
-                                       row0, nc, n_in, part[warp], wsmem[warp], lane, preloaded);
-    else
-        band_rows_pair_dyn<KIND, false>(tiles, n, mult, mask0, mask1, warp * nb / NWARP, (warp + 1) * nb / NWARP, x,
-                                        row0, nc, n_in, part[warp], wsmem[warp], lane, preloaded);
+    auto rows = [&](auto narrow, auto cols) {
+        band_rows_pair_dyn<KIND, decltype(narrow)::value, decltype(cols)::value>(
+            tiles, n, mult, mask0, mask1, warp * nb / NWARP, (warp + 1) * nb / NWARP, x, row0, nc, n_in, part[warp],
+            wsmem[warp], lane, preloaded);
+    };
+    rows_by_width(nc, rows);
     __syncthreads();
     if (threadIdx.x < 16 * nc) {
         const int c = threadIdx.x >> 4, o = threadIdx.x & 15;
@@ -619,17 +671,17 @@ __device__ __forceinline__ void exl3_pair_rows_v8_stage(const PairV8Args& a, uns
         const int e0 = a.grp_start[g], e1 = a.grp_start[g + 1];
         const bool more_groups = gi + (int) gridDim.y < a.total_groups;
         if (n <= 42) {
-            for (int e = e0; e < e1; e += 8)
-                band_entries_pair_dyn<1, NWARP>(tiles, n, bk.mult, bk.mask0, bk.mask1, xm, (size_t) e, min(8, e1 - e),
+            for (int e = e0; e < e1; e += kRowsEntries)
+                band_entries_pair_dyn<1, NWARP>(tiles, n, bk.mult, bk.mask0, bk.mask1, xm, (size_t) e, min(kRowsEntries, e1 - e),
                                                 a.n_in, om + (size_t) e * a.n_out, a.n_out, band, part, wsmem,
                                                 preloaded && (gi == (int) by) && (e == e0),
-                                                e + 8 < e1 || more_groups);
+                                                e + kRowsEntries < e1 || more_groups);
         } else {
-            for (int e = e0; e < e1; e += 8)
-                band_entries_pair_dyn<2, NWARP>(tiles, n, bk.mult, bk.mask0, bk.mask1, xm, (size_t) e, min(8, e1 - e),
+            for (int e = e0; e < e1; e += kRowsEntries)
+                band_entries_pair_dyn<2, NWARP>(tiles, n, bk.mult, bk.mask0, bk.mask1, xm, (size_t) e, min(kRowsEntries, e1 - e),
                                                 a.n_in, om + (size_t) e * a.n_out, a.n_out, band, part, wsmem,
                                                 preloaded && (gi == (int) by) && (e == e0),
-                                                e + 8 < e1 || more_groups);
+                                                e + kRowsEntries < e1 || more_groups);
         }
     }
 }
@@ -703,17 +755,17 @@ __device__ __forceinline__ void exl3_pair_rows_v8_dev_stage(const PairV8DevArgs&
         const uint32_t* tiles = (const uint32_t*) (a.grp_ptr[g] + moff) + bwords;
         const bool more_groups = g + (int) gridDim.y < ng;
         if (n <= 42) {
-            for (int e = e0; e < e1; e += 8)
-                band_entries_pair_dyn<1, NWARP>(tiles, n, mult, mask0, mask1, xm, (size_t) e, min(8, e1 - e),
+            for (int e = e0; e < e1; e += kRowsEntries)
+                band_entries_pair_dyn<1, NWARP>(tiles, n, mult, mask0, mask1, xm, (size_t) e, min(kRowsEntries, e1 - e),
                                                 a.n_in, om + (size_t) e * a.n_out, a.n_out, band, part, wsmem,
                                                 preloaded && (g == (int) by) && (e == e0),
-                                                e + 8 < e1 || more_groups);
+                                                e + kRowsEntries < e1 || more_groups);
         } else {
-            for (int e = e0; e < e1; e += 8)
-                band_entries_pair_dyn<2, NWARP>(tiles, n, mult, mask0, mask1, xm, (size_t) e, min(8, e1 - e),
+            for (int e = e0; e < e1; e += kRowsEntries)
+                band_entries_pair_dyn<2, NWARP>(tiles, n, mult, mask0, mask1, xm, (size_t) e, min(kRowsEntries, e1 - e),
                                                 a.n_in, om + (size_t) e * a.n_out, a.n_out, band, part, wsmem,
                                                 preloaded && (g == (int) by) && (e == e0),
-                                                e + 8 < e1 || more_groups);
+                                                e + kRowsEntries < e1 || more_groups);
         }
     }
 }

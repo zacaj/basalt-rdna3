@@ -2,6 +2,7 @@
 // launches, the multi-rate PAIR1 launch and the dequantizer launch.
 #pragma once
 
+#include <cstring>
 #include "exl3_band_pair.cuh"
 #include "exl3_dequant.cuh"
 #include "exl3_rows.cuh"
@@ -66,10 +67,28 @@ void launch_pair_v8_w(const dim3& grid, cudaStream_t s, const PairV8Args& a, boo
     }
 }
 
+// Whether the rows kernels sum with dot products (gfx11, exl3_rows.cuh).  The band-pair kernel sums with the mma, whose
+// results differ by rounding, so it is not used there: an entry's result must not depend on the kernel it lands in.
+// (Asked of the device: __GFX11__ exists only in the device pass.)
+bool rows_use_dot2() {
+#if defined(__HIP_PLATFORM_AMD__)
+    static const bool is_gfx11 = [] {
+        int dev = 0;
+        cudaDeviceProp p{};
+        return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+               std::strncmp(p.gcnArchName, "gfx11", 5) == 0;
+    }();
+    return is_gfx11;
+#else
+    return false;
+#endif
+}
+
 void dispatch_pair_v8(const PairV8Args& a, bool low_rate, cudaStream_t s) {
     // Use the zero-spill band-pair cp.async kernel whenever the band-pair grid stays well-populated (>= 512 blocks).
     const int gy = a.total_groups > 65535 ? 65535 : a.total_groups;
-    const bool use_band_pair = (a.n_out % 32 == 0) && ((long long) a.n_mat * (a.n_out / 32) * gy >= 512);
+    const bool use_band_pair =
+        !rows_use_dot2() && (a.n_out % 32 == 0) && ((long long) a.n_mat * (a.n_out / 32) * gy >= 512);
     const dim3 grid((unsigned) (a.n_mat * (a.n_out / (use_band_pair ? 32 : 16))), (unsigned) gy);
     const int nb = a.n_in / kHad;
     if (nb % 4 == 0) launch_pair_v8_w<4>(grid, s, a, use_band_pair, low_rate);
