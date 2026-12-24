@@ -14,8 +14,9 @@
 
 int main() {
     namespace K = basalt::kernels;
-    const int shapes[][2] = {{6656, 4096}, {6656, 1024}, {4096, 6656}, {6656, 19968}, {19968, 6656}, {1536, 48}};
-    const int cols[] = {3, 16, 64, 100, 128, 256};
+    // {256, 4112}: one K block and a row count that is not a multiple of the kernel's 32-row step; {768, 1552}: an odd block count
+    const int shapes[][2] = {{6656, 4096}, {6656, 1024}, {4096, 6656}, {6656, 19968}, {19968, 6656}, {1536, 48}, {256, 4112}, {768, 1552}};
+    const int cols[] = {3, 13, 16, 24, 64, 100, 128, 256};
     std::mt19937 rng(7);
     bool ok = true;
     cudaStream_t s = nullptr;
