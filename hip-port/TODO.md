@@ -6,9 +6,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Todos (higher priority first)
 
-- [ ] [perf][mtp][qwen4] the MTP draft head is an exact pass over the whole vocabulary per draft step: on Gyro-M
-  (Q8_0 head) `q80p_rows_kernel<64,1>` is 514 ms of a 4.1 s decode (12%, ~0.9 ms a step, 2026-12-24 profile).  A proxy or
-  screened draft head would cut most of it (the q80 screen exists for the DFlash 2 drafter).
 - [ ] [correctness][mtp][dflash2][swift] greedy replies depend on the drafter (2026-12-24): one prompt, temp 0, the Swift pack's
   own MTP vs its own DFlash2 differ from character 328; its DFlash2 vs the GGUF DFlash2 from 661.  Qwen4-35B-A3B IQ3_XXS
   gave identical replies with MTP, borrowed MTP and DFlash2.  docs/models say greedy output is bitwise the same with
@@ -18,6 +15,8 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   2026-12-24: one such place found: the INT8 `verify_attn` two-row packets (the native WMMA path, any window of 2+ rows) are
   not bitwise the rows alone: `build-hip/qsa_verify_attn_parity 0` fails 4 of its 10 INT8 cases with "MISMATCH vs one-row
   calls" (NVFP4, a row a block on the same kernel, passes all 10; ctest has the test disabled on AMD, which hid it).
+  2026-12-24: a short reproducer on Qwen4 IQ3_XXS: the French translation prompt in
+  `~/tmp/llama-ab/basalt-mtphead/greedy.py` (temp 0) gives different text at no-spec, spec 2, spec 4 and spec 8.
 - [ ] [correctness][kv][serve][qwen27] a turn read from a restored conversation is not bit-identical to the same turn continued in
   its slot (2026-12-24, max-running 1 or 2; `prompt-cache 0` is deterministic): first-token logprob -0.027550 in the slot, -0.027695
   after evicting with a 24-token request, -0.027550 again after evicting with a 953-token one; -0.025725 in slot 2.  Text stays

@@ -4,6 +4,25 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [perf][mtp][qwen4] the MTP draft head was an exact pass over the whole vocabulary (2026-12-24).  Not a kernel
+  problem: none of the local qwen4 packs carries `mtp/draft_vocab` (the GGUF and `--sections-from` routes do not add it;
+  only `--checkpoint` conversion does), so the shipped `data/draft-vocab/qwen4-mtp.txt` (24,000 ids) was never used.  An
+  A3B pack without the section now gets that list at load for its MTP drafter (`--draft-vocab none` = the whole head;
+  packs with a DFlash2/DMTP section are left alone).  Served `bench.py`, spec 4, 3 runs an arm, 2-3 arms, median t/s:
+
+  | pack (draft head) | code | prose | code-25k | accepted (code) |
+  |---|---|---|---|---|
+  | Gyro-M (Q8_0), before -> after | 165 -> 194 | 106 -> 120 | 155 -> 177 | 0.79 -> 0.79 |
+  | IQ3_XXS (Q6_K), before -> after | 161 -> 179 | 111 -> 124 | 147 -> 159 | 0.76 -> 0.745 |
+
+  A Q6_K head also got the 512 context rows (tokens of the prompt and the reply that the list lacks) at the 2048 width:
+  without them IQ3 code accepted 0.70 and ran at 169.  Code on IQ3 still accepts slightly less than over the whole head
+  (code-25k 0.775 -> 0.74): names the list lacks and the conversation has not shown.
+  Greedy replies: 3 of 4 short prompts identical; the fourth differs from 1064 characters on IQ3, where no-spec, spec 2,
+  spec 4 and spec 8 all differ from each other too (the window-width item in TODO).
+  Other drafters: Inkling2 already uses its shipped list.  qwen35's DFlash2 scores all 248,320 Q5_K rows (its short list
+  covers NVFP4/F8 heads only); profiled, verify and draft head passes together are 8.5% of decode, so the drafter's share
+  is about 4%: left.  Scripts and logs: `~/tmp/llama-ab/basalt-mtphead/`.
 - [x] [dense][perf][inkling2] first optimization pass (2026-12-24; `bench.py`, 3 runs, tok/s, before -> after):
 
   | | code | prose | code-25k decode | 25k read |
