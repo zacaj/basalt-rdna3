@@ -432,9 +432,17 @@ inline hipError_t cudaMemcpy2DAsync(void* dst, size_t dpitch, const void* src, s
     (void) hipGetLastError();
     return basalt_memcpy2d_rows(dst, dpitch, src, spitch, width, height, kind, stream, true);
 }
-#ifndef cudaMemset2DAsync
-#define cudaMemset2DAsync hipMemset2DAsync
-#endif
+// hipMemset2DAsync refuses the same ranges: a refused fill is redone one row at a time
+inline hipError_t cudaMemset2DAsync(void* dst, size_t pitch, int value, size_t width, size_t height, hipStream_t stream = nullptr) {
+    const hipError_t e = hipMemset2DAsync(dst, pitch, value, width, height, stream);
+    if (e != hipErrorInvalidValue || width == 0 || height == 0 || width > pitch) return e;
+    (void) hipGetLastError();
+    for (size_t r = 0; r < height; ++r) {
+        const hipError_t re = hipMemsetAsync(static_cast<char*>(dst) + r * pitch, value, width, stream);
+        if (re != hipSuccess) return re;
+    }
+    return hipSuccess;
+}
 #ifndef cudaMemcpyPeer
 #define cudaMemcpyPeer hipMemcpyPeer
 #endif
