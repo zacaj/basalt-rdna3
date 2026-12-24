@@ -1018,14 +1018,24 @@ void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state
 }
 
 void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
-    if (n_tok < 1 || n_tok > kSegMaxT || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || !a.o ||
+    if (n_tok < 1 || n_tok > kSplitMaxT || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || !a.o ||
         mapped_heads(a) < 1) {
         basalt::log::error("basalt", "dec_gdn_rec_split: invalid arguments");
         std::exit(1);
     }
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
-    by_width<SplitK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
+    const auto launch = [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); };
+#if defined(BASALT_HIP)
+    if (n_tok > kSegMaxT) {
+        if (a.n_embd == 5120) launch(rec_split_kernel<kRecBlockRows, 20>);
+        else if (a.n_embd == 2048) launch(rec_split_kernel<kRecBlockRows, 8>);
+        else launch(rec_split_kernel<kRecBlockRows, 10>);
+        check_gdn(cudaGetLastError(), "dec_gdn_rec_split");
+        return;
+    }
+#endif
+    by_width<SplitK>(a.n_embd, n_tok, launch);
     check_gdn(cudaGetLastError(), "dec_gdn_rec_split");
 }
 

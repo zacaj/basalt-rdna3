@@ -26,7 +26,12 @@ namespace dec_gdn_parity_test {
 
 bool parity_gdnf(cudaStream_t s) {
   bool ok = true;
-  for (g_gdnf = 1; g_gdnf <= 3; ++g_gdnf) {
+#if defined(BASALT_HIP)
+  constexpr int kFirstMode = 2;   // mode 1 is the cluster recurrence
+#else
+  constexpr int kFirstMode = 1;
+#endif
+  for (g_gdnf = kFirstMode; g_gdnf <= 3; ++g_gdnf) {
     std::mt19937 rng(43);
     const int combos[5][3] = {{14, 23, 14}, {23, 21, 13}, {12, 14, 21}, {13, 12, 23}, {14, 13, 12}};
     Bufs r = make_bufs(), n = make_bufs(), w8 = make_bufs();
@@ -34,7 +39,7 @@ bool parity_gdnf(cudaStream_t s) {
         Layer L = make_layer(cb[0], cb[1], cb[2], rng);
         const std::vector<float> st0 = down(L.state, (size_t) S * HV * S + (size_t) C * 3);
         float* x = upload(randn((size_t) kVerifyMaxT * N, 1.f, rng));
-        const int max_t = g_gdnf == 1 ? kVerifySegMaxT : basalt::kernels::kSegMaxT;   // the split kernels hold kSegMaxT rows
+        const int max_t = g_gdnf == 1 ? kVerifySegMaxT : basalt::kernels::kSplitMaxT;   // the split kernels hold kSplitMaxT rows
         clear(w8, s);
         run_gdnf(L, x, w8, max_t, s);
         for (int T = 1; T <= max_t; ++T) {
@@ -285,7 +290,9 @@ int main(int argc, char** argv) {
     int dev = 0;
     cudaDeviceProp p{};
     CK(cudaGetDeviceProperties(&p, dev));
+#if !defined(BASALT_HIP)
     if (p.major < 9) { std::printf("dec_gdn_parity: needs thread-block clusters (compute capability %d.%d)\n", p.major, p.minor); return 77; }
+#endif
     std::printf("%s: %d SMs, L2 %d MB, smem/block opt-in %zu KB\n", p.name, p.multiProcessorCount, p.l2CacheSize >> 20,
                 p.sharedMemPerBlockOptin >> 10);
     cudaStream_t s;
@@ -294,8 +301,15 @@ int main(int argc, char** argv) {
     CK(cudaStreamCreateWithFlags(&g_side, cudaStreamNonBlocking));
     CK(cudaEventCreateWithFlags(&g_fork, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&g_join, cudaEventDisableTiming));
+#if defined(BASALT_HIP)
+    // the lone split recurrence is the one path here RDNA has; the rest needs thread-block clusters
+    const bool ok = parity_gdnf(s);
+    std::printf("dec_gdn_parity: %s\n", ok ? "PASS (bitwise, columns independent of T)" : "FAIL");
+    return ok ? 0 : 1;
+#else
     const bool ok = mode == "--bench-only" || (parity_gdnf(s) && parity_seg(s) && parity_wide(s, mode == "--bench") && parity_ple_hist(s));
     if (mode != "--bench-only") std::printf("dec_gdn_parity: %s\n", ok ? "PASS (bitwise, columns independent of T)" : "FAIL");
     if (ok && (mode == "--bench" || mode == "--bench-only")) { bench_seg(s); bench(s); }
     return ok ? 0 : 1;
+#endif
 }
