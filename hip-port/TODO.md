@@ -6,13 +6,13 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Todos (higher priority first)
 
-- [ ] [perf][gyro][stq][exl3] generate a set of qwen4 packs where everything is identical except for which of the trellis types you use, so that we can evaluate the performance without any side effects (liek different mtp, or different dense weights or up/down, etc if any of those aren't trellis).  do an optimization pass over each of these.
-  Note (2026-12-24, after Gyro, see DONE): the Gyro GGUFs' dense weights are all Q8_0 (1.88 GB; the IQ3 pack's are
-  Q8_0 + Q6_K), so "identical" packs must take dense, MTP and PLE from one source and swap only the experts.
 - [ ] [perf][decode][stq][qwen4] STQ vs EXL3, what is left (2026-12-23; MTP 9.5 vs 8.7 ms/token, no-spec equal): int8
   GEMVs of 4+ columns run 3 columns a launch (0.77 ms/token in MTP); a wide kernel would read the weights once.  The
   pack's own drafter is not the lever: with the EXL3 pack's grafted on, drafts lengthen (2.3 -> 3.5 a window on code)
   but t/s barely moves (code 117 -> 114, code-25k 102 -> 110, prose 89 -> 85).
+  2026-12-24, after the dot-product rows kernels (DONE, trellis packs): same experts-only packs, MTP code/prose/code-25k
+  EXL3 154/105/134, STQ 144/99/134; no-spec 92/92/90 vs 91/91/89.  In a profile from before that change the 3-column
+  `native_small_q80` launches were 63 ms of 4.15 s busy (1.5%): re-profile before writing a wide kernel.
 - [ ] [correctness][perf][qwen4] `q80_vhead.cu`: upstream dropped `kWideMt`; the fork's HIP `kWideMt=1` (keeps the q80p wide pass within 64 KiB LDS) was not re-applied in the rebase.  Check the
       wide pass's shared memory on gfx11 (may fail to launch or lose occupancy), re-apply if needed.
 - [ ] [feat][perf][mistral5] vocab-proxy head (`mx_vhead`: `mx_vscore_kernel`, `mx_packed32`): `mx_vhead_supported` returns false on HIP, so decode scores the full head.  A gfx11 port
@@ -25,6 +25,8 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   own MTP vs its own DFlash2 differ from character 328; its DFlash2 vs the GGUF DFlash2 from 661.  Qwen4-35B-A3B IQ3_XXS
   gave identical replies with MTP, borrowed MTP and DFlash2.  docs/models say greedy output is bitwise the same with
   drafting on or off: on HIP a window's width or composition seems to reach the values (EXL3 MTP vs no-spec diverged too).
+  2026-12-24: the EXL3/STQ rows kernels are width-independent (`exl3_rows_parity`), and MTP vs no-spec still differs
+  (EXL3 on 3 of 4 short prompts, STQ on 2 of 4): the dependence is elsewhere.
 - [ ] [bug][mtp][serve][qwen4] crash after running prose x5 and code-25k x5 on qwen4-iq3:
       [server] error: engine reported mtp: spilling the working K/V failed
       [server] s1 done  pp=55/0c  tg=0  end=error
@@ -111,7 +113,8 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [trap][correctness][qwen4][mistral5][dsv4] trapped Blackwell kernels not yet reached: `gqa_mma` f16-accumulate MMA, qsa_prompt_union_tile (non-gfx11 only).  Audit 2026-12-23: `gdn_gating_proj` (cluster) was a silently EMPTY kernel on HIP; now the host launchers exit with a message and the kernel has the fault marker.  The two raw `__trap()` sites compiled on HIP (`sampler_split.cuh` k>kSelMax, `mmq.cuh` unused specialization) now use the marker there.
 - [ ] [bug][kv][swift][serve] kv=fp8 fails to load swift (int8 works): [server] error: Swift-Flash-Next-IQ3_XXS did not load: qsa_dec_attn: shared-memory opt-in failed: invalid argument; SIGABRT in idle
 - [ ] [perf][decode][glimmer][kv] Flash attention: no kernel unit test vs `attn_decode` on random caches; fp8/nvfp4 caches, tree windows and batched segments fall back to the decode kernels; the decode kernels still run on ptx_compat's emulated m16n8k16.
-- [ ] [perf][decode][exl3][qwen4] EXL3 decode speed on gfx1100 (the 0.41-0.45x figure is stale: 2026-12-22 measured ~0.79x, see DONE; still open: KLD and a profile).  Qwen4-35B-A3B EXL3-4.17 (experts 15.1 GiB, same as IQ4_XS) was 0.41-0.45x IQ4_XS (code 74 vs 164 tok/s, prose 47 vs 114; MTP acceptance 47% vs 56% on prose). Profile it (rocprof the decode step) to see which EXL3 kernels dominate, then tune; also run a KLD comparison against IQ4_XS. Pack: `~/models/Qwen4-35B-A3B-EXL3-4.17.basalt` (converted from turboderp 4.17bpw_h5_ng8 onto the NVFP4 base); A/B harness: scratchpad `ab_serve_cfg2.py` (`AB_CFG_A`/`AB_CFG_B`).
+- [ ] [correctness][exl3][qwen4] EXL3 4.17: run a KLD comparison against IQ4_XS.  (The speed half is done: profiled and
+  tuned 2026-12-24, level with IQ4_XS, see DONE, trellis packs.)
 - [ ] [perf][decode][qwen4] sm_80 mma "wide" GEMV kernels for multi-row windows (`native_mmvq_wide_*`, `native_gu_mma`, `iq4xs_mma`, `q80_mma`): AMD runs the multi-column dp4a fallbacks. NOT deferred: being measured via the served spec-3 profile (see below).
 - [ ] [perf][decode][dsv4] Decode CPU experts: ~28% of the profiled window is the GPU waiting. Pool bandwidth (engine's "TIER final" line): 7 workers 48 GB/s, 13 (auto)
   61-63, 19 50. Raw AVX2 read on idle RAM: 1 thread 28, 8+ threads 75-79 GB/s (DDR5 running at 5800 MT/s, 93 theoretical). So the pool is at

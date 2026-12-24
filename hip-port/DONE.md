@@ -49,6 +49,41 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
   against IQ3's, about 2% of decode).
   Not done: AVX-512 rows; peer / split / tensor modes are refused; the files' own blk.40 MTP layer is unused.
 
+- [x] [perf][gyro][stq][exl3] Qwen4 packs that differ only in the trellis experts, and an optimization pass (2026-12-24).
+  `convert.py --splice BASE.basalt --experts-from DONOR.basalt` gives a pack the donor's routed experts (the routers
+  must match; donor experts in GGUFs stay external).  Packs `Qwen4-35B-A3B-same-{gyro-m,gyro-l,iq4xs,exl3,stq}.basalt`
+  on S980, configs `configs/basalt-qwen4-same-<tag>[-nospec].json` (local).  Base: the IQ3_XXS pack (dense Q8_0 +
+  Q6_K, PLE, MTP, vision).  Every section but `experts`, `experts.layout` and `meta` has the same SHA-256; `meta`
+  differs in the donor's own keys.  Expert types (gate, down, up): Gyro-M 144 144 144; Gyro-L 148 149 148; EXL3 4.17
+  168; STQ 4.0 212; IQ4_XS (not trellis, a reference) 23 12 23.  No trellis donor has a non-trellis expert matrix.
+  Served `bench.py`, 3 runs, `--max-running 2`, spec 4, int8 KV.  t/s; MTP cells: (accepted, tokens a round).
+  Prefill: a cold 26k-token prompt.
+
+  | pack | MTP code | MTP prose | MTP code-25k | no-spec code | prose | code-25k | prefill |
+  |---|---|---|---|---|---|---|---|
+  | IQ3_XXS | 167 (.77, 2.48) | 115 (.57, 1.53) | 150 (.75, 2.28) | 99 | 98 | 96 | 3950 |
+  | IQ4_XS | 146 (.74, 2.34) | 108 (.55, 1.55) | 139 (.76, 2.36) | 92 | 87 | 89 | 3918 |
+  | Gyro-M | 162 (.76, 2.50) | 113 (.57, 1.50) | 156 (.80, 2.42) | 99 | 99 | 95 | 3626 |
+  | Gyro-L | 160 (.77, 2.48) | 110 (.57, 1.50) | 138 (.74, 2.15) | 97 | 96 | 94 | 3473 |
+  | EXL3 4.17 | 154 (.81, 2.62) | 105 (.60, 1.59) | 134 (.81, 2.42) | 92 | 92 | 90 | 3799 |
+  | STQ 4.0 | 144 (.77, 2.46) | 99 (.55, 1.49) | 134 (.79, 2.31) | 91 | 91 | 89 | 3781 |
+
+  EXL3/STQ fit 9957 of 10240 experts in VRAM with two slots (the rest in RAM, hit 99.8%); the others fit entirely.
+  Changes from the pass:
+  - EXL3/STQ rows kernels (9d3a569cb): an expert has one or two entries a window, 2-4 of the WMMA's 16 columns, and the
+    kernels were WMMA-bound.  Each lane sums with `v_dot2` instead.  Before -> after, MTP: EXL3 138/93/123 -> the table,
+    STQ 134/92/130; no-spec: EXL3 84/84/82, STQ 85/85/83.  The band-pair kernel is off on gfx11 (its mma rounds
+    differently); the mul1 rates 3, 12 and 14 (K2; no pack here) now spill 6-21 VGPRs.
+  - EXL3/STQ dequantizer (5f53ab020): rows 128 floats apart put a wave's lanes in one LDS bank; skewed.  Prefill
+    3633 -> 3799 and 3640 -> 3781.
+  - Gyro: nothing at 5%.  Gyro-M decodes like IQ3.  Its prompt path trails by 8%: the fp16 dequantizer is 60k launches
+    of 8 us (4.5% of the prompt's span), the GEMMs on its output as the other packs'.  Gyro-L's grouped kernels cost
+    about twice IQ3's expert time under MTP (727 vs 332 ms a 600-token run); only moving the codebook from global
+    memory to LDS has been identified, estimated at about 2% for the down kernel.
+  - Trap found: `__GFX11__` exists only in HIP's device pass.  Host launch code under `#if defined(__GFX11__)` compiles
+    the other branch silently; ask the device for `gcnArchName`.
+  Scripts and logs: `~/tmp/llama-ab/basalt-trellis/` (`make-packs.sh`, `run-bench.sh`, `run-prefill.sh`, `prof/`).
+
 - [x] [perf][decode][stq] `band_rows_pair_dyn` (STQ-PAIR1 experts) takes `rows_mma`'s native gfx11 C layout, as
   `band_rows` does (2026-12-23). The pair kernel: 3.51 -> 2.58 ms/token no-spec (64 -> 69.5 t/s, level with EXL3), 2.58
   -> 1.92 with MTP (101 -> 105). `exl3_gpu_parity` passes; the greedy no-spec reply is unchanged.
