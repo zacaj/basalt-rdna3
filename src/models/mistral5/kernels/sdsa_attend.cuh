@@ -365,14 +365,22 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
     }
 }
 
+#include "sdsa_attend_wmma.cuh"
+
 template <KvFmt F, bool WHOLE_ROW, int MAX_H = kSdsaMaxHeads>
 __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
                                    const int32_t* __restrict__ sel, int heads, int top_k, float scale,
                                    const uint8_t* __restrict__ cache, size_t rb, int chunks, Part* __restrict__ parts,
                                    float* __restrict__ outs, float* __restrict__ out, int r0) {
+#if defined(__GFX11__)
+    __shared__ __align__(16) AttnSmemW<MAX_H> sm;
+    attend_wmma_body<F, WHOLE_ROW, MAX_H>(q, ld_q, pos, sel, heads, top_k, scale, cache, rb, chunks, parts, outs, out,
+                                          r0, sm);
+#else
     __shared__ __align__(16) AttnSmem<MAX_H> sm;
     attend_tiles_body<F, WHOLE_ROW, MAX_H>(q, ld_q, pos, sel, heads, top_k, scale, cache, rb, chunks, parts, outs, out,
                                            r0, sm);
+#endif
 }
 
 // Block per (head, row), 256 threads (1 per head dim): computes per-head chunk weights once in smem, reduces coalesced,
