@@ -105,7 +105,7 @@ __device__ __forceinline__ void q6_k_mmvq_body(const Q6KBlock* __restrict__ w, c
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) {
             if (row0 + i < n_out) {
-                const int wr = Mapped ? __ldg(rows + row0 + i) : row0 + i;
+                const int wr = Mapped ? max(__ldg(rows + row0 + i), 0) : row0 + i;   // an unfilled row (-1): row 0, masked later
                 const std::size_t block = std::size_t(wr) * blocks_per_row + kbx;
                 tmp[i] += q6_q8_dot(w + block, x + kby, kqs);
             }

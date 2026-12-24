@@ -10,11 +10,10 @@ namespace basalt::core {
 using namespace mtp_detail;
 
 namespace {
-// a Q5_K or Q8_0 draft head keeps context rows after its base rows; a Q6_K or Q8_0 head reads the main head's rows
+// a Q5_K, Q6_K or Q8_0 draft head keeps context rows after its base rows; a Q6_K or Q8_0 head reads the main head's rows
 // through its map instead of a copy; the leading rows of these three are screened through a 2-bit copy where its
 // kernels cover the head's width
 constexpr int kI8Head = -1;   // NativeHead::type() of an int8 head (head_i8)
-bool draft_ctx_rows(int head_type) { return head_type == 13 || head_type == GGML_Q8_0 || head_type == kI8Head; }
 // (a Q8_0 head only at the width its 2-bit copy and its mapped-row kernels are built for, 2560; at others its rows are
 // copied, read back from the bit planes when the head is in them)
 bool q80_planed(int64_t n_in) { return n_in == 2560 && basalt::kernels::q80p_supported((int) n_in, 1); }
@@ -25,6 +24,10 @@ bool draft_rows_mapped(int head_type, int64_t n_in) {
 bool draft_proxy(int head_type, int64_t n_in) {
     return ((head_type == 13 || head_type == 14) && basalt::kernels::q5k_proxy_supported((int) n_in)) ||
            (head_type == GGML_Q8_0 && q80_planed(n_in));
+}
+// (a Q6_K head only without the 2-bit copy: its pack does not skip unfilled rows)
+bool draft_ctx_rows(int head_type, int64_t n_in) {
+    return head_type == 13 || head_type == GGML_Q8_0 || head_type == kI8Head || (head_type == 14 && !draft_proxy(head_type, n_in));
 }
 }  // namespace
 
@@ -162,7 +165,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             for (int64_t i = 1; i < n_raw; ++i)
                 if (ids[i] < ids[i - 1]) { n_base = i; break; }
             // context rows follow the base rows
-            if (draft_ctx_rows(head->type()) && n_raw > 0) n_xcap_ = kDraftCtxRows;
+            if (draft_ctx_rows(head->type(), g_->n_embd) && n_raw > 0) n_xcap_ = kDraftCtxRows;
             // every scored row has its column in the logits, which hold n_vocab_ a token
             if (n_raw + n_xcap_ > n_vocab_) {
                 err = "mtp: the draft vocabulary and its context rows are wider than the vocabulary";
