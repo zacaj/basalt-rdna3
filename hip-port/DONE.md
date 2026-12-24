@@ -384,6 +384,18 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Prefill
 
+- [x] Swift (Qwen3.8 Flash-Next) prefill items, 2026-12-24.  Profile: served, cold 26277-token `code-25k`, rocprofv3 kernel +
+  memory-copy trace (scripts `~/tmp/llama-ab/basalt-swiftpre/`).  GPU time: MMQ ~31% (tuned just before), BF16 GEMM
+  (`gemm16`) ~23% (closed earlier), GDN chunk 17%, attention 7-11%, the flash-only gated-residual / combine kernels ~8%.
+  * GDN chunk, HV=48 (58641894a): one wave a block meant 384 blocks, ~290 resident, so a second round; each block also
+    re-read the packet.  Four waves a block share the staging: kernel 1.96 -> 0.66 s, served prefill 2355 -> 2440 tok/s.
+    Qwen4 (3900 -> 3910) and Qwen3.8-27B (~700) unchanged.  The kernel still spills (228 B); at 6% of prefill, left.
+  * "flash variants run ~3x the a3b ones": not so.  Those were per-call figures, and a FN call covers twice the tokens of a
+    Qwen4 one.  Per element (same prompt, same trace method): `hc_read` 1.33x Qwen4's, `gr_up_mix` 1.15x,
+    `moe_combine` ~1.0x.  Closing the gap would save ~0.13 s of 11 s (1%): not pursued.
+  * expert streaming: not a bottleneck.  Inside the prefill itself the GPU is 95% busy, host-to-device copies are 1.7 s of
+    copy-engine time and only 38 ms (0.3%) of it is not under a running kernel.
+
 - [x] MMQ (`mul_mat_q`, src/prefill/mmq) on gfx11, 2026-12-24 (commits 22b646a83, 8c3bdf118; also covers the "MMQ on Swift's
   mixed i-quants" item).  All bit-identical to the old kernels (`mmqbench --hash` on types 6/7/8/10/11/12/13/14/16/17/18/20/21/22/23/
   39/40/42; 5 MMQ ctests; greedy replies identical on qwen4 IQ3, qwen35 and inkling2).
