@@ -408,8 +408,10 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
   (`decode_mma_kernel`) 0.6%, so the attention got no gfx11 form.  Microbench, us at T=8/16: qkv 263/382 -> 134/104, gate+up
   1151/1643 -> 428/568, down 641/889 -> 246/220.  Served qwen35 + DFlash2, medians of 4: code 66 -> 74.5 tok/s, prose
   40 -> 46, code-25k 41 -> 49, acceptance in the same range.  Prefetching the next chunk's activations with its weights was
-  what mattered.  `BASALT_WGEMM_EMU=1` keeps the old kernels.  Every other Q8_0 / BF16 window product takes them too
-  (served speed of those engines not measured here).
+  what mattered.  `BASALT_WGEMM_EMU=1` keeps the old kernels.  Every other Q8_0 / BF16 window product takes them too.
+  Swift (qwen4exp) with DFlash2, code, median of 3: 73.1 -> 78.3 tok/s (accepted 0.51 -> 0.54).
+  Re-profiled drafted code: the drafter pass is ~3.6 ms a window (window GEMM 888 of 8632 ms busy, attention 69), so the
+  ~22 ms CLI figure is gone and it is no longer a target; ~65% of busy time is the target's verify matrix-vector products.
 - [x] [dense][qwen27] Drafting no longer changes greedy replies (2026-12-24): `spec 0`, `7` and `8` give the same text and
   logprobs (3 prompts, 200 tokens; before, all 3 texts differed).  Three separate width dependences:
   * `decode_wmma_kernel` P V: the fp16 WMMA is 1 ulp off where a zero meets a nonzero in *either* operand
