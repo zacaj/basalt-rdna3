@@ -1,0 +1,95 @@
+name: hip
+
+# The AMD (HIP, gfx1100) build of this fork. Every push to zac builds and packages it; the archive is kept as a run artifact.
+# A tag like v0.11.0-hip.1 (the version in CMakeLists.txt) also publishes it as a release. No GPU: the build is compiled and
+# `basalt --help` runs, nothing more. ROCm comes from AMD's apt repo (tools/hip_rocm_apt.sh); the models built are
+# build.sh's default list.
+on:
+  push:
+    branches: [zac]
+    tags: ["v*-hip.*"]
+    paths-ignore:   # not applied to tags
+      - "docs/**"
+      - "hip-port/**"
+      - "**.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hip-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
+env:
+  ROCM_PATH: /opt/rocm/core-10.2   # where the packages install, here and on a user's machine: the binary's library path
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: ROCm
+        run: tools/hip_rocm_apt.sh
+
+      - uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2.26
+        with:
+          key: hip-gfx1100
+          max-size: 2G
+
+      - name: Build
+        env:
+          CMAKE_CONFIGURE_ARGS: >-
+            -DBASALT_PYTHON_ENV=OFF
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+            -DCMAKE_HIP_COMPILER_LAUNCHER=ccache
+        run: ./build.sh -j "$(nproc)"
+
+      - name: The engine starts
+        run: bin/basalt --help
+
+      - name: Package
+        run: |
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            tag=$GITHUB_REF_NAME
+          else
+            tag=v$(sed -n 's/^ *project(basalt VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt | head -n 1)-hip.dev
+          fi
+          python3 tools/package_release.py --tag "$tag" --platform linux-x64-gfx1100 --out dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hip-gfx1100
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: hip-gfx1100
+          path: dist
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          (cd dist && sha256sum -- *.tar.gz > SHA256SUMS)
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" \
+              --notes "AMD gfx1100 (RX 7900 XT, XTX, GRE) build for Linux x64. Needs ROCm 10.2: see Download in the README."
+          fi
+          gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"

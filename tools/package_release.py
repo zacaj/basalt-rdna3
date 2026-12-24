@@ -23,11 +23,15 @@ EXECUTABLES = ("basalt", "basalt-bench", "basalt-device", "basalt-vision")
 TOOLS = ("tools/tokenizer.py", "tools/model_file.py", "tools/migrations/config_v1_to_v2.py")
 FILES = ("pyproject.toml", "uv.lock", "LICENSE", "THIRD_PARTY_LICENSES", "README.md", "data/flags.toml")
 TREES = ("serve", "data/profiles", "data/draft-vocab", "data/bench", "docs")
+# HIP archives also carry the converter (users make their own packs) and the ROCm install script
+HIP_PLATFORM = "linux-x64-gfx1100"
+HIP_FILES = ("tools/hip_rocm_apt.sh", "tools/gguf_reader.py", "tools/gguf_writer.py", "tools/ggufq.py")
+HIP_TREES = ("tools/convert",)
 SKIP_DIRS = {"__pycache__", "tests", "img", "community", "assets"}   # docs/img, docs/community, docs/assets are web-only
 SKIP_SUFFIXES = (".pyc",)
 
 
-def members(root: Path, windows: bool) -> list[tuple[Path, str, bool]]:
+def members(root: Path, windows: bool, hip: bool = False) -> list[tuple[Path, str, bool]]:
     """(source, archive path inside the top directory, executable) for every file, in a fixed order."""
     out: list[tuple[Path, str, bool]] = []
     for name in EXECUTABLES:
@@ -35,11 +39,11 @@ def members(root: Path, windows: bool) -> list[tuple[Path, str, bool]]:
         if not (root / rel).is_file():
             sys.exit(f"package_release: {root / rel} is missing; build first")
         out.append((root / rel, rel, True))
-    for rel in FILES + TOOLS:
+    for rel in FILES + TOOLS + (HIP_FILES if hip else ()):
         if not (root / rel).is_file():
             sys.exit(f"package_release: {root / rel} is missing")
         out.append((root / rel, rel, False))
-    for tree in TREES:
+    for tree in TREES + (HIP_TREES if hip else ()):
         base = root / tree
         if not base.is_dir():
             sys.exit(f"package_release: {base} is missing")
@@ -58,7 +62,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--tag", required=True, help="the release tag, v<major>.<minor>.<patch>")
     ap.add_argument("--platform", required=True,
-                    choices=("linux-x64", "linux-arm64", "windows-x64", "windows-arm64"))
+                    choices=("linux-x64", "linux-arm64", "windows-x64", "windows-arm64", HIP_PLATFORM))
     ap.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1], help="the built tree")
     ap.add_argument("--out", type=Path, default=Path("dist"))
     a = ap.parse_args()
@@ -72,7 +76,7 @@ def main() -> int:
     top = f"basalt-{a.tag}-{a.platform}"
     a.out.mkdir(parents=True, exist_ok=True)
     path = a.out / (top + (".zip" if windows else ".tar.gz"))
-    files = members(a.root.resolve(), windows)
+    files = members(a.root.resolve(), windows, a.platform == HIP_PLATFORM)
     if windows:
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
             for src, rel, _ in files:

@@ -4,6 +4,10 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [ci] HIP build and release workflow (2026-12-24): `.github/workflows/hip.yml`, plan in `plan-release-ci.md`.
+  AMD's ROCm 10.2 apt repo has no rocWMMA, rocPRIM or hipCUB package; `tools/hip_rocm_apt.sh` takes the headers from
+  `rocm-libraries` tag therock-10.2. Checked in containers: clean build (471 s on 4 cores), the archive on a runtime-only
+  Ubuntu 24.04, Qwen3.8-27B served on the 7900 XT at 33.1 t/s. Not yet run on GitHub.
 - [x] [perf][mtp][qwen4] the MTP draft head was an exact pass over the whole vocabulary (2026-12-24).  Not a kernel
   problem: none of the local qwen4 packs carries `mtp/draft_vocab` (the GGUF and `--sections-from` routes do not add it;
   only `--checkpoint` conversion does), so the shipped `data/draft-vocab/qwen4-mtp.txt` (24,000 ids) was never used.  An

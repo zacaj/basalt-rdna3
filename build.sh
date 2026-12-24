@@ -16,11 +16,15 @@ rocm=${ROCM_PATH:-$HOME/opt/rocm}
 generator=()
 [[ -f $build/CMakeCache.txt ]] || generator=(-G Ninja)
 
+# extra configure flags, space separated (CI uses it for ccache and to skip .venv)
+read -ra extra <<< "${CMAKE_CONFIGURE_ARGS:-}"
+
 cmake -S "$root" -B "$build" "${generator[@]}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DBASALT_BACKEND=HIP \
     -DBASALT_HIP_ARCH="${HIP_ARCH:-gfx1100}" \
     -DBASALT_ROCM_ROOT="$rocm" \
-    -DBASALT_MODELS="$models"
+    -DBASALT_MODELS="$models" \
+    "${extra[@]}"
 
 cmake --build "$build" "$@"

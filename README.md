@@ -29,9 +29,26 @@ Open bugs and missing pieces are tracked at the top of [hip-port/TODO.md](hip-po
 - Several attention and decode kernels still run on emulated `m16n8k16` MMA helpers or dp4a fallbacks, and are candidates for speedups.
 
 
+## Download
+
+Each [release](https://github.com/zacaj/basalt-rdna3/releases) holds a prebuilt `linux-x64-gfx1100` archive: the RX 7900 XT, XTX and GRE (only the XT is tested). It is built on Ubuntu 24.04 and does not include ROCm. In the unpacked folder:
+
+```bash
+bash tools/hip_rocm_apt.sh --runtime-only   # Ubuntu 24.04: ROCm 10.2 into /opt/rocm/core-10.2, about 2 GB
+sudo usermod -aG render,video "$USER"       # GPU access; log in again afterwards
+uv sync                                     # the server's Python environment (https://docs.astral.sh/uv/)
+bin/basalt serve MODEL.basalt --port 3008
+```
+
+The archive includes the converter (`tools/convert/`; see [Models and packs](#models-and-packs), run it with `.venv/bin/python`).
+
+On other distros, install ROCm 10.2 with its hipBLAS and hipBLASLt libraries and set `LD_LIBRARY_PATH` to its `lib` folder. The system needs glibc 2.39 or newer.
+
+A `v*-hip.*` tag (e.g. `v0.11.0-hip.1`, matching the version in `CMakeLists.txt`) publishes a release through `.github/workflows/hip.yml`.
+
 ## Requirements
 
-- Linux with ROCm. `build.sh` looks for it at `~/opt/rocm` unless `ROCM_PATH` is set.
+- Linux with ROCm. `build.sh` looks for it at `~/opt/rocm` unless `ROCM_PATH` is set. The build needs the rocWMMA, rocPRIM and hipCUB headers, which AMD's apt packages for 10.2 lack: on Ubuntu 24.04, `tools/hip_rocm_apt.sh` installs ROCm with them, then use `ROCM_PATH=/opt/rocm/core-10.2`.
 - An RDNA3 card (gfx1100). Set `HIP_ARCH` to build for another target.
 - CMake, Ninja, and [uv](https://docs.astral.sh/uv/) for the server's Python environment.
 
