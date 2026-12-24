@@ -421,9 +421,10 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_wmma_gfx12_impl(
 #pragma unroll
         for (int n = 0; n < ntx; ++n) {
             const int i = i0 + n * 16 + l16;
-            const int x_base = i * sram_stride + k0;
-            wX[n][0] = i32x4_t{x_qs[x_base + 0], x_qs[x_base + 1], x_qs[x_base + 2], x_qs[x_base + 3]};
-            wX[n][1] = i32x4_t{x_qs[x_base + 4], x_qs[x_base + 5], x_qs[x_base + 6], x_qs[x_base + 7]};
+            // 16-byte aligned (sram_stride and k0 multiples of 4 ints): one 128-bit LDS load each, not two pairs
+            const i32x4_t * xv = reinterpret_cast<const i32x4_t *>(x_qs + i * sram_stride + k0);
+            wX[n][0] = xv[0];
+            wX[n][1] = xv[1];
             if constexpr (kind == mmq_wmma_gfx12_kind::Q8_0) {
                 dA0[n] = x_df[i * sram_stride + k0 / QI8_0];
             } else if constexpr (kind == mmq_wmma_gfx12_kind::Q8_0_16) {
@@ -439,8 +440,8 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_wmma_gfx12_impl(
             const int j_col = j0 + wy * 16;
             if (j_col >= J) continue;
             const int y_row = (j_col + l16) * MMQ_TILE_Y_K + k01;
-            const i32x4_t wY0{y_qs[y_row + 0], y_qs[y_row + 1], y_qs[y_row + 2], y_qs[y_row + 3]};
-            const i32x4_t wY1{y_qs[y_row + 4], y_qs[y_row + 5], y_qs[y_row + 6], y_qs[y_row + 7]};
+            const i32x4_t * yv = reinterpret_cast<const i32x4_t *>(y_qs + y_row);   // 16-byte aligned too
+            const i32x4_t wY0 = yv[0], wY1 = yv[1];
 
             float dB_x[8];
             [[maybe_unused]] float dB_y[8];
@@ -609,8 +610,8 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q2_K_q8_1_wmma_gfx1
         for (int n = 0; n < ntx; ++n) {
             const int i = i0 + n * 16 + l16;
             const int x_base = i * sram_stride + k0;
-            wX[n][0] = i32x4_t{x_qs[x_base + 0], x_qs[x_base + 1], x_qs[x_base + 2], x_qs[x_base + 3]};
-            wX[n][1] = i32x4_t{x_qs[x_base + 4], x_qs[x_base + 5], x_qs[x_base + 6], x_qs[x_base + 7]};
+            wX[n][0] = reinterpret_cast<const i32x4_t *>(x_qs + x_base)[0];   // 16-byte aligned: one LDS load each
+            wX[n][1] = reinterpret_cast<const i32x4_t *>(x_qs + x_base)[1];
             dm[n][0] = __half22float2(x_dm[i * sram_stride + k0 / (QI8_1 / 2) + 0]);
             dm[n][1] = __half22float2(x_dm[i * sram_stride + k0 / (QI8_1 / 2) + 1]);
         }
@@ -620,8 +621,8 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q2_K_q8_1_wmma_gfx1
             const int j_col = j0 + wy * 16;
             if (j_col >= J) continue;
             const int y_row = (j_col + l16) * MMQ_TILE_Y_K + k01;
-            const i32x4_t wY0{y_qs[y_row + 0], y_qs[y_row + 1], y_qs[y_row + 2], y_qs[y_row + 3]};
-            const i32x4_t wY1{y_qs[y_row + 4], y_qs[y_row + 5], y_qs[y_row + 6], y_qs[y_row + 7]};
+            const i32x4_t * yv = reinterpret_cast<const i32x4_t *>(y_qs + y_row);
+            const i32x4_t wY0 = yv[0], wY1 = yv[1];
 
             float dB[8];
 #pragma unroll
