@@ -96,6 +96,7 @@ public:
     // The verifier includes the extra rows for prompt lookup. A pack's drafter defaults to 8.
     int planned_spec(const program::CommonOptions& o) const override {
         if (o.spec_given) return o.spec >= 2 ? cli::lookup_window(o).value_or(o.spec) : 0;
+        if (!static_cast<const Options&>(o).drafter_file.empty()) return 8;   // it holds a drafter, or the start refuses it
         core::ModelFile file;
         std::string err;
         if (o.model.empty() || !file.open(o.model, err)) return 0;

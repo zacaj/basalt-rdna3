@@ -85,6 +85,7 @@ struct Context {
     basalt::core::MtpDrafter* mtp = nullptr;
     const bool* mtp_on = nullptr;
     basalt::core::Dflash2Drafter* dflash2 = nullptr;
+    const basalt::core::Json* drafter_meta = nullptr;   ///< the metadata of the pack the drafter comes from
     const bool* df_on = nullptr;
     uint64_t window_arena_planned = 0;   ///< the verify window's arena the auto cache was sized for (0: not sized)
     uint64_t pin_map_bytes = 0;          ///< per-card device page tables for portable pinned host memory

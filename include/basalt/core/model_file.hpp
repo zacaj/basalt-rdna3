@@ -166,6 +166,12 @@ struct ModelSources {
 /// The ranges of a .basalt's sections (those that exist).
 void model_sources(const ModelFile& m, ModelSources& s);
 
+/// --drafter-file: opens `path` as `drafter` and puts its drafter sections (mtp/*, dflash2, dmtp) in place of all of
+/// `pack`'s in `s`; false (the reason in `err`) when it holds none or was made for another model. `drafter` holds the
+/// metadata its drafters are read by and must outlive the engine's start.
+bool drafter_file_sources(const ModelFile& pack, const std::string& path, ModelFile& drafter, ModelSources& s,
+                          std::string& err);
+
 // ---- the hc8 table
 struct Hc8Header {
     char magic[8];             ///< "BASALTH8"
@@ -221,5 +227,9 @@ const std::map<std::string, HcFp8Copy>& hc_fp8_all();
 /// route; the matrices that had FP8 rows stay listed in hc8_converted() (the dense index does not name them).
 bool hc8_from_fp8(const ModelSources& s, std::map<std::string, Hc8Copy>& out, std::string& err);
 const std::map<std::string, HcFp8Copy>& hc8_converted();
+
+/// After the pack's hyper-connection tables are set up: the draft layer's entries (`mtp.*`) leave them and those of the
+/// --drafter-file (its sources in `s`) take their place.
+bool drafter_file_hc(const ModelFile& drafter, const ModelSources& s, std::string& err);
 
 }  // namespace basalt::core

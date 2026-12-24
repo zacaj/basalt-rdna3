@@ -72,10 +72,12 @@ public:
     basalt::core::DecodeHostTiming::AdaptStats decode_adapt_stats() const override;
     void set_control_vector(bool on) override { basalt::kernels::cvec_set_enabled(on); }
     bool disk_identity_extra(std::string& out) const override {
+        // parked conversations carry the drafter's K/V: another drafter's is not restored
+        if (!e_.o.drafter_identity.empty()) out = "drafter " + e_.o.drafter_identity;
         if (e_.o.cvec_files.empty()) return true;
         const auto& cv = basalt::kernels::cvec();
         if (!cv.loaded() || cv.identity.empty()) return false;
-        out = "cvec " + cv.identity;
+        out += (out.empty() ? "cvec " : " cvec ") + cv.identity;
         return true;
     }
     bool window_parts(basalt::core::WindowParts& p) const override { return e_.window_parts(p); }

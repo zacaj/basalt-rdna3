@@ -720,7 +720,7 @@ int sessions(Context& context) {
     if (!o.dflash2.empty() && o.spec >= 2) {
         // tensor mode: the drafter runs whole on rank 0, from rank 0's taps (the stream is replicated on both ranks)
         const basalt::core::ModelGeometry& df_g = tp_on ? context.tp->g_full : g;
-        if (!dflash2.load(srcs.dflash2, srcs.mtp_draft_vocab, model_file.meta(), df_g, std::max(o.batch, 1),
+        if (!dflash2.load(srcs.dflash2, srcs.mtp_draft_vocab, *context.drafter_meta, df_g, std::max(o.batch, 1),
                           basalt::models::qwen4exp::window_rows(o), err, multi_gpu)) {
             basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
             return 1;
@@ -730,7 +730,7 @@ int sessions(Context& context) {
     // the DMTP drafter (the pack's dmtp section): the MTP's T1 plus a block for T2..T7; one ring set per slot
     basalt::core::DmtpDrafter dmtp;
     if (!o.dmtp.empty() && o.spec >= 2 &&
-        !dmtp.load(srcs.dmtp, srcs.mtp_draft_vocab, model_file.meta(), g, std::max(o.batch, 1),
+        !dmtp.load(srcs.dmtp, srcs.mtp_draft_vocab, *context.drafter_meta, g, std::max(o.batch, 1),
                    std::min(o.max_context, (int64_t) 262144), basalt::core::dmtp_weights_of(o.dmtp_weights), err)) {
         basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
         return 1;

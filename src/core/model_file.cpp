@@ -770,6 +770,61 @@ void model_sources(const ModelFile& m, ModelSources& s) {
     s.model_path = m.path();
 }
 
+namespace {
+// a metadata number under gguf_kv, 0 when absent
+uint64_t kv_number(const Json* kv, const std::string& key) {
+    const Json* v = kv ? kv->get(key) : nullptr;
+    return v && v->type == Json::Type::Int && !v->neg ? v->u : 0;
+}
+// the vocabulary: the token list's length (the reader keeps a long array's count, not its items), else <arch>.vocab_size
+uint64_t kv_vocab(const Json* kv, const std::string& arch) {
+    const Json* v = kv ? kv->get("tokenizer.ggml.tokens") : nullptr;
+    return v && v->is_array() ? v->count : kv_number(kv, arch + ".vocab_size");
+}
+}  // namespace
+
+bool drafter_file_sources(const ModelFile& pack, const std::string& path, ModelFile& drafter, ModelSources& s,
+                          std::string& err) {
+    if (!drafter.open(path, err) || !drafter.load_meta(err)) return false;
+    const Json* a = pack.meta().get("gguf_kv");
+    const Json* b = drafter.meta().get("gguf_kv");
+    const Json* arch = a ? a->get("general.architecture") : nullptr;
+    const Json* other = b ? b->get("general.architecture") : nullptr;
+    if (!arch || !other || !arch->is_string() || !other->is_string() || arch->s != other->s) {
+        err = "its model architecture is not the pack's";
+        return false;
+    }
+    // a drafter reads the model's hidden states and tokens: another width, depth or vocabulary cannot run
+    for (const char* key : {".embedding_length", ".block_count"})
+        if (const uint64_t x = kv_number(a, arch->s + key), y = kv_number(b, arch->s + key); x != y) {
+            err = "it was made for a model with " + arch->s + key + " " + std::to_string(y) + ", the pack's is " + std::to_string(x);
+            return false;
+        }
+    if (const uint64_t x = kv_vocab(a, arch->s), y = kv_vocab(b, arch->s); x && y && x != y) {
+        err = "its vocabulary is " + std::to_string(y) + " tokens, the pack's " + std::to_string(x);
+        return false;
+    }
+    ModelSources d;
+    model_sources(drafter, d);
+    const int mtp_parts = !d.mtp_dense.empty() + !d.mtp_dense_index.empty() + !d.mtp_experts.empty();
+    if (mtp_parts != 0 && mtp_parts != 3) {
+        err = "its MTP layer lacks one of mtp/dense, mtp/dense.index and mtp/experts";
+        return false;
+    }
+    if (mtp_parts == 0 && d.dflash2.empty() && d.dmtp.empty()) {
+        err = "it holds no drafter (no mtp/*, dflash2 or dmtp section)";
+        return false;
+    }
+    // the pack's drafters go as a whole, so nothing of them runs in the named file's place
+    s.mtp_dense = d.mtp_dense;
+    s.mtp_dense_index = d.mtp_dense_index;
+    s.mtp_experts = d.mtp_experts;
+    s.mtp_draft_vocab = d.mtp_draft_vocab;
+    s.dflash2 = d.dflash2;
+    s.dmtp = d.dmtp;
+    return true;
+}
+
 // ================================ the hc8 table ================================
 
 namespace {
@@ -833,8 +888,8 @@ std::map<std::string, HcFp8Copy>& hc_fp8_table() {
 }
 }  // namespace
 
-bool hc_fp8_read(const ModelFile& mf, std::string& err) {
-    auto& t = hc_fp8_table();
+namespace {
+bool hc_fp8_parse(const ModelFile& mf, std::map<std::string, HcFp8Copy>& t, std::string& err) {
     t.clear();
     const Json* rec = mf.meta().get("hc_fp8");
     if (rec == nullptr) return true;
@@ -869,6 +924,9 @@ bool hc_fp8_read(const ModelFile& mf, std::string& err) {
     }
     return true;
 }
+}  // namespace
+
+bool hc_fp8_read(const ModelFile& mf, std::string& err) { return hc_fp8_parse(mf, hc_fp8_table(), err); }
 
 const HcFp8Copy* hc_fp8_find(const std::string& name, int rows, int cols) {
     const auto it = hc_fp8_table().find(name);
@@ -957,22 +1015,41 @@ bool index_lines(const FileRange& index, std::vector<std::vector<std::string>>& 
     }
     return true;
 }
+// an hc8 copy of one FP8 matrix
+bool hc8_of_fp8(const std::string& name, const HcFp8Copy& f, Hc8Copy& c, std::string& err) {
+    const size_t n = (size_t) f.rows * f.cols;
+    std::vector<uint8_t> codes(n);
+    std::vector<uint16_t> scales(f.rows);
+    if (!read_range_at(FileRange(f.path, f.codes, n), 0, codes.data(), n, err) ||
+        !read_range_at(FileRange(f.path, f.scales, (uint64_t) f.rows * 2), 0, scales.data(), (uint64_t) f.rows * 2, err))
+        return false;
+    return quantize_hc8(name, f.rows, f.cols,
+                        [&](size_t i) { return e4m3_value(codes[i]) * bf16_value(scales[i / f.cols]); }, c, err);
+}
+
+// the draft layer's BF16 hyper-connection matrices (mtp/dense.index) as hc8 copies, `mtp.` before their names
+bool hc8_of_mtp_dense(const ModelSources& s, std::map<std::string, Hc8Copy>& out, std::string& err) {
+    if (s.mtp_dense_index.empty()) return true;
+    std::vector<std::vector<std::string>> lines;
+    if (!index_lines(s.mtp_dense_index, lines, err)) return false;
+    for (const auto& f : lines) {
+        // name, kind, rows, cols, offset, bytes
+        if (f.size() != 6 || f[1] != "bf16" || f[0].find("hyper_connection") == std::string::npos) continue;
+        const uint32_t rows = (uint32_t) std::stoul(f[2]), cols = (uint32_t) std::stoul(f[3]);
+        if ((uint64_t) rows * cols * 2 != std::stoull(f[5])) continue;
+        if (!copy_bf16(s.mtp_dense, "mtp." + f[0], std::stoull(f[4]), std::stoull(f[5]), 4, rows, cols, out, err))
+            return false;
+    }
+    return true;
+}
 }  // namespace
 
 const std::map<std::string, HcFp8Copy>& hc8_converted() { return converted_table(); }
 
 bool hc8_from_fp8(const ModelSources& s, std::map<std::string, Hc8Copy>& out, std::string& err) {
     for (const auto& [name, f] : hc_fp8_table()) {
-        const size_t n = (size_t) f.rows * f.cols;
-        std::vector<uint8_t> codes(n);
-        std::vector<uint16_t> scales(f.rows);
-        if (!read_range_at(FileRange(f.path, f.codes, n), 0, codes.data(), n, err) ||
-            !read_range_at(FileRange(f.path, f.scales, (uint64_t) f.rows * 2), 0, scales.data(), (uint64_t) f.rows * 2, err))
-            return false;
         Hc8Copy c;
-        if (!quantize_hc8(name, f.rows, f.cols,
-                          [&](size_t i) { return e4m3_value(codes[i]) * bf16_value(scales[i / f.cols]); }, c, err))
-            return false;
+        if (!hc8_of_fp8(name, f, c, err)) return false;
         out[name] = std::move(c);
     }
     std::vector<std::vector<std::string>> lines;
@@ -987,20 +1064,35 @@ bool hc8_from_fp8(const ModelSources& s, std::map<std::string, Hc8Copy>& out, st
                        (uint32_t) std::stoul(f[7]), out, err))
             return false;
     }
-    if (!s.mtp_dense_index.empty()) {
-        lines.clear();
-        if (!index_lines(s.mtp_dense_index, lines, err)) return false;
-        for (const auto& f : lines) {
-            // name, kind, rows, cols, offset, bytes
-            if (f.size() != 6 || f[1] != "bf16" || f[0].find("hyper_connection") == std::string::npos) continue;
-            const uint32_t rows = (uint32_t) std::stoul(f[2]), cols = (uint32_t) std::stoul(f[3]);
-            if ((uint64_t) rows * cols * 2 != std::stoull(f[5])) continue;
-            if (!copy_bf16(s.mtp_dense, "mtp." + f[0], std::stoull(f[4]), std::stoull(f[5]), 4, rows, cols, out, err))
-                return false;
-        }
-    }
+    if (!hc8_of_mtp_dense(s, out, err)) return false;
     converted_table() = std::move(hc_fp8_table());
     hc_fp8_table().clear();
+    return true;
+}
+
+bool drafter_file_hc(const ModelFile& drafter, const ModelSources& s, std::string& err) {
+    const auto drop = [](auto& t) { std::erase_if(t, [](const auto& e) { return e.first.rfind("mtp.", 0) == 0; }); };
+    drop(hc8_table());
+    drop(converted_table());
+    drop(hc_fp8_table());
+    if (s.mtp_dense.empty()) return true;
+    std::map<std::string, Hc8Copy> own;
+    if (const FileRange r = drafter.range("hc8"); !r.empty()) {
+        if (!hc8_read(r, own, err)) return false;
+    } else if (!hc8_of_mtp_dense(s, own, err)) return false;
+    for (auto& [name, c] : own)
+        if (name.rfind("mtp.", 0) == 0) hc8_table()[name] = std::move(c);
+    // matrices the file holds as FP8 rows only: kept as FP8 where the pack's run that way, else 8-bit copies
+    std::map<std::string, HcFp8Copy> fp8;
+    if (!hc_fp8_parse(drafter, fp8, err)) return false;
+    for (const auto& [name, f] : fp8) {
+        if (name.rfind("mtp.", 0) != 0) continue;
+        if (!hc_fp8_table().empty()) { hc_fp8_table()[name] = f; continue; }
+        Hc8Copy c;
+        if (!hc8_of_fp8(name, f, c, err)) return false;
+        hc8_table()[name] = std::move(c);
+        converted_table()[name] = f;
+    }
     return true;
 }
 

@@ -330,7 +330,7 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
 // pack cannot be planned.
 struct PlanPack {
     std::string reason;
-    core::ModelFile mf;
+    core::ModelFile mf, drafter;   // drafter: --drafter-file's
     core::ModelSources srcs;
     core::ModelGeometry g;
     std::string profile;   // the engine's expert profile for this model, when it ships one
@@ -355,6 +355,8 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
     const auto refuse = [&k](const std::string& why) { k.reason = "qwen4exp: " + why; };
     if (!k.mf.open(path, err) || !k.mf.load_meta(err) || !k.mf.register_gguf_view(err)) return refuse(err);
     core::model_sources(k.mf, k.srcs);
+    if (!o.drafter_file.empty() && !core::drafter_file_sources(k.mf, o.drafter_file, k.drafter, k.srcs, err))
+        return refuse("--drafter-file " + o.drafter_file + ": " + err);
     const std::vector<std::string> source_paths = k.mf.gguf_paths();
     core::ModelGeometry& g = k.g;
     try {
@@ -410,8 +412,9 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
     const int sessions = std::max(o.batch, 1);
     k.dflash2 = !k.srcs.dflash2.empty() && (o.drafter.empty() || o.drafter == "dflash2") && (!o.spec_given || o.spec >= 2);
     if (k.dflash2) {
-        if (!core::Dflash2Config::from_meta(meta, g, k.srcs.dflash2.bytes, k.dc, err)) return refuse(err);
-        const core::Json* d2 = meta.get("dflash2");
+        const core::Json& dmeta = o.drafter_file.empty() ? meta : k.drafter.meta();
+        if (!core::Dflash2Config::from_meta(dmeta, g, k.srcs.dflash2.bytes, k.dc, err)) return refuse(err);
+        const core::Json* d2 = dmeta.get("dflash2");
         k.dflash2_book = tensor_bytes(d2 ? d2->get("tensors") : nullptr, "candidate_selector.predecessor_codebook");
         k.dflash2_all = core::Dflash2Drafter::plan_bytes(k.dc, g, sessions, window_rows(o), k.srcs.dflash2.bytes, head);
     }

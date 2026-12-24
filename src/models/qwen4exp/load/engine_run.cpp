@@ -15,6 +15,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 #include "context.hpp"
+#include "basalt/core/conversation_store.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "dense_i8.hpp"
@@ -34,6 +35,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     std::string& ppl_out = o.ppl_out;
     basalt::core::ModelSources srcs;
     basalt::core::ModelFile model_file;
+    basalt::core::ModelFile drafter_pack;   // --drafter-file: the pack whose drafter sections run instead
     bool dense_pack = false;   // no routed experts: none of the expert tiers, cache, pool or peers exist
     bool a3b_pack = false;     // Qwen4-35B-A3B's shape: its own default VRAM reserve
     {
@@ -42,6 +44,16 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             return fatal_start_error("--model: " + merr);
         }
         basalt::core::model_sources(model_file, srcs);
+        if (!o.drafter_file.empty()) {
+            if (o.spec_given && o.spec < 2)
+                return fatal_start_error("--drafter-file " + o.drafter_file + ": --spec " + std::to_string(o.spec) + " runs no drafter");
+            if (!basalt::core::drafter_file_sources(model_file, o.drafter_file, drafter_pack, srcs, merr))
+                return fatal_start_error("--drafter-file " + o.drafter_file + ": " + merr);
+            basalt::log::info("basalt generate", "drafter from %s, in place of the pack's", o.drafter_file.c_str());
+            o.drafter_identity = std::to_string(basalt::core::conversation_store_hash_file(o.drafter_file, 1));
+        }
+        // where the drafter sections and their metadata are
+        const std::string& drafts = o.drafter_file.empty() ? o.model : o.drafter_file;
         // the source tensors (embedding, PLE table, native projections, head) are served through the GGUF view of the file
         o.native_shards = model_file.gguf_paths();
         // a dense model (no qwen4exp.expert_count) has no experts section; the pack's metadata says which it is
@@ -131,14 +143,16 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         const bool block = !dmtp_on && !srcs.dflash2.empty() &&
                            (o.drafter == "dflash2" || o.drafter.empty());
         if (o.drafter == "dflash2" && !block)
-            return fatal_start_error(o.model + (srcs.dflash2.empty() ? " has no dflash2 section" : ": --drafter dflash2 is unavailable"));
+            return fatal_start_error(drafts + (srcs.dflash2.empty() ? " has no dflash2 section" : ": --drafter dflash2 is unavailable"));
         if (o.drafter == "dmtp") {
-            if (!has_dmtp) return fatal_start_error(o.model + " has no dmtp section");
-            if (!has_mtp) return fatal_start_error(o.model + " has no MTP drafter: the dmtp drafter needs it for its first token");
+            if (!has_dmtp) return fatal_start_error(drafts + " has no dmtp section");
+            if (!has_mtp) return fatal_start_error(drafts + " has no MTP drafter: the dmtp drafter needs it for its first token");
             if (o.gpus.mode == basalt::program::GpuMode::Split) return fatal_start_error("--drafter dmtp runs without a layer split");
             if (o.gpus.mode == basalt::program::GpuMode::Tensor) return fatal_start_error("--drafter dmtp runs without gpu-mode tensor");
         }
-        if (o.drafter == "mtp" && !has_mtp) return fatal_start_error(o.model + " has no MTP drafter");
+        if (o.drafter == "mtp" && !has_mtp) return fatal_start_error(drafts + " has no MTP drafter");
+        if (!o.drafter_file.empty() && !dmtp_on && !block && !has_mtp)
+            return fatal_start_error("--drafter-file " + o.drafter_file + ": none of its drafters runs here (a dmtp section needs the MTP)");
         if (dmtp_on) {
             o.dmtp = o.model;
             o.mtp = o.model;   // the DMTP round runs the MTP for T1 beside the block
@@ -180,6 +194,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             }
             basalt::core::hc8_set_table(std::move(table));
         }
+        if (!o.drafter_file.empty() && !basalt::core::drafter_file_hc(drafter_pack, srcs, merr))
+            return fatal_start_error("--drafter-file " + o.drafter_file + ": " + merr);
         // the projections the pack holds as int8 copies (meta.dense_i8) are served from those, never from their
         // GGUF blocks
         std::set<std::string> i8_names;
@@ -589,6 +605,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     context.chosen_cards = &chosen_cards;
     context.srcs = &srcs;
     context.model_file = &model_file;
+    context.drafter_meta = o.drafter_file.empty() ? &model_file.meta() : &drafter_pack.meta();
     context.pack_files = &pack_files;
     context.expert_files = &expert_files;
     context.split_want = &split_want;
