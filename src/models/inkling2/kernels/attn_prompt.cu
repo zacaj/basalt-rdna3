@@ -20,6 +20,7 @@ namespace bk_ptx = basalt::kernels;
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -661,12 +662,42 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
     }
 }
 
+#include "attn_prompt_wmma.cuh"
+
+#if defined(__HIP_PLATFORM_AMD__)
+bool wmma_prompt_attention() {   // the device pass alone knows __GFX11__: ask the card
+    static int8_t is[kOptInDevices] = {};
+    int8_t& v = is[opt_in_device()];
+    if (!v) {
+        hipDeviceProp_t p;
+        v = hipGetDeviceProperties(&p, opt_in_device()) == hipSuccess && std::strncmp(p.gcnArchName, "gfx11", 5) == 0 ? 1 : -1;
+    }
+    return v > 0;
+}
+
+template <KvKind K>
+void launch_wmma(const AttnPromptArgs& a, int rows, float* out, cudaStream_t s) {
+    const unsigned grid = (unsigned) ((rows + kWmPos - 1) / kWmPos) * kKvHeads;
+    attn_prompt_wmma_kernel<K><<<grid, kWmThreads, 0, s>>>(a, rows, out);
+}
+#endif
+
 }  // namespace
 
 void attention_prompt(const AttnPromptArgs& a, int rows, float* out, void* stream) {
     if (rows <= 0) return;
     const dim3 grid((unsigned) ((rows + kPos - 1) / kPos), kKvHeads);
     cudaStream_t s = (cudaStream_t) stream;
+#if defined(__HIP_PLATFORM_AMD__)
+    if (wmma_prompt_attention()) {
+        if (a.nvfp4) launch_wmma<KvKind::Nvfp4>(a, rows, out, s);
+        else if (a.int8) launch_wmma<KvKind::Int8>(a, rows, out, s);
+        else if (a.fp8) launch_wmma<KvKind::Fp8>(a, rows, out, s);
+        else launch_wmma<KvKind::F16>(a, rows, out, s);
+        check("attention_prompt");
+        return;
+    }
+#endif
     static bool sized[kOptInDevices] = {};
     if (bool& z = sized[opt_in_device()]; !z) {
         cudaFuncSetAttribute(attn_prompt_kernel<KvKind::Fp8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem<KvKind::Fp8>));
