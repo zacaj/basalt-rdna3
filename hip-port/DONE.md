@@ -4,6 +4,25 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [dense][feat][inkling2] Inkling 2 Mini on the 7900 XT (2026-12-24), from unsloth's UD-IQ3_XXS GGUF: converts,
+  loads, serves (`configs/basalt-inkling2-mini.json`, int8 KV, 32k), greedy text matches llama.cpp (identical on long
+  in-context-recall prompts; per-layer outputs over all 48 layer visits agree to quantization error), with its DSpark
+  drafter.  Pack: `/var/mnt/S980-A/export/models/Inkling-2-Mini-UD-IQ3_XXS.basalt`.  `bench.py`, 3 runs, tok/s:
+
+  | | code | prose | code-25k decode | 25k read |
+  |---|---|---|---|---|
+  | basalt | 73.3 | 73.6 | 57.2 | 800 |
+  | basalt + DSpark (accept 67/50/69%) | 98.4 | 74.2 | 66.1 | 800 |
+  | llama.cpp, no drafter (1 run) | 51.2 | - | refused (38131 tokens) | - |
+
+  * Converter (`290fe6013`): the UD files give each i-quant gate/up tensor a per-expert `.scale`.  It was dropped, so the
+    experts came out ~16384x too large and the output was noise; it is now folded into each block's FP16 step.
+  * HIP port (`8925c5f92`): inline PTX through `ptx_compat`, TF32 rounding/MMA bodies, tiles narrowed to fit 64 KiB LDS,
+    `attn_split` for int8 decode, `experts.cu` tile kernels off (they fault).
+  * Drafter (`d12d19d0a`): `tools/convert/dspark_graft.py --gguf <dflash DSpark GGUF> --into PACK --undo-dir DIR`; Q8_0
+    block products on AMD (no NVFP4 window GEMM) plus a Q8 SwiGLU pair.  Greedy output unchanged by drafting on the
+    5 test prompts.  llama.cpp refuses this drafter GGUF (its `markov_w1` has the padded vocabulary).
+
 - [x] [dense][feat][fmt][qwen27] thin packs for dense models (2026-12-24): `convert.py --thin` takes qwen35.  The pack is
   `meta.external` format 3: its `gguf` section holds only the BF16 roundings (token embedding, GDN a/b), every other
   tensor names its shard and offset, and the engine reads both through one view of the pack (`TensorInfo::source`,

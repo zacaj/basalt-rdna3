@@ -383,3 +383,15 @@ one 35 KB stage (`kNS = 1`) instead of two; W4 keeps two. Covers dense, gathered
 squared-ReLU planes. Mistral 5's `prompt.cpp` calls go through this. Slow v1 (the MXFP4 products run at ~1 TOP/s): the per-MMA scale
 shuffles and single buffering are the obvious costs. `moe_mxfp8_test` now registered on HIP (its host side uses a local E4M3 encoder:
 the host compiler cannot parse `hip_fp8.h`). `qwen4_mx8_prefill_parity` stays gated (needs a model/other shared memory).
+
+## inkling2 on HIP (2026-12-24; not in the default build's MODELS)
+
+Built with `inkling2`, the CPU and converter tests pass; `inkling2_tokenizer_test` and `inkling2_checkpoint_round_trip` skip (no
+pack). The GPU parity tests fail, investigated only as far as the failure lines:
+
+- `inkling2_kernels_parity`, `inkling2_kv_int8_parity`, `inkling2_kv_nvfp4_parity`: every value within tolerance; the failures are
+  bit-identity checks (the frozen NVIDIA hashes; a row alone / any launch bound / a batch against its rows).
+- `inkling2_prompt_parity`: all against-CPU and against-decode checks pass; "rows 37.. as a chunk of their own" is not bitwise,
+  and it ends on "prefill fp4: smem: invalid argument" (FP4 prefill, unused on AMD).
+- `inkling2_experts_parity`: GPU page fault in `experts.cu`'s NVFP4 / MXFP8 tile kernels (the engine keeps them off on HIP).
+- `inkling2_dflash2_parity`: "fp4 dense: smem: invalid argument".
