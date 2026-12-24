@@ -18,6 +18,11 @@
 #include <cooperative_groups.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#if defined(BASALT_HIP)
+// The commit (gdn_commit.cu) redoes the recurrence's (gdn_window.cu) arithmetic and must get its bits, or a session's state
+// depends on how its rows were grouped into windows (drafting then changes greedy replies): no fp contraction in either.
+#pragma clang fp contract(off)
+#endif
 #include <cuda_runtime.h>
 
 #include <cstdio>

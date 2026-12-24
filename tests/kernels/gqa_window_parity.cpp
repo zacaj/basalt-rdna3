@@ -997,6 +997,51 @@ int main(int argc, char** argv) {
         }
         cudaFree(bk); cudaFree(bv); cudaFree(bs); cudaFree(b8.k); cudaFree(b8.v); cudaFree(b8.ks); cudaFree(b8.vs);
     }
+    // causal decode (head dim 256): a window's rows are bitwise the one-row calls at their positions, so a drafted
+    // target's greedy reply does not move with the windows' widths
+    {
+        constexpr int H = 8, KV = 2, D = 256, T = 17;
+        const int64_t cap = 4096;
+        std::vector<uint16_t> k((size_t) cap * KV * D), v(k.size()), dk, dv;
+        for (auto& x : k) x = basalt::kernels::f16_from_f32(draw(rng));
+        for (auto& x : v) x = basalt::kernels::f16_from_f32(draw(rng));
+        std::vector<float> q((size_t) T * H * D);
+        for (auto& x : q) x = 0.5f * draw(rng);
+        const auto up = [](const auto& h) {
+            auto* p = dev<typename std::decay_t<decltype(h)>::value_type>(h.size());
+            ck(cudaMemcpy(p, h.data(), h.size() * sizeof(h[0]), cudaMemcpyHostToDevice), "copy");
+            return p;
+        };
+        Cache8 c8;
+        quantize(k, c8.k, c8.ks, dk);
+        quantize(v, c8.v, c8.vs, dv);
+        c8.d.k = up(c8.k), c8.d.v = up(c8.v), c8.d.ks = up(c8.ks), c8.d.vs = up(c8.vs);
+        uint16_t *gk = up(k), *gv = up(v);
+        float *gq = up(q), *go = dev<float>(q.size());
+        float* gs = dev<float>(basalt::kernels::gqa_decode_scratch_floats(cap, T, H, D));
+        std::vector<float> w(q.size()), one((size_t) H * D);
+        for (const bool i8 : {true, false}) {
+            const basalt::kernels::KvInt8 kv8 = i8 ? c8.d : basalt::kernels::KvInt8{};
+            int differ = 0, rows = 0;
+            for (const int64_t pos : {0L, 7L, 70L, 900L, 1027L}) {
+                const auto run = [&](const float* qq, int64_t p0, int t, float* host) {
+                    basalt::kernels::gqa_decode_attn(qq, gk, gv, H, KV, p0, t, gs, cap, go, S, nullptr, kv8);
+                    ck(cudaStreamSynchronize(S), "decode attention");
+                    ck(cudaMemcpy(host, go, (size_t) t * H * D * 4, cudaMemcpyDeviceToHost), "copy");
+                };
+                run(gq, pos, T, w.data());
+                for (int t = 0; t < T; ++t, ++rows) {
+                    run(gq + (size_t) t * H * D, pos + t, 1, one.data());
+                    differ += std::memcmp(one.data(), &w[(size_t) t * H * D], one.size() * 4) != 0;
+                }
+            }
+            std::printf("gqa_decode_attn causal %s: a %d-row window's rows bitwise the one-row calls: %s (%d of %d differ)\n",
+                        i8 ? "int8" : "fp16", T, differ ? "NO" : "yes", differ, rows);
+            fails += differ != 0;
+        }
+        cudaFree(c8.d.k); cudaFree(c8.d.v); cudaFree(c8.d.ks); cudaFree(c8.d.vs);
+        cudaFree(gk); cudaFree(gv); cudaFree(gq); cudaFree(go); cudaFree(gs);
+    }
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }

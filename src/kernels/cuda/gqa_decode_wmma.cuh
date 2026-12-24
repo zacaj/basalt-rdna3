@@ -184,13 +184,40 @@ __global__ void __launch_bounds__(128) decode_wmma_kernel(const float* q_all, in
         for (int d = 0; d < 4; ++d)
 #pragma unroll
             for (int i = 0; i < 8; ++i) o[d][i] *= al[i];
+        // A row's O comes from WMMA only for the 16-cell groups it sees whole, and from the VALU for the group its
+        // visible cells end in: the fp16 WMMA is 1 ulp off where a zero P meets a nonzero V, and which cells past a
+        // row are loaded at all depends on the window's width, so a row would otherwise differ with it.
+        int64_t rh[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) rh[i] = sm.rhi[2 * i + hi];
 #pragma unroll
         for (int kg = 0; kg < CHUNK / 16; ++kg) {   // O = alpha O + P V
+            const int64_t g0 = c0 + kg * 16;
             const F16 a = *reinterpret_cast<const F16*>(&sm.p[warp][hl][kg * 16]);
 #pragma unroll
-            for (int d = 0; d < 4; ++d)
-                o[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, *reinterpret_cast<const F16*>(&sm.vt[(4 * warp + d) * 16 + hl][kg * 16]),
-                                                                  o[d]);
+            for (int d = 0; d < 4; ++d) {
+                const F32 r = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                    a, *reinterpret_cast<const F16*>(&sm.vt[(4 * warp + d) * 16 + hl][kg * 16]), o[d]);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) o[d][i] = rh[i] >= g0 + 16 ? r[i] : o[d][i];
+            }
+            int cells = 0;   // of this group, in the rows that end inside it
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                if (rh[i] > g0 && rh[i] < g0 + 16) cells = max(cells, (int) (rh[i] - g0));
+            for (int x = 0; x < cells; ++x) {   // element i of o[d]: row 2 i + hi, dim (4 warp + d) 16 + hl
+                const int cell = kg * 16 + x;
+                float v[4];
+#pragma unroll
+                for (int d = 0; d < 4; ++d) v[d] = __half2float(sm.vt[(4 * warp + d) * 16 + hl][cell]);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    if (x >= rh[i] - g0 || rh[i] >= g0 + 16) continue;
+                    const float pc = __half2float(sm.p[warp][2 * i + hi][cell]);
+#pragma unroll
+                    for (int d = 0; d < 4; ++d) o[d][i] = fmaf(pc, v[d], o[d][i]);
+                }
+            }
         }
         __syncthreads();   // the shared tiles are free for the next chunk
     }

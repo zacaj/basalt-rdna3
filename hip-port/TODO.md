@@ -14,21 +14,17 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [correctness][mtp][qwen4] drafts depend on earlier requests (2026-12-24): the same prompt in one server session drafts at
   74% or 69% accepted (`max-running 2`), so the draft layer reads state a previous request left.  The text no longer depends on
   it (DONE), only the acceptance.
-- [ ] [dense][perf][qwen27] qwen35 dense speed, what is left after 2026-12-24 (see DONE: ~30 tok/s decode, ~680 pe):
+- [ ] [dense][perf][qwen27] qwen35 dense speed, what is left after 2026-12-24 (see DONE; DFlash2: code ~74 tok/s, prose ~47):
   * prefill is now ~70% MMQ (`mul_mat_q<type,96>`, IQ4_XS 16.5 s of a 43 s profiled 26k prompt): the general MMQ tuning
     item below (`mul_mat_q`) applies (share measured before the 2026-12-24 MMQ pass, +4-6% served).
   * decode attention after a long prompt: `decode_wmma_kernel` is ~570 us a call at 26k cells (16 a token, ~9 ms),
     latency bound (~15 us a 32-cell chunk).  Prefetching the next chunk into registers made it slower (837 us); unexplored:
     more splits/less LDS a block for more blocks in flight.
-  * the drafters' attention (`gqa_window_attn`, wide launches) still runs the emulated `decode_mma_kernel`: a gfx11 form
-    is unmeasured (DFlash2 runs: qwen35 27B, qwen4exp).
-  * drafting changes greedy replies (2026-12-24, after the DONE fixes: `spec 0` against `spec 8` differ on 4 of 4 short
-    prompts, from character 15-720; texts stay coherent).  Some kernel's rows depend on the window.  Suspect, not
-    confirmed: `gqa_decode_wmma.cuh`, where the rows of a window share the V tile, so a row's masked keys have P = 0 against
-    later rows' nonzero V, and an fp16 WMMA is 1 ulp off on zero x nonzero (the `verify_attn` fix, DONE).  V cannot be
-    zeroed per row there.  `gqa_prompt_wmma.cuh` has the same pattern across chunk lengths.
-  * drafted prose is ~40 tok/s (accepted 0.43) against code 65 (0.72); the drafter pass itself was ~22 ms a window in one
-    CLI run, unprofiled.
+  * `gqa_prompt_wmma.cuh` has the same zero-P pattern as the decode kernel had (DONE), across chunk lengths: a cached and
+    an uncached read of one prompt may differ in the last bit.  Not checked.
+  * qwen4exp packs with Q4_K matrices still reach `native_mmvq`'s WMMA kernel from 3 columns (`layer_internal.hpp`), so
+    their greedy replies may move with the draft depth.  Not checked.
+  * drafted prose is ~47 tok/s (accepted 0.47) against code 74 (0.70).
 - [ ] [dense][perf][inkling2] what is left after the 2026-12-24 pass (see DONE):
   * prefill (~2100 tok/s): `mul_mat_q` was ~45% of it before the 2026-12-24 MMQ pass (+1.5%; the general `mul_mat_q` item below), then the new
     attention ~16%, the Q8 GEMM ~11%, `ctrl_down_prompt_kernel` ~5%.

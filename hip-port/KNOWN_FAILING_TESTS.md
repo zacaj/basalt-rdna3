@@ -21,43 +21,15 @@ Full `ctest -j1` run: 398 ran, 21 failed before the fixes below.  Fixed in the i
 | `prefill_native_bf16_test` | 1972 one-ulp bf16 differences (new upstream test of `Gemm::native_bf16`: Q6_K dequant -> `f16()` gemm -> narrow); the HIP f16 gemm sums differently from the test's exact-FP32 assumption |
 | `native_expert_parity --lead-peer` | 4 failures: needs two like cards (the box has the 7900 XT + an iGPU) |
 | `pdl_order_museglimmer` | needs `cuobjdump` (no HIP form) |
-| `mmvq_multi_parity`, `qsa_scores_parity`, `dec_moe_parity_kq` (timeout) | as listed before the integration |
+| `qsa_scores_parity`, `dec_moe_parity_kq` (timeout) | as listed before the integration (`mmvq_multi_parity` passes since 2026-12-24) |
 
 ## Known failing (investigated)
 
 | test | status | priority |
 |---|---|---|
-| `gqa_window_parity` | one check fails: int8 window attention is not bitwise the fp16 path on the decoded cache | low |
-| `window_gemm_parity` | fails after the first F8 shape (see below) | medium |
+| `gqa_window_parity` | **passes** (2026-12-24, all checks, plus a causal decode width-invariance check) | - |
+| `window_gemm_parity` | **passes** (2026-12-24): NVFP4 and the sliced F8 shapes (>64 KiB LDS) are skipped on AMD | - |
 | `dec_moe_parity_kq` | **passes** (10 s, all bitwise equal); history below | - |
-
-### `gqa_window_parity`: "int8: bitwise the fp16 path on the decoded cache: NO (14 of 14 windows differ)"
-
-Low priority; known failing.  Everything else in the test passes (accuracy, width invariance, segments, `pos_dev` graphs).
-
-- The check is sensible: the int8 kernel decodes `(float)code * scale` to half in shared memory, the test builds its "decoded
-  cache" the same way on the host, and after staging both instantiations run the same MMA softmax code, so the outputs are
-  expected bit-identical.
-- The mismatch is tiny: 8 of 768 (row, head) pairs differ (always the same 8: r0h18 r5h8 r7h4 r7h10 r8h7 r12h10 r28h7 r30h21,
-  query data dependent, not position or cache dependent), each in about half of the 256 dims, which is one of the kernel's two
-  dim-half warps (`dh = warp & 1`).  Differences are ~1e-4 absolute.
-- Both paths are equally accurate against the double reference on those pairs (e.g. 2.3e-4 vs 2.3e-4), so neither is "the wrong one".
-- Each path is deterministic against itself (no race).
-- Not FMA contraction: rebuilding `gqa_attn.cu` with `-ffp-contract=off` changes nothing.  Not chunking: `n_chunks` and the tile
-  count do not depend on the instantiation.
-- Guess (untested): the emulated m16n8k16 MMA (`hip_wmma`) compiles differently in the int8 and fp16 instances.
-- Next step if it matters: debug build dumping the row max, the sum and the P tile of one differing pair from both instances.
-- Reproduce: `llm sh 4 -- ./gqa_window_parity` in `build-hip/`.  Rebuilding one object by hand: take its command from
-  `ninja -t commands gqa_window_parity`, and relink with the last two lines of that output (plain `ninja` recompiles it).
-
-### `window_gemm_parity`
-
-NVFP4 cases are skipped on HIP (`#if defined(__HIP_PLATFORM_AMD__)` in `main`; NVFP4 packs are not supported on RDNA3).  After the first
-F8 shape the next launch fails with "window gemm: invalid argument".  Likely cause (inferred from the numbers, not confirmed):
-F8 with `K % 512 == 0` and few tiles picks the 8-warp sliced kernel, and `SlicedCfg<8,1,8,1>` (a 64-row window) needs 73,728 B
-of shared memory against gfx11's 65,536 B.  If so, F8 windows over 32 rows cannot launch on this card, in the product as well as
-the test.  Capping the test's window (`R`) at 32 segfaults instead (cause not found); capping the F8 warps at 4 in `f8_warps` on HIP
-would fix the launch but changes the numerics, so it needs a decision.
 
 ### `dec_moe_parity_kq`
 

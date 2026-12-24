@@ -403,6 +403,26 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Decode
 
+- [x] [dense][perf][qwen27] Drafters' Q8_0 products on a native gfx11 WMMA window GEMM (2026-12-24, `window_gemm_gfx11.cuh`).
+  Profile of drafted code first: the emulated window GEMM (`wgemm_kernel<3,..>`) was 21% of GPU time, the drafters' attention
+  (`decode_mma_kernel`) 0.6%, so the attention got no gfx11 form.  Microbench, us at T=8/16: qkv 263/382 -> 134/104, gate+up
+  1151/1643 -> 428/568, down 641/889 -> 246/220.  Served qwen35 + DFlash2, medians of 4: code 66 -> 74.5 tok/s, prose
+  40 -> 46, code-25k 41 -> 49, acceptance in the same range.  Prefetching the next chunk's activations with its weights was
+  what mattered.  `BASALT_WGEMM_EMU=1` keeps the old kernels.  Every other Q8_0 / BF16 window product takes them too
+  (served speed of those engines not measured here).
+- [x] [dense][qwen27] Drafting no longer changes greedy replies (2026-12-24): `spec 0`, `7` and `8` give the same text and
+  logprobs (3 prompts, 200 tokens; before, all 3 texts differed).  Three separate width dependences:
+  * `decode_wmma_kernel` P V: the fp16 WMMA is 1 ulp off where a zero meets a nonzero in *either* operand
+    (~/tmp/llama-ab/basalt-q27left/det/wmma_sym.hip), and which later cells are loaded depends on the window.  A row now
+    takes WMMA only for the 16-cell groups it sees whole and the VALU for the group it ends in.  New check in
+    `gqa_window_parity` (old kernel: 32 of 85 rows differ).
+  * GDN: the one-row path's state comes from the commit (`gdn_commit.cu`), a window's from the recurrence's registers, and
+    clang fused their multiply-adds differently: `fp contract(off)` in `gdn_commit.cu` and `gdn_window.cu` (also qwen4exp's).
+  * Q4_K target matrices: `native_mmvq` takes a WMMA kernel from 3 columns, with another summation order: the dense engine
+    calls `native_q4_k_mmvq` itself.
+  Served speed, A/B/B/A medians of 4: code 73.5 = 73.5, prose 47.5 / 47.8, code-25k 48.0 / 47.3 (noise).
+  How it was found: a temporary per-layer, per-row hash of the residual and intermediates in `window_body`, compared by
+  position between `spec 0` and `spec 7` (the engine log appends across runs: truncate it first).
 - [x] [perf][glimmer][decode] Decode-side: unfused forward and 2-column verify (2026-12-24).  Profiled served Q4_K, int8 KV.
   * Plain decode: 86% of kernel time is the Q4_K matvec at ~590 GB/s (~15 GB of weights a token), bandwidth-bound.  The
     separate quantize / SwiGLU / widen kernels are 1.2% of kernel time, so fusing them was not done (~1000 launches a

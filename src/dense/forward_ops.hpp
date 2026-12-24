@@ -115,7 +115,9 @@ static inline void embed_rows(Model& m, const int32_t* tok, int T, cudaStream_t 
 static inline void mmq_run(Model& m, const Linear& l, const void* xq, float* y, int T, cudaStream_t s) {
     if (on_mmvq(l.type, l.cols, T)) {   // xq: wact's q8_1 rows
         // IQ4_XS on iq_mmvq (58 vs 71 us a call on the 27B, gfx1100), the other native types on native_mmvq (as fast or faster)
-        if (kernels::native_mmvq_supported(l.type) && l.type != 23) kernels::native_mmvq(l.type, l.w, xq, y, l.cols, l.rows, T, s);
+        // Q4_K: its kernel directly, as native_mmvq on gfx11 takes a WMMA one from 3 columns, whose sums are in another order.
+        if (l.type == 12) kernels::native_q4_k_mmvq(l.w, xq, y, l.cols, l.rows, T, s);
+        else if (kernels::native_mmvq_supported(l.type) && l.type != 23) kernels::native_mmvq(l.type, l.w, xq, y, l.cols, l.rows, T, s);
         else kernels::iq_mmvq(l.type, l.w, xq, y, l.cols, l.rows, T, s);
         return;
     }

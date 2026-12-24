@@ -1,4 +1,9 @@
 // src/kernels/cuda/gdn_commit.cu - the plain GDN commit: see include/basalt/kernels/gdn_window.hpp.
+#if defined(BASALT_HIP)
+// The commit (gdn_commit.cu) redoes the recurrence's (gdn_window.cu) arithmetic and must get its bits, or a session's state
+// depends on how its rows were grouped into windows (drafting then changes greedy replies): no fp contraction in either.
+#pragma clang fp contract(off)
+#endif
 #include "basalt/kernels/gdn_commit.cuh"
 
 #include <cuda_runtime.h>
