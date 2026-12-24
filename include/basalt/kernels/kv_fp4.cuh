@@ -56,6 +56,27 @@ __device__ __forceinline__ uint32_t kv4_group_code(float v, float s) {
     return kv4_e2m1_code(fminf(fmaxf(v / s, -6.0f), 6.0f));
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+// Four E2M1 codes, one in the low nibble of each byte, as two fp16 pairs, unscaled.  The magnitudes' fp16 words
+// ({0, .5, 1, 1.5, 2, 3, 4, 6} = 00 38 3C 3E 40 42 44 46 in the high byte, low byte 0) are one v_perm_b32 lookup for
+// all four: a few integer ops against ~30 for a per-code expression.
+__device__ __forceinline__ void kv4_e2m1x4_f16(uint32_t b, uint32_t& lo, uint32_t& up) {
+    const uint32_t hi = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, b & 0x07070707u) | ((b & 0x08080808u) << 4);
+    lo = __builtin_amdgcn_perm(0u, hi, 0x010C000Cu);   // {0, hi.b0, 0, hi.b1}
+    up = __builtin_amdgcn_perm(0u, hi, 0x030C020Cu);   // {0, hi.b2, 0, hi.b3}
+}
+// Eight E2M1 codes (value 2i in byte i's low nibble) as four fp16 pairs, unscaled.
+__device__ __forceinline__ void kv4_e2m1x8_f16(uint32_t codes, uint32_t (&out)[4]) {
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        uint32_t b = (codes >> (16 * h)) & 0xFFFFu;   // four nibbles, then one a byte
+        b = (b | (b << 8)) & 0x00FF00FFu;
+        b = (b | (b << 4)) & 0x0F0F0F0Fu;
+        kv4_e2m1x4_f16(b, out[2 * h], out[2 * h + 1]);
+    }
+}
+#endif
+
 // Eight values from four code bytes (value 2i in byte i's low nibble) and their group's scale byte, as fp16: each code
 // times its E4M3 scale is exact in fp16 (no rounding).
 __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_byte) {
@@ -63,18 +84,12 @@ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_byte
     const unsigned sc2 = (unsigned) sh | ((unsigned) sh << 16);
     uint4 out;
 #if defined(__HIP_PLATFORM_AMD__)
-    // gfx11 has no cvt.e2m1: the same exact conversion in integer ops ({0, .5, 1, 1.5, 2, 3, 4, 6}, bit 3 the sign)
-    const auto nib = [](uint32_t n) -> uint32_t {
-        const uint32_t mag = n & 7u;
-        const uint32_t v = mag < 2u ? (mag ? 0x3800u : 0u) : ((((mag >> 1) + 14u) << 10) | ((mag & 1u) << 9));
-        return ((n >> 3) << 15) | v;
-    };
+    // gfx11 has no cvt.e2m1: the same exact conversion through v_perm_b32, then the products by the scale
     uint32_t t[4];
+    kv4_e2m1x8_f16(codes, t);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const uint32_t byte = (codes >> (8 * j)) & 0xFFu;
-        const uint32_t pair = nib(byte & 15u) | (nib(byte >> 4) << 16);
-        const __half2 r = __hmul2(*reinterpret_cast<const __half2*>(&pair), *reinterpret_cast<const __half2*>(&sc2));
+        const __half2 r = __hmul2(*reinterpret_cast<const __half2*>(&t[j]), *reinterpret_cast<const __half2*>(&sc2));
         t[j] = *reinterpret_cast<const uint32_t*>(&r);
     }
     out.x = t[0], out.y = t[1], out.z = t[2], out.w = t[3];
