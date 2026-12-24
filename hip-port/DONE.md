@@ -4,6 +4,9 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [hygiene] `-Werror=return-type` on the HIP build (2026-12-24): clean over the whole build.
+- [x] [dense][feat][inkling2] `inkling2` is in `build.sh`'s default MODELS (2026-12-24, 73 tok/s on `code`; the rule: 40).
+
 - [x] [dense][feat][inkling2] Inkling 2 Mini on the 7900 XT (2026-12-24), from unsloth's UD-IQ3_XXS GGUF: converts,
   loads, serves (`configs/basalt-inkling2-mini.json`, int8 KV, 32k), greedy text matches llama.cpp (identical on long
   in-context-recall prompts; per-layer outputs over all 48 layer visits agree to quantization error), with its DSpark

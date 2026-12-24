@@ -18,16 +18,14 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   2026-12-24: one such place found: the INT8 `verify_attn` two-row packets (the native WMMA path, any window of 2+ rows) are
   not bitwise the rows alone: `build-hip/qsa_verify_attn_parity 0` fails 4 of its 10 INT8 cases with "MISMATCH vs one-row
   calls" (NVFP4, a row a block on the same kernel, passes all 10; ctest has the test disabled on AMD, which hid it).
-- [ ] [hygiene] NEEDS USER: add `-Werror=return-type` to the HIP build (a CMake change).  Two `bool` functions without
-  a `return` shipped as undefined behaviour and crashed every teardown (see DONE, "serve shutdown SIGSEGV"); clang only
-  warns.  All 609 engine sources are clean of it on 2026-12-24.
 - [ ] [correctness][kv][serve][qwen27] a turn read from a restored conversation is not bit-identical to the same turn continued in
   its slot (2026-12-24, max-running 1 or 2; `prompt-cache 0` is deterministic): first-token logprob -0.027550 in the slot, -0.027695
   after evicting with a 24-token request, -0.027550 again after evicting with a 953-token one; -0.025725 in slot 2.  Text stays
   coherent.  Stale cells or a restore that leaves something behind; scripts `~/tmp/llama-ab/basalt-item19/two_turn_evict*.py`.
-- [ ] [dense][feat][qwen27] NEEDS USER: add `qwen35` to `build.sh`'s default MODELS?  Without it `llm basalt` cannot run the 27B
-  (README has the separate build).  No drafter yet: `arch/qwen35.py` drops the GGUF's MTP block and packs no DFlash2 (the engine's
-  window kernels now take 32 rows).
+- [ ] [dense][perf][qwen27] qwen35 joins `build.sh`'s default MODELS once it reaches 40 t/s on the `code` bench prompt
+  (user rule, 2026-12-24: that is the bar for any engine, drafted speed included).  Now 33 without a drafter; not measured
+  with a DFlash2 one.  `arch/qwen35.py` drops the GGUF's MTP block and packs no DFlash2 (the window kernels take 32 rows).
+  Until then `llm basalt` cannot run the 27B without the separate build (README).
 - [ ] [dense][perf][qwen27] qwen35 dense speed, what is left after 2026-12-24 (see DONE: ~30 tok/s decode, ~660 pe):
   * prefill is now ~70% MMQ (`mul_mat_q<type,96>`, IQ4_XS 16.5 s of a 43 s profiled 26k prompt): the general MMQ tuning
     item below (`mul_mat_q`) applies.
@@ -36,9 +34,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
     more splits/less LDS a block for more blocks in flight.
   * the drafters' attention (`gqa_window_attn`, wide launches) still runs the emulated `decode_mma_kernel`: a gfx11 form
     needs measuring on a DFlash2 run (qwen4exp).
-- [ ] [dense][feat][inkling2] NEEDS USER: add `inkling2` (with `qwen35`, below) to `build.sh`'s default MODELS?  Onboarded
-  and served (see DONE), but only a build with `MODELS="qwen4exp;deepseek41;mistral5;museglimmer;inkling2"` can run it;
-  with the default build `llm basalt inkling2-mini` fails.
 - [ ] [dense][perf][inkling2] next steps (2026-12-24; numbers in DONE):
   * not profiled yet, neither decode (`code`) nor prefill (`code-25k`: 800 tok/s).  Recipe in CLAUDE.md "Profiling a served
     model"; scripts `~/tmp/llama-ab/basalt-item22/{rocprof-basalt.sh,profrun.sh,req-code.py}` (written, not run).

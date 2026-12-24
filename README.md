@@ -13,9 +13,10 @@ Speed against Strata (the other local engine on this card) is mixed: see [Perfor
 | DeepSeek V4.1 Flash | `deepseek41` | IQ1 128G pack | | 48 | 700+ | | |
 | Mistral 5 Nano | `mistral5` | APEX-I-Mini (K-quant trunk, IQ3 experts) + MTP | no KV streaming (same as upstream); 2 slots work | 120 | 1900 | | |
 | Muse Glimmer 1.5 (30B dense) | `museglimmer` |  meta's INT4-Q4_K GGUF + DFlash 2 | slow prefill, limited quant support | 65 | 600 | | |
+| Inkling 2 Mini | `inkling2` | unsloth UD-IQ3_XXS GGUF + DSpark drafter | DFlash2, vision, two slots and NVFP4 / FP8 K/V untested | 98 | 2100 | | |
 | Qwen3.8-27B (dense) | `qwen35` | unsloth IQ4_XS GGUF, no drafter | close to llama.cpp (35 tg, 720 pe without drafting); no MTP; 2 slots work; not in the default build | 33 | 660 | | |
 
-Other architectures (`hy4flash`, `inkling2`, `ernie55`, `gemma4`, `glm5next`) are untested.
+Other architectures (`hy4flash`, `ernie55`, `gemma4`, `glm5next`) are untested.
 
 Open bugs and missing pieces are tracked at the top of [hip-port/TODO.md](hip-port/TODO.md). Test status is in [hip-port/KNOWN_FAILING_TESTS.md](hip-port/KNOWN_FAILING_TESTS.md).
 
@@ -41,7 +42,7 @@ Open bugs and missing pieces are tracked at the top of [hip-port/TODO.md](hip-po
 ./build.sh --clean-first
 ```
 
-`build.sh` configures with `BASALT_BACKEND=HIP` and compiles the models named in `MODELS` (default `qwen4exp;deepseek41;mistral5;museglimmer`). Other environment variables: `BUILD_DIR`, `ROCM_PATH`, `HIP_ARCH`. The build also runs `uv sync` to create `.venv/`, which the server uses.
+`build.sh` configures with `BASALT_BACKEND=HIP` and compiles the models named in `MODELS` (default `qwen4exp;deepseek41;mistral5;museglimmer;inkling2`; a model engine joins the default once it reaches 40 tok/s on the `code` bench prompt). Other environment variables: `BUILD_DIR`, `ROCM_PATH`, `HIP_ARCH`. The build also runs `uv sync` to create `.venv/`, which the server uses.
 
 The dense Qwen3.8-27B engine (`qwen35`) is not in the default list. `MODELS` replaces the list and the output is always `bin/basalt`, so this build takes the place of the one above (name the other models too if you want them all in one binary):
 
