@@ -1004,6 +1004,76 @@ class DenseThinTest(unittest.TestCase):
                 self.assertLess(m.section("gguf")[1], 4096 + 2 * 6 * 8 * 2)   # not the output head
             self.assertTrue(verify_pack.verify(str(t / "thin.basalt"), str(src), workers=1))
 
+    def test_dense_thin_pack_with_drafter(self):
+        """--drafter with a `dflash` GGUF: its tensors join the gguf section, the fused projection split per target."""
+        import drafter_file
+        import verify_pack
+        rng = np.random.default_rng(2)
+        H, R, V = 64, 32, len(TOKENS)
+        rnd = lambda *shape: rng.standard_normal(shape).astype(np.float32)
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            g = GGUFWriter()
+            g.add("general.architecture", "qwen35")
+            g.add("qwen35.block_count", 2, "u32")
+            g.add("qwen35.embedding_length", H, "u32")
+            g.add("tokenizer.ggml.tokens", TOKENS)
+            g.add("tokenizer.chat_template", "{{ x }}")
+            g.add_f32("token_embd.weight", rnd(V, 8))
+            g.add_f32("output.weight", rnd(V, 8))
+            src = g.write(t / "d.gguf")
+
+            d = GGUFWriter()
+            d.add("general.architecture", "dflash")
+            for k, v in {"block_count": 1, "embedding_length": H, "feed_forward_length": H, "attention.head_count": 2,
+                         "attention.head_count_kv": 1, "attention.key_length": 32, "attention.sliding_window": 2048,
+                         "block_size": 8, "conv_kernel_size": 2, "conv_group_size": 16, "selector_rank": R,
+                         "selector_top_k": 4}.items():
+                d.add("dflash." + k, v, "u32")
+            d.add("dflash.rope.freq_base", 10000.0, "f32")
+            d.add("dflash.attention.layer_norm_rms_epsilon", 1e-6, "f32")
+            d.add("dflash.target_layers", [1, 2], "array:i32")
+            d.add("tokenizer.ggml.mask_token_id", 1, "u32")
+            tensors = {}
+            for name in drafter_file.GGUF_TOP:
+                shape = {"fc.weight": (H, 2 * H), "selector_hidden.weight": (R, H), "selector_predecessor.weight": (V, R),
+                         "selector_successor.weight": (V, R)}.get(name, (H,))
+                tensors[name] = rnd(*shape)
+            for name in drafter_file.GGUF_LAYER:
+                tensors["blk.0." + name] = rnd(H) if "norm" in name and "attn_q_" not in name and "attn_k_" not in name else rnd(H, H)
+            for name, x in tensors.items():
+                d.add_raw(name, list(reversed(x.shape)), "F32", x.tobytes())   # GGUF order: fastest dimension first
+            drafter = d.write(t / "drafter.gguf")
+
+            def tokenizer_files(first, out_dir):
+                folder = Path(out_dir) / "tokenizer"
+                folder.mkdir(parents=True, exist_ok=True)
+                files = {"tokenizer.json": b"{}", "vocab.json": json.dumps({x: i for i, x in enumerate(TOKENS)}).encode(),
+                         "merges.txt": b"a b\n", "token_type.json": b"[1]", "chat_template.jinja": b"{{ x }}"}
+                for name, data in files.items():
+                    (folder / name).write_bytes(data)
+                return sorted(folder.iterdir())
+            args = type("A", (), dict(gguf=[str(src)], mmproj=None, out=str(t / "thin.basalt"), mtp_source=None, mtp_dense=None,
+                                      draft_vocab=None, name="Tiny", compat_bf16=True, no_vision=True, force=False,
+                                      sections_from=None, thin=True, external_path="relative", drafter=str(drafter),
+                                      workers=1))()
+            with mock.patch.object(convert, "export_tokenizer", tokenizer_files), contextlib.redirect_stdout(io.StringIO()):
+                convert.convert(args)
+                m = ModelFile(str(t / "thin.basalt"))
+                meta = json.loads(m.read("meta"))
+                entries = meta["tensors"]
+                self.assertEqual({n for n in entries if n.startswith("dflash.fc.")}, {"dflash.fc.0.weight", "dflash.fc.1.weight"})
+                self.assertEqual(entries["dflash.fc.1.weight"]["type"], "Q8_0")
+                self.assertNotIn("shard", entries["dflash.fc.1.weight"])
+                self.assertEqual(meta["gguf_kv"]["qwen35.dflash.target_layers"], [0, 1])
+                self.assertEqual(meta["dflash"]["source"], "drafter.gguf")
+                off, _ = m.section("gguf")
+                e = entries["dflash.blk.0.attn_norm.weight"]
+                got = np.frombuffer((t / "thin.basalt").read_bytes()[off + e["offset"]:off + e["offset"] + e["bytes"]], "<f4")
+                np.testing.assert_allclose(got, tensors["blk.0.attn_norm.weight"].ravel(), atol=0.05)   # stored through BF16
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertTrue(verify_pack.verify(str(t / "thin.basalt"), str(src), workers=1))
+
 
 if __name__ == "__main__":
     unittest.main()

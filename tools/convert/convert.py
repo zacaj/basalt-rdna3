@@ -86,6 +86,7 @@ From a dense qwen35 NVFP4 checkpoint (no --sections-from; tools/convert/checkpoi
                      tower an mmproj GGUF; tokenizer and metadata from the checkpoint's files. Everything comes from DIR.
   --drafter DIR      z-lab's DFlash 2 block drafter for the model (z-lab/Qwen3.8-27B-DFlash2), added as dflash.* tensors;
                      with a gemma4 checkpoint, Google's assistant drafter (google/gemma-4-*-it-assistant) as assistant.*
+                     with --gguf of a qwen35 model (thin or not): that directory or llama.cpp's `dflash` GGUF of it
   --head fp8|nvfp4   a BF16 head as FP8 E4M3 rows with an FP32 scale per row (amax / 448, the default) or rounded once
                      to NVFP4 (UE4M3 scale of least squared error per 16 values); a head already NVFP4 is kept
   --mlp-nvfp4        with a gemma4 checkpoint (tools/convert/checkpoint_gemma4.py): the MLP's projections rounded once to
@@ -186,6 +187,7 @@ Every mode writes a version 2 file; its `hc8` section is computed from the file'
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import hashlib
 import json
@@ -320,6 +322,14 @@ def convert(a) -> None:
                  if v]
         if given:
             die(f"{arch.name} packs have no MTP drafter or hc8 sections; drop {', '.join(given)}")
+    drafter_path = Path(a.drafter) if getattr(a, "drafter", None) else None
+    if drafter_path is not None:
+        if arch.name != "qwen35":
+            die(f"--drafter with --gguf is for qwen35 (this is {arch.name}); a qwen4exp pack takes it with --into or --for-pack")
+        if a.sections_from:
+            die("--sections-from supplies the drafter; do not combine it with --drafter")
+        if not drafter_path.exists():
+            die(f"missing input: {drafter_path}")
     hf_dir = Path(a.hf_dir) if getattr(a, "hf_dir", None) else None
     if arch.needs_hf_dir != (hf_dir is not None):
         die(f"{arch.name} packs {'need' if arch.needs_hf_dir else 'take no'} --hf-dir")
@@ -453,17 +463,43 @@ def convert(a) -> None:
                     raise S.ConvertError(got)
                 records.append({"name": n, **got[3]})
                 yield got[1]
+            drafter_entries, drafter_meta = {}, {}
             def gguf_section(rows):
                 t = time.time()
-                offs = w.add_parts("gguf", [Stream(t.elements * 2, reformed(n, t)) if n in reform else (src, off, size)
-                                            for n, src, off, size, t in rows], TENSOR_ALIGN)
+                parts = [Stream(t.elements * 2, reformed(n, t)) if n in reform else (src, off, size)
+                         for n, src, off, size, t in rows]
+                with drafter_tensors() as added:
+                    offs = w.add_parts("gguf", parts + [p for _, _, p in added], TENSOR_ALIGN)
                 job._report("gguf", w.entries[-1][2], time.time() - t)
+                for (n, info, _), off in zip(added, offs[len(rows):]):
+                    drafter_entries[n] = {"type": info.type_name, "type_id": info.type_id, "shape": [int(d) for d in info.ne],
+                                          "bytes": info.expected_bytes(), "offset": off}
                 return dict(zip((x[0] for x in rows), offs))
+
+            @contextlib.contextmanager
+            def drafter_tensors():
+                """--drafter's tensors as parts of the gguf section ([(name, info, part)]; none without --drafter),
+                with its metadata added to the pack's."""
+                if drafter_path is None:
+                    yield []
+                    return
+                import multiprocessing
+                import checkpoint_qwen35 as Q35
+                with Q35.drafter_from(drafter_path, out.parent, int(kv["qwen35.embedding_length"]), n_vocab,
+                                      int(kv["qwen35.block_count"])) as d, \
+                        multiprocessing.Pool(max(1, getattr(a, "workers", 16))) as pool:
+                    kv.update(d.kv())
+                    drafter_meta.update({"source": drafter_path.name, "files": [source_record(p) for p in
+                                         (d.files if drafter_path.is_dir() else [drafter_path])],
+                                         "form": "projections Q8_0 from BF16, norms and conv base kernels F32, selector BF16"})
+                    yield [(n, info, Stream(info.expected_bytes(), d.chunks(n, pool)) if info.type_name == "Q8_0"
+                            else d.float_bytes(n)) for n, info in d.tensors.items()]
+
             if thin:
                 # no experts section: the pack reads the source GGUF in place; a tensor's offset is its absolute offset in
                 # its shard.  (A dense pack's gguf section holds what the engine reads in another type than the GGUF's.)
                 tensor_offsets = {n: off for n, _, off, _, _ in tensors}
-                if reform:
+                if reform or drafter_path is not None:
                     tensor_offsets.update(gguf_section([x for x in tensors if x[0] in reform]))
                 shard_of = {os.fspath(p): i for i, p in enumerate(model.paths)}
             else:
@@ -579,10 +615,12 @@ def convert(a) -> None:
                                for n, src, _, nb, t in tensors},
                             **{n: {"type": "BF16", "type_id": S.BF16_TYPE_ID, "shape": [int(d) for d in t.shape],
                                    "bytes": t.elements * 2, "offset": tensor_offsets[n]} for n, t in reform.items()},
+                            **drafter_entries,
                             **own_entries},
                 "conversions": {"compat_bf16": a.compat_bf16, "tensors": records},
                 "license": arch.license(kv),
                 **arch.meta_extra(kv, {n: t for n, _, _, _, t in tensors}, own),
+                **({"dflash": drafter_meta} if drafter_meta else {}),
                 "mtp": base_meta.get("mtp") if base is not None else None if mtp is None else {"source_sha256": mtp.source_sha256(),
                                                   "expert_format": "q2_0", "draft_vocab": draft_vocab is not None,
                                                   "dense": ({"tuning": "self_distilled", "sha256": mtp.tuned_sha256}

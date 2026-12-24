@@ -355,7 +355,12 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
                 if r[2] == "0" and r[4] == "0":
                     continue           # served from `gguf`; meta.tensors places it
                 place(name, (pre + "dense", int(r[3]), int(r[4]), r[2]))
+    drafted = {n for n in meta["tensors"] if n.startswith("dflash.") and n not in src.where} if "dflash" in meta else set()
+    if drafted:
+        print(f"  note: {len(drafted)} drafter tensors (--drafter) are not part of the source GGUF and are not compared")
     for name, e in meta["tensors"].items():
+        if name in drafted:
+            continue
         in_source = thin and (thin.get("format") != 3 or "shard" in e)
         place(name, ("external" if in_source else e.get("section", "gguf"), e["offset"], e["bytes"], e))
     missing = [n for n in src.where if n not in where]

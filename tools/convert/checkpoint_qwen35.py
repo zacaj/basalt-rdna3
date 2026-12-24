@@ -26,6 +26,7 @@ Needs numpy.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import multiprocessing
@@ -34,6 +35,7 @@ import re
 import sys
 import tempfile
 import time
+import types
 
 import numpy as np
 
@@ -806,6 +808,26 @@ class Drafter:
             if isinstance(b, str):
                 raise S.ConvertError(f"{name}: {b}")
             yield b
+
+
+@contextlib.contextmanager
+def drafter_from(src: pathlib.Path, folder: pathlib.Path, hidden: int, vocab: int, layers: int):
+    """A Drafter for a target that has no checkpoint (a GGUF conversion).  `src` is z-lab's drafter directory or
+    llama.cpp's `dflash` GGUF, whose tensors are decoded into a temporary checkpoint in `folder`."""
+    ck = types.SimpleNamespace(text={"hidden_size": hidden, "vocab_size": vocab, "num_hidden_layers": layers})
+    if src.is_dir():
+        d = Drafter(src, ck)
+        if d.ubtree:
+            raise S.ConvertError(f"{src}: a UBTree drafter needs the model's checkpoint (--checkpoint), not its GGUF")
+        yield d
+        return
+    from drafter_file import drafter_source
+    with tempfile.TemporaryDirectory(dir=folder, prefix=".drafter-") as tmp:
+        with drafter_source(src, pathlib.Path(tmp)) as (weights, cfg, drafter_vocab):
+            weights.rename(pathlib.Path(tmp) / "model.safetensors")
+            cfg = {**cfg, "vocab_size": drafter_vocab, "rope_parameters": {"rope_theta": cfg["rope_theta"]}}
+            (pathlib.Path(tmp) / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            yield Drafter(tmp, ck)
 
 
 # ------------------------------------------------------------------ the pack

@@ -1,7 +1,7 @@
 """Qwen3.8-27B (dense `qwen35`) from a llama.cpp GGUF. The quantized projections and output head stay as the GGUF has
 them (the engine runs each matrix in its own quant type); what the engine reads as BF16 (the token embedding and the GDN a
-and b projections) is dequantized and rounded once, which needs --compat-bf16. The GGUF's next-n (MTP) block is left out:
-no drafter yet."""
+and b projections) is dequantized and rounded once, which needs --compat-bf16. The GGUF's next-n (MTP) block is left out; a
+DFlash 2 block drafter comes from --drafter (checkpoint_qwen35.Drafter)."""
 from __future__ import annotations
 
 from . import Arch, drop_nextn, gguf_stem, register
