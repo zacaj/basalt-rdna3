@@ -114,7 +114,7 @@ These environment variables are for diagnostics or for falling back to an older 
 | `BASALT_GLIMMER_MMQ=0` | Runs the Glimmer prompt read on the older GEMM. |
 | `BASALT_UNION_EMU=1` | Uses the older union prompt-attention kernel (Qwen4). |
 | `BASALT_DENSE_MMVQ=0` | Dense engine (qwen35): decode windows use the matrix-matrix kernels for GGUF quants, not the matrix-vector ones. |
-| `BASALT_GQA_EMU=1` | Dense engine: int8 prompt attention on the older emulated kernel. |
+| `BASALT_GQA_EMU=1` | int8 prompt attention and causal decode attention on the older emulated kernels (the dense engine and other users of `gqa_attn.cu`). |
 
 Profiling uses rocprofv3 on a quiet GPU:
 

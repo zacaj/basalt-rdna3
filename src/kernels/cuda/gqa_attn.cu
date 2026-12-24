@@ -93,7 +93,7 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
 int gqa_decode_segs_dev_ntl(int tiles1, int tiles2, int64_t max_cells, bool i8, bool f4) {
     // Two-tile CTAs pay extra per-CTA work, so only switch when NTL=2 cuts total batch tiles by more than a quarter
     // (4 * tiles2 < 3 * tiles1: always true for a single wide segment, while keeping narrow-dominated mixed batches on NTL=1).
-    if (tiles1 < 1 || tiles2 < 1 || 4 * tiles2 >= 3 * tiles1 || max_cells < 1) return 1;
+    if (tiles1 < 1 || tiles2 < 1 || 4 * tiles2 >= 3 * tiles1 || max_cells < 1 || decode_wmma()) return 1;
     const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
     const int gx = decode_splits(n_chunks);
     if (n_chunks < 4 * gx) return 1;
@@ -134,6 +134,11 @@ void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, in
     const auto run = [&](auto kernel) {
         launch_pdl(kernel, grid, dim3(128), dyn_smem, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
     };
+#if defined(BASALT_HIP)
+    if (decode_wmma() && ntl == 1) {
+        run(decode_wmma_kernel<DevDecSegs>);
+    } else
+#endif
     if (ntl == 2) {
         if (i8 && f4) run(decode_mma_kernel<256, true, true, 2, DevDecSegs>);
         else if (i8) run(decode_mma_kernel<256, true, false, 2, DevDecSegs>);

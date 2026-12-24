@@ -19,6 +19,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <type_traits>
 
 namespace basalt::kernels {
@@ -557,6 +559,25 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
     }
 }
 
+#include "gqa_decode_wmma.cuh"
+
+#if defined(BASALT_HIP)
+// gfx11 runs decode_wmma_kernel for a decode's (causal) rows over 256-wide heads; the drafters' sliding windows and
+// wide launches stay on decode_mma_kernel, as does everything with BASALT_GQA_EMU=1
+inline bool decode_wmma() {
+    static const bool on = [] {
+        if (const char* e = std::getenv("BASALT_GQA_EMU"); e && e[0] == '1') return false;
+        int dev = 0;
+        hipDeviceProp_t p;
+        return hipGetDevice(&dev) == hipSuccess && hipGetDeviceProperties(&p, dev) == hipSuccess &&
+               std::strncmp(p.gcnArchName, "gfx11", 5) == 0;
+    }();
+    return on;
+}
+#else
+constexpr bool decode_wmma() { return false; }
+#endif
+
 template <int HD, bool I8, bool F4, class SegView = DecSegs>
 bool ensure_decode_dyn_smem(size_t smem) {
     if (smem == 0) return true;
@@ -615,7 +636,8 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
             else want_ntl2 = ensure_decode_dyn_smem<HD, false, false>(smem2);
         }
     }
-    const int ntl = want_ntl2 ? 2 : 1;
+    const bool wmma = HD == 256 && segs.r[0].causal && !wide && decode_wmma();
+    const int ntl = want_ntl2 && !wmma ? 2 : 1;
     for (int k = 0; k < segs.n; ++k) {
         const int tiles = ((segs.row0[k + 1] - segs.row0[k]) * (n_head / n_kv) + 15) / 16;
         segs.tile0[k + 1] = segs.tile0[k] + (tiles + ntl - 1) / ntl;
@@ -625,6 +647,12 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
     const auto run = [&](auto kernel) {
         launch_pdl(kernel, grid, dim3(128), dyn_smem, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
     };
+#if defined(BASALT_HIP)
+    if (wmma) {
+        run(decode_wmma_kernel<DecSegs>);
+    } else
+#endif
+    {
     if constexpr (HD == 128 || HD == 256) {
         if (ntl == 2) {
             if (f4) run(decode_mma_kernel<HD, true, true, 2, DecSegs>);
@@ -636,6 +664,7 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
         if (f4) run(decode_mma_kernel<HD, true, true, 1, DecSegs>);
         else if (i8) run(decode_mma_kernel<HD, true, false, 1, DecSegs>);
         else run(decode_mma_kernel<HD, false, false, 1, DecSegs>);
+    }
     }
     check("gqa decode attention");
     launch_pdl(decode_merge_kernel<HD, DecSegs>, dim3((unsigned) n_head, (unsigned) segs.row0[segs.n]), dim3(HD), 0, s,
