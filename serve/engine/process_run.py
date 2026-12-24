@@ -92,10 +92,13 @@ class EngineRun(DraftsPairing):
         lines, log = self.lines, self.log
         slot_q, prompt_q, trace_q, cache_q = self.slot_q, self.prompt_q, self.trace_q, self.cache_q
         line = None
+        why = ""                    # an ERR with only facts after it: why the engine ended
         try:
             for line in proc.stdout:
                 line = engine_line(line)
                 log_unparsed(line, log)
+                if not line.startswith("INFO "):
+                    why = line if line.startswith("ERR") else ""
                 if line.startswith(AUTO_FLAGS):             # printed once, before READY; never a reply line
                     continue
                 if line.startswith("INFO "):                # a fact the engine updates as it runs; never a reply line
@@ -164,8 +167,8 @@ class EngineRun(DraftsPairing):
             pass
         finally:
             self.ended = True                           # output closed: it is gone
-            if line and line.startswith("ERR"):         # why it exited, when no request read it
-                self.last_err = line[4:].strip()
+            if why:                                     # why it exited, when no request read it
+                self.last_err = why[4:].strip()
             lines.put(None)
             prompt_q.put(None)
             trace_q.put(None)

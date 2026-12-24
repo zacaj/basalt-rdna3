@@ -24,6 +24,10 @@ for line in sys.stdin:
         print("INFO stale=1", flush=True)
         print("BDONE 0 1 stop", flush=True)
         print("ERR old child", flush=True)
+    elif line == "DIE\\n":
+        print("ERR mtp: swapping the K/V failed", flush=True)
+        print("INFO running=2 preempted=0", flush=True)
+        sys.exit(1)
     elif line.startswith("GEN "):
         print("T 7", flush=True)
     else:
@@ -51,6 +55,12 @@ class ProcessRunTest(unittest.TestCase):
     def start(self):
         self.engine.restart(tries=1)
         self.assertEqual(self.engine.trace_q.get(timeout=5), "TRACE online\n")
+
+    def test_an_error_followed_by_closing_facts_is_the_reason_the_engine_ended(self):
+        self.start()
+        self.engine._send("DIE")
+        self.engine.pump.join(5)
+        self.assertEqual(self.engine.last_err, "mtp: swapping the K/V failed")
 
     def test_delayed_output_and_eof_belong_to_retired_child(self):
         entered, release = threading.Event(), threading.Event()
