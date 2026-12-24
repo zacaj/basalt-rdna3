@@ -50,6 +50,10 @@ bin/basalt serve Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt --kv int8 --max-context 3
 bin/basalt serve Qwen4-35B-A3B-STQ-2.000bpw-6GB-8GB.basalt --kv int8 --max-context 32768 --drafter mtp --ple-io direct --vision dynamic
 ```
 
+### Another pack's experts
+
+`--splice BASE --experts-from DONOR --out PACK` writes BASE with DONOR's routed experts and every other section of BASE byte for byte (both qwen4exp packs of one model; the converter refuses a donor whose routers list the experts in another order). It is for comparing expert formats with the dense weights, n-gram table, drafter and tokenizer held fixed. Experts that DONOR reads in place from a GGUF (a thin pack) stay in that GGUF, so BASE must then be thin too; others are copied into the pack's `experts` section.
+
 ## Architecture
 
 40 layers (30 gated delta-net, 10 QSA sparse attention with an indexer), hidden size 2,048, 16 attention heads (2 KV heads of

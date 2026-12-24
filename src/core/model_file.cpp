@@ -682,8 +682,9 @@ bool ModelFile::register_gguf_view(std::string& err) const {
         // which the model reads; its view is the pack's own tensors
         const bool own = fmt != nullptr && fmt->type == Json::Type::Int && !fmt->neg && fmt->u64() == 2;
         if (!own) {
-            if (find("gguf") != nullptr || find("experts") != nullptr) {
-                err = path_ + ": has meta.external and also a gguf or experts section";
+            // its experts are either places in the source GGUF or (spliced from another pack) its own experts section
+            if (find("gguf") != nullptr || (find("experts") != nullptr && ext->get("experts") != nullptr)) {
+                err = path_ + ": has meta.external and also a gguf section, or experts both in the source GGUF and in an experts section";
                 return false;
             }
             return register_external_view(path_, meta_, *ext, gguf_paths_, gather_, err);

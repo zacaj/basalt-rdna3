@@ -241,6 +241,133 @@ def _splice_head_i8(a, stack: contextlib.ExitStack) -> None:
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 
+def pack_routers(m: ModelFile) -> dict:
+    """A qwen4exp pack's routers by layer: the BF16 rows of blk.N.ffn_gate_inp.weight in its dense section."""
+    import numpy as np
+    off, _ = m.section("dense")
+    out = {}
+    for line in m.read("dense.index").decode("utf-8").splitlines():
+        f = line.split()
+        if len(f) > 8 and f[0].startswith("blk.") and f[0].endswith(".ffn_gate_inp.weight"):
+            if f[2] != "4":
+                die(f"{m.path}: {f[0]} is not BF16 in its dense section")
+            raw = np.fromfile(m.path, dtype=np.uint16, count=int(f[4]) // 2, offset=off + int(f[3]))
+            out[int(f[0].split(".")[1])] = (raw.astype(np.uint32) << 16).view(np.float32).reshape(int(f[8]), int(f[7]))
+    return out
+
+
+def check_same_routers(base: ModelFile, donor: ModelFile) -> None:
+    """The donor's experts answer to the base's router only when both routers list the experts in one order."""
+    import numpy as np
+    a, b = pack_routers(base), pack_routers(donor)
+    if not a or a.keys() != b.keys() or any(a[l].shape != b[l].shape for l in a):
+        die(f"{donor.path}: its routers are not {base.path}'s shape (another model)")
+    for l, rows in a.items():
+        u = rows / np.linalg.norm(rows, axis=1, keepdims=True)
+        v = b[l] / np.linalg.norm(b[l], axis=1, keepdims=True)
+        sim = u @ v.T
+        if (sim.argmax(axis=1) != np.arange(len(u))).any() or np.diag(sim).min() < 0.999:
+            die(f"{donor.path}: layer {l}'s router is not {base.path}'s (another model, or its experts in another order)")
+
+
+def splice_experts_from(a) -> None:
+    """--splice BASE --experts-from DONOR --out PACK: BASE (a qwen4exp pack) with the routed experts of DONOR (another
+    qwen4exp pack of the same model), and nothing else of DONOR's: every other section is BASE's, byte for byte. DONOR's
+    experts section is copied as it is; experts that DONOR reads in place from a GGUF (a thin pack) stay there, and BASE
+    must then be a thin pack too. The metadata that describes the experts (a Hadamard folding, an EXL3 record) follows
+    DONOR. For comparing expert formats with everything else held fixed."""
+    src, don, out = Path(a.splice), Path(a.experts_from), Path(a.out)
+    for p in (src, don):
+        if not p.is_file():
+            die(f"missing input: {p}")
+    if out.exists() and not a.force:
+        die(f"{out} exists (use --force to overwrite)")
+    base, donor = ModelFile(str(src), one_file=True), ModelFile(str(don), one_file=True)
+    meta, dmeta = json.loads(base.read("meta")), json.loads(donor.read("meta"))
+    for p, m in ((src, meta), (don, dmeta)):
+        if (m.get("gguf_kv") or {}).get("general.architecture") != "qwen4exp":
+            die(f"{p} is no qwen4exp pack")
+    if "experts.layout" not in base.sections or "experts.layout" not in donor.sections:
+        die("both packs need routed experts (experts.layout)")
+    check_same_routers(base, donor)
+
+    ext = meta.get("external")
+    if ext is not None and (ext.get("format") != 1 or ext.get("kind") != "gguf"):
+        die(f"{src}: its external record is not format 1")
+    if ext is not None:     # the shard names are relative to the pack that holds them
+        for sh in ext["shards"]:
+            sh["path"] = S.shard_path(external_shard(src, sh["path"]), out, not Path(sh["path"]).is_absolute())
+        ext.pop("experts", None)
+    in_section = "experts" in donor.sections
+    if not in_section:
+        dext = dmeta.get("external") or {}
+        places = dext.get("experts")
+        if not places:
+            die(f"{don} has neither an experts section nor experts in a source GGUF")
+        if ext is None:
+            die(f"{don} reads its experts from a GGUF, so {src} must be a thin pack (--thin)")
+        have = [external_shard(out, sh["path"]).resolve() for sh in ext["shards"]]
+        remap = {}
+        for layer in places["layers"].values():
+            for role in layer:
+                i = role[0]
+                if i not in remap:
+                    sh = dict(dext["shards"][i])
+                    where = external_shard(don, sh["path"])
+                    if where.resolve() in have:
+                        remap[i] = have.index(where.resolve())
+                    else:
+                        sh["path"] = S.shard_path(where, out, not Path(sh["path"]).is_absolute())
+                        remap[i] = len(ext["shards"])
+                        ext["shards"].append(sh)
+                        have.append(where.resolve())
+                role[0] = remap[i]
+        ext["experts"] = places
+
+    # what describes the experts goes with them; the base's own record of the kind must not survive
+    kv = meta["gguf_kv"]
+    for key in [k for k in kv if k.startswith(("prism.", "agention."))]:
+        del kv[key]
+    kv.update({k: v for k, v in dmeta["gguf_kv"].items() if k.startswith(("prism.", "agention."))})
+    meta.pop("exl3", None)
+    if "exl3" in dmeta:
+        meta["exl3"] = dmeta["exl3"]
+    meta["name"] = a.name or f"{meta.get('name')}, experts of {dmeta.get('name')}"
+    meta["experts_from"] = {"name": dmeta.get("name"), "path": don.name, "size": don.stat().st_size,
+                            "sources": dmeta.get("sources")}
+
+    partial, w = S.stage_pack(out)
+    job = Job(w)
+    ok = False
+    try:
+        print("writing sections:", flush=True)
+        names = [n for n in base.names() if n not in ("meta", "experts", "experts.layout")]
+        picks = [(n, base) for n in names] + [("experts.layout", donor)] + ([("experts", donor)] if in_section else [])
+        for sec, pack in picks:
+            off, size = pack.section(sec)
+            job.file(sec, Path(pack.path), off, size)
+            if w.entries[-1][3] != pack.sections[sec][2]:
+                die(f"section {sec}: the copy's SHA-256 differs from {pack.path}'s")
+        job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        w.close()
+        ok = True
+    finally:
+        if not ok:
+            try:
+                w.f.close()
+            except OSError:
+                pass
+            partial.unlink(missing_ok=True)
+    S.publish_pack(partial, out, a.force)
+    print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
+
+
+def external_shard(pack: Path, name: str) -> Path:
+    """A thin pack's shard path: as written when absolute, else beside the pack."""
+    p = Path(name)
+    return p if p.is_absolute() else pack.parent / p
+
+
 def splice_ple(a) -> None:
     """--splice BASE --ple-q Q --checkpoint DIR --out PACK: BASE (a qwen4exp pack built from DIR) with its n-gram table
     rounded again from DIR's stored values as Q rows. The other tensors of gguf keep their bytes (and, when the table keeps

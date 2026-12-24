@@ -108,9 +108,11 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         }
 #endif
         const bool from_fp8 = !basalt::core::hc8_converted().empty();
-        // a thin pack holds no experts section: its experts are gathered from the source GGUF (meta.external.experts)
+        // a thin pack's experts are gathered from the source GGUF (meta.external.experts), unless it carries its own
+        // experts section (another pack's experts, spliced in by convert.py --experts-from)
         const bool thin = model_file.is_thin();
-        const bool has_experts = thin ? !srcs.experts_gather.empty() : !srcs.experts.empty();
+        const bool gathered = !srcs.experts_gather.empty();
+        const bool has_experts = gathered || !srcs.experts.empty();
         if (srcs.dense.empty() || srcs.dense_index.empty() || (!hc_fp8 && !from_fp8 && srcs.hc8.empty()) ||
             (!dense_pack && (!has_experts || srcs.experts_layout.empty()))) {
             return fatal_start_error(o.model + (dense_pack ? " lacks the dense, dense.index or hc8 section"
@@ -119,7 +121,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         }
         if (dense_pack && (!srcs.experts.empty() || thin))
             return fatal_start_error(o.model + " is a dense model (no expert_count) and has an experts section" + (thin ? " (a thin pack)" : ""));
-        if (thin) {
+        if (gathered) {
             // The experts are read from the source GGUF into the arena at load, and nowhere else: the file-backed modes
             // (a mapping of the experts section, and the resident modes built on it) have no section to read.
             if (o.mmap_experts || o.resident_cpu_experts || o.resident_budget_given)

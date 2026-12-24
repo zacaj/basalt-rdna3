@@ -138,6 +138,12 @@ From an EXL3 checkpoint (--sections-from with --exl3)
   --dense-q8-0       Q8_0 projections and shared experts whatever the source bitrate
   --ngram-from-base  BASE's n-gram table even when DIR holds ngram_embedding.safetensors
 
+Another pack's routed experts (a qwen4exp pack spliced), for comparing expert formats with everything else fixed
+    python3 tools/convert/convert.py --splice BASE.basalt --experts-from DONOR.basalt --out MODEL.basalt [--name NAME] [--force]
+  BASE and DONOR are qwen4exp packs of one model (their routers must list the experts in one order). MODEL is BASE with
+  DONOR's experts.layout and experts, and every other section of BASE byte for byte. Experts that DONOR reads in place
+  from a GGUF (a thin pack, such as a Gyro one) stay in that GGUF; BASE must then be a thin pack.
+
 Qwen4 routed experts as MXFP8 (a qwen4exp pack spliced)
     python3 tools/convert/convert.py --splice BASE.basalt --experts-mxfp8 LAYERS --checkpoint DIR --out MODEL.basalt [--workers N] [--force]
   BASE is a qwen4exp pack built from DIR, a BF16 checkpoint. The routed experts of LAYERS (0-39 for every layer of
@@ -203,7 +209,7 @@ from model_file import TENSOR_ALIGN, ModelFile, ModelWriter, Stream  # noqa: E40
 from convert_job import (DryWriter, Job, MTP_LAYER_SECTIONS, die, fingerprint, mtp_lost_matrices,  # noqa: E402
                          mtp_lost_note, source_record)
 from convert_splice import (add_dense_i8, add_dspark, check_dspark, dspark_record, splice_dense_i8,  # noqa: E402
-                            splice_experts_mxfp8, splice_head_i8, splice_mtp, splice_one_copy, splice_ple)
+                            splice_experts_from, splice_experts_mxfp8, splice_head_i8, splice_mtp, splice_one_copy, splice_ple)
 from convert_sources import from_checkpoint, from_exl3, requant_dense, thin_external  # noqa: E402
 from convert_sources import exl3_meta  # noqa: E402,F401
 
@@ -738,6 +744,9 @@ def main():
                          "converted again from DIR's mtp.* tensors (mtp/dense, mtp/experts and the draft layer's hc_fp8 "
                          "matrices); DIR holds the same tensors at the same shapes, every other section is copied byte "
                          "for byte")
+    ap.add_argument("--experts-from", metavar="DONOR.basalt",
+                    help="with --splice PACK and --out: PACK with DONOR's routed experts (both qwen4exp, one model); every "
+                         "other section is PACK's, byte for byte")
     ap.add_argument("--splice", metavar="PACK.basalt",
                     help="with --dense-i8 only, --checkpoint DIR and --out: PACK (built from DIR, without an int8 copy) "
                          "with the int8 copy in place of the layers' Q6_K/Q8_0 projections; the rest of gguf keeps its "
@@ -823,6 +832,13 @@ def main():
         or (not a.gguf and not (a.requant_dense_q6k or a.exl3 or a.checkpoint))
     ):
         ap.error("--dry-run goes with --gguf conversion only")
+    if a.experts_from:
+        if not a.splice or not a.out or a.checkpoint or a.gguf or a.sections_from or a.into or a.undo_dir or a.roll_back \
+                or a.mtp or a.one_copy or a.ple_q or a.head_i8 or a.hc_fp8 or a.drafter or a.dense_i8 or a.experts_mxfp8 \
+                or a.dspark or a.dfly or a.exl3:
+            ap.error("--experts-from takes --splice, --out, --name and --force")
+        splice_experts_from(a)
+        return
     if a.mtp:
         if not a.splice or not a.checkpoint or not a.out or a.one_copy or a.ple_q or a.head_i8 or a.hc_fp8 or a.drafter \
                 or a.dense_i8 or a.into or a.undo_dir or a.roll_back or a.dspark or a.dfly or a.gguf or a.sections_from:

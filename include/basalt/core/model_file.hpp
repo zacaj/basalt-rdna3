@@ -121,7 +121,8 @@ public:
     /// the file), and one view per shard is registered under that shard's own path, so every reader that opens a shard
     /// path and reads at the tensors' offsets reads the real file.  The tensor list is the pack's (meta.tensors: the
     /// view of the GGUF the converter made, without the draft blocks and with merged tensors split), not the file's own.
-    /// The expert tensors' places (meta.external.experts) are read into expert_gather().
+    /// The expert tensors' places (meta.external.experts) are read into expert_gather().  A thin pack may instead hold an
+    /// `experts` section of its own and no meta.external.experts (convert.py --experts-from): the rest is read as above.
     bool register_gguf_view(std::string& err) const;
 
     /// Whether the pack reads its source GGUF in place (meta.external) instead of holding the tensors.

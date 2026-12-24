@@ -78,6 +78,13 @@ python3 tools/convert/convert.py --gguf Qwen4-35B-A3B-Gyro-M-noPLE-agentionai.gg
   --sections-from Qwen4-35B-A3B-IQ3_XXS-mtp-thin.basalt --thin --compat-bf16 --out Qwen4-35B-A3B-Gyro-M-mtp-thin.basalt
 ```
 
+To compare expert formats with everything else fixed (dense weights, n-gram table, drafter, tokenizer), give one pack another's routed experts. Experts that the donor reads from a GGUF stay in that GGUF; EXL3 and STQ experts are copied into the new pack:
+
+```bash
+python3 tools/convert/convert.py --splice Qwen4-35B-A3B-IQ3_XXS-mtp-thin.basalt \
+  --experts-from Qwen4-35B-A3B-EXL3-4.17-mtp.basalt --out Qwen4-35B-A3B-same-exl3.basalt
+```
+
 Many of the Hugging Face packs linked in [docs/models/](docs/models/) are NVFP4 builds. This card cannot run NVFP4 packs, so build from the GGUF or BF16 checkpoint instead. [docs/models/models.json](docs/models/models.json) lists the models with their architectures and suggested settings.
 
 ## Running
