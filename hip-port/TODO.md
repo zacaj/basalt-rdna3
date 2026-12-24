@@ -6,15 +6,9 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Todos (higher priority first)
 
-- [ ] [perf][decode][stq][qwen4] STQ vs EXL3, what is left (2026-12-23; MTP 9.5 vs 8.7 ms/token, no-spec equal): int8
-  GEMVs of 4+ columns run 3 columns a launch (0.77 ms/token in MTP); a wide kernel would read the weights once.  The
-  pack's own drafter is not the lever: with the EXL3 pack's grafted on, drafts lengthen (2.3 -> 3.5 a window on code)
-  but t/s barely moves (code 117 -> 114, code-25k 102 -> 110, prose 89 -> 85).
-  2026-12-24, after the dot-product rows kernels (DONE, trellis packs): same experts-only packs, MTP code/prose/code-25k
-  EXL3 154/105/134, STQ 144/99/134; no-spec 92/92/90 vs 91/91/89.  In a profile from before that change the 3-column
-  `native_small_q80` launches were 63 ms of 4.15 s busy (1.5%): re-profile before writing a wide kernel.
-- [ ] [correctness][perf][qwen4] `q80_vhead.cu`: upstream dropped `kWideMt`; the fork's HIP `kWideMt=1` (keeps the q80p wide pass within 64 KiB LDS) was not re-applied in the rebase.  Check the
-      wide pass's shared memory on gfx11 (may fail to launch or lose occupancy), re-apply if needed.
+- [ ] [perf][mtp][qwen4] the MTP draft head is an exact pass over the whole vocabulary per draft step: on Gyro-M
+  (Q8_0 head) `q80p_rows_kernel<64,1>` is 514 ms of a 4.1 s decode (12%, ~0.9 ms a step, 2026-12-24 profile).  A proxy or
+  screened draft head would cut most of it (the q80 screen exists for the DFlash 2 drafter).
 - [ ] [feat][perf][mistral5] vocab-proxy head (`mx_vhead`: `mx_vscore_kernel`, `mx_packed32`): `mx_vhead_supported` returns false on HIP, so decode scores the full head.  A gfx11 port
       (LDS-pipelined, no cp.async / dp4a pipeline) would roughly halve the head's bytes at decode: potentially a good decode gain.
 - [ ] [perf][correctness][mistral5][glimmer] `sdsa_attend_tc` (fp8/int8 tensor-core attend): gfx11 runs `attend_rows_kernel` (bf16 MMA) for every length.  Possibly slower than a WMMA/int8-WMMA

@@ -185,6 +185,9 @@ Note that gating `window_gemm_parity` and the gqa tests drops coverage of kernel
 smaller-window variant would be a real test).  Not gated because the message does not say it is an RDNA3 limit, to be looked at with B/C:
 `qsa_prompt_attn_parity`, `batch_graph_memory_test`, `exl3_gpu_parity`, `prefill_fused_iq_test`.
 
+`q80_vhead_parity` is registered on HIP again since 2026-12-24 (its only >64 KiB kernel was the two-tile wide pass, which
+HIP no longer takes); while gated it had hidden a corrupted Q8_0 head (DONE.md).
+
 ## Group D findings (2026-12-18)
 
 **Fixed: `vmm.cpp` (HIP) `release_range` and `release` fell off the end of a `bool` function** (UB; clang ran on into the next code, a double release

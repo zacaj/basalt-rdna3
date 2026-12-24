@@ -4,6 +4,29 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [perf][decode][stq][qwen4] STQ vs EXL3 leftover: int8 GEMVs of 4+ columns run 3 columns a launch — measured, not
+  worth a wide kernel (2026-12-24).  Profile of the original STQ-4.000bpw pack (`ple-io ram`, MTP spec 4, `code`):
+  `native_q8p_chain_gemv` is 804 ms of 3.8 s busy, but the launches after a split window's first (the ones a wide
+  kernel would absorb) are only 204 ms of the busy union = 4.4% of the 4.6 s span, and that is a ceiling (it assumes
+  they become free).  On the trellis-only packs (IQ3 base, `native_small_q80` 3+2) the same ceiling is 1.4-2.5%.
+  The pack's drafter is not the lever either (EXL3's grafted on: longer drafts, same t/s).
+
+- [x] [correctness][perf][qwen4] `q80_vhead.cu` on gfx11 (2026-12-24).  The `kWideMt` part was already back (the
+  2026-12-23 SIGABRT fix pins one row tile: 46 KiB of LDS).  Exercising it found two real problems:
+  (1) **The Q8_0 head was corrupted at load** (`cccb37ead`): clang moved `q80p_pack_kernel`'s code loads past
+  `__syncthreads` because its in-place pointer was `__restrict__`, so threads read bytes others had rewritten (25 of 100
+  packs of 4k rows wrong; ~0.1% of a 248k-row head, different rows each load).  Only packs with a Q8_0
+  `output.weight`: Gyro-M, Gyro-L, EXL3-4.17 (IQ3_XXS / IQ4_XS / Q5_K_M have a Q6_K head, Swift Q5_K).  Rule for HIP:
+  a kernel that rewrites its own input across threads must not declare it `__restrict__`; check the ISA order
+  (`llvm-objdump --offloading`, loads and `s_waitcnt vmcnt(0)` before `s_barrier`).  `q80p_unpack` and `i8p_pack` were
+  compiled in the right order and lost the qualifier too.  `q80_vhead_parity` had hidden this by being gated off on HIP;
+  it repeats the round trip now and is registered again.
+  (2) **5+ row windows were very slow** (`2d8b196ae`): the wide pass emulates its int8 MMA (36 GB/s, 19 ms a pass) and
+  the two-stage screen takes 2-3x the exact pass past 4 columns.  AMD runs both on the rows kernel (same bits).
+  Served, Gyro-M + DFlash 2 drafter file, spec 8, 2 rounds A/B, tok/s: code 100 -> 180, prose 53 -> 102, code x2
+  50 -> 112.  MTP spec 4 unchanged (the gate keeps most windows under 5 rows).  This is also why EXL3's DFlash 2 row in
+  the table below lost so much (86 -> 47 prose): its head is Q8_0.  That table's EXL3 DFlash 2 numbers are stale.
+
 - [x] [feat][mtp][dflash2] option to override drafter pack contents with external files (2026-12-24): `--drafter-file FILE`
   (config `drafter-file`).  FILE is a `.basalt` whose `mtp/*`, `dflash2`, `dmtp` sections and metadata replace all of the
   pack's (another pack of the same model, or a drafter-only file from `convert.py --for-pack`: a DFlash2 directory, a
