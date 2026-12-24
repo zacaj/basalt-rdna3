@@ -21,7 +21,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [hygiene] NEEDS USER: add `-Werror=return-type` to the HIP build (a CMake change).  Two `bool` functions without
   a `return` shipped as undefined behaviour and crashed every teardown (see DONE, "serve shutdown SIGSEGV"); clang only
   warns.  All 609 engine sources are clean of it on 2026-12-24.
-- [ ] [perf][glimmer][decode] Decode-side: the unfused forward (separate quantize + product per layer, ~800 launches a token); 2-column verify still on the dp4a kernel.
 - [ ] [perf][mtp][kv][qwen4] view the draft K/V stores in place when `kv-resident` is set.  `view_stores_possible` needs window >= max-context,
   so with a windowed K/V every draft switch between slots copies the sequence's draft K/V into the working K/V (`copy_pages`).  Since
   `kv_copy_rows` (2026-12-23) that is cheap: two slots draft in 6-8 ms a window, ~4 ms of it GPU draft work, so expect at most ~10%.
@@ -106,7 +105,7 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   2026-12-24: the same importer would let `convert.py --for-pack` take an MTP GGUF as a `--drafter-file` (see DONE).
 - [ ] [feat][glimmer] implement chunked prompt eval from NVFP4 code for Q4, check for other features missing from Q4
 - [ ] [feat][glimmer] consider IQ4,EXL3,STQ quants instead of Q4 for less VRAM use / better speed
-- [ ] [feat][glimmer][fmt] Muse Glimmer 1.5 runs on HIP from the **Q4_K GGUF** only (`convert.py --gguf Muse-Glimmer-1.5-30B-INT4-Q4_K-meta-models.gguf --no-vision [--dspark dflash-...gguf] --out X.basalt`; plan, measurements and design notes in `hip-port/glimmer-q4k-plan.md`). NVFP4 and STQ packs stay unsupported (no FP4 matrix cores; STQ kernels are stubs). Done on the Q4_K route: logits vs llama.cpp (KLD 5.8e-4 / 6e-5), DFlash 2 drafter from `dspark/gguf`, WMMA Q4_K kernels (3+ columns), LDS-tiled prompt GEMM, 128-row prompt windows, native-WMMA flash attention for prompt windows. Now (7900 XT, int8 KV): prompt ~559 tok/s (llama.cpp 886), decode 32 plain / `--spec 12-16` 55-57 prose, 87-92 code (llama.cpp with the drafter 46 / 61). 2026-12-22: decode attention moved to the flash kernel, +14-36% plain (see `plan-glimmer-perf.md`). Prompt windows moved to MMQ: ~523 -> ~635 tok/s; the fp16 prompt GEMM item above is superseded while MMQ is on.  Unsupported on this route: see the item below.
+- [ ] [feat][glimmer][fmt] Muse Glimmer 1.5 runs on HIP from the **Q4_K GGUF** only (`convert.py --gguf Muse-Glimmer-1.5-30B-INT4-Q4_K-meta-models.gguf --no-vision [--dspark dflash-...gguf] --out X.basalt`; plan, measurements and design notes in `hip-port/glimmer-q4k-plan.md`). NVFP4 and STQ packs stay unsupported (no FP4 matrix cores; STQ kernels are stubs). Done on the Q4_K route: logits vs llama.cpp (KLD 5.8e-4 / 6e-5), DFlash 2 drafter from `dspark/gguf`, WMMA Q4_K kernels (3+ columns; 2 columns are faster on dp4a), LDS-tiled prompt GEMM, 128-row prompt windows, native-WMMA flash attention for prompt windows. Now (7900 XT, int8 KV): prompt ~559 tok/s (llama.cpp 886), decode 32 plain / `--spec 12-16` 55-57 prose, 87-92 code (llama.cpp with the drafter 46 / 61). 2026-12-22: decode attention moved to the flash kernel, +14-36% plain (see `plan-glimmer-perf.md`). Prompt windows moved to MMQ: ~523 -> ~635 tok/s; the fp16 prompt GEMM item above is superseded while MMQ is on.  Unsupported on this route: see the item below.
   - [ ] [feat][glimmer] Unsupported on this route: vision, gpu-mode split, `--kv nvfp4` untested; a converter unit test for `arch/museglimmer.py`; prefill windows are capped at 128 rows (drafter ring / head scratch sizing).
 - [ ] [perf][decode][dsv4][exl3] evaluate if exl3 would be a 'free' win due to idle gpu time to absorb the higher decode costs
 - [ ] [perf][dsv4] Not looked at: per-function CPU profile; the run-to-run ffn swing.
@@ -183,6 +182,9 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Deferred (parked on purpose)
 
+- [ ] [deferred][perf][glimmer] drafted decode, solo: the verify windows use tree drafting, so their rows read their own keys and
+  run `attn_mma_kernel<1,2,16>` (one row a block, ~105 us a layer), not the flash kernel: 7-8% of kernel time on 2026-12-24,
+  so even twice as fast is under 5% of t/s.
 - [ ] [deferred][perf][glimmer] `attn_prompt` on HIP runs `attn_decode` per row and upstream's staged-KV prompt path is bypassed (15
   `prompt staged` checks in `museglimmer_kv_nvfp4_parity` fail by design).  Parked 2026-12-24: no pack that runs on this card reaches it.
   `attn_prompt` serves only non-Q4_K packs; the STQ pack here loads and fails on the first prompt ("STQ-Trellis packs are not supported

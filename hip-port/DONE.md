@@ -224,6 +224,23 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Decode
 
+- [x] [perf][glimmer][decode] Decode-side: unfused forward and 2-column verify (2026-12-24).  Profiled served Q4_K, int8 KV.
+  * Plain decode: 86% of kernel time is the Q4_K matvec at ~590 GB/s (~15 GB of weights a token), bandwidth-bound.  The
+    separate quantize / SwiGLU / widen kernels are 1.2% of kernel time, so fusing them was not done (~1000 launches a
+    token; the gaps between kernels are ~2.5 ms a token unprofiled, and fusion would remove a fifth of the launches at most).
+  * 2-column verify: dp4a is the right kernel there.  The WMMA kernel at 2 columns is faster only on gate/up (19968 rows:
+    144 vs 170 us) and slower on every other product.
+  * Drafted decode was 82% `native_q4k_wmma_kernel`, at 55-60% of the one-column kernel's bytes/s.  A third of a call was the
+    activations: every wave read its column's Q8_1 blocks from global memory for every weight block and summed their bytes
+    again.  Now two waves of a 32-row CTA stage a block's activations of the 16 columns in LDS once.  Per call at 13
+    columns: gate/up 208 -> 161 us, down 222 -> 173, q/g 52 -> 46.  Also: products of <= 512 rows (k, v) at <= 16 columns
+    now take the one-column kernels (7 vs 21 us at 3-8 columns).  Summation order changed, so not bitwise the old kernel
+    (error against the one-column kernel <= 1.4e-6 of a column's max, was 4e-7); greedy replies (2 prompts, 300 tokens)
+    are the same text.
+  * Served, `spec 12`, old/new/new/old, tok/s: code 74 -> 81, prose 40 -> 51, code-25k 37 -> 43 (acceptance 0.35/0.33,
+    0.16/0.17, 0.26/0.26).  `q4k_wmma_test` and `museglimmer_attn_parity` pass; the other Glimmer tests fail as listed in
+    KNOWN_FAILING_TESTS.md.
+  * Left: tree-window attention (see Deferred).
 - [x] [perf][decode][qwen4] Fusing MoE gate/up + SwiGLU + q8_1 into one launch (Strata's `native_gu_fused_kernel`):
   not ported, under 1% (checked 2026-12-24).  The "~32 us a launch" premise was stale (an MTP-window average).
   Profiles from 2026-12-24 (IQ3_XXS pack, 7900 XT), one token a launch, against Strata's trace of the same model:
