@@ -602,13 +602,16 @@ def requant_dense(a) -> None:
 def thin_external(model: S.SourceModel, experts, out: Path, relative: bool) -> dict:
     """`meta.external` of a thin pack (format 1; basalt/core/model_file.hpp): the source shards with a fingerprint of each
     one's header (the GGUF header and tensor directory), and where each layer of the experts layout has its gate, up and
-    down tensors (by layout row; absolute offsets in the shard)."""
+    down tensors (by layout row; absolute offsets in the shard).  A dense model (`experts` None) has format 3: the pack
+    holds some tensors in its gguf section and every other names its shard (meta.tensors)."""
     shards = []
     for p, g in zip(model.paths, model.files):
         with open(p, "rb") as f:
             head = f.read(g.data_start)
         shards.append({"path": S.shard_path(p, out, relative), "bytes": Path(p).stat().st_size, "header_bytes": g.data_start,
                        "header_fnv1a64": S.fnv1a64(head)})
+    if experts is None:
+        return {"kind": "gguf", "format": 3, "shards": shards}
     index = {os.fspath(p): i for i, p in enumerate(model.paths)}
     layers = {}
     for row, (l, gt, dt, off, blob, names, ut) in enumerate(experts.layout):

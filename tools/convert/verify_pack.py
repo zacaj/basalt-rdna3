@@ -266,7 +266,8 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
             said = (rec.get("bytes"), rec.get("header_bytes"), rec.get("header_fnv1a64"))
             if have != said:
                 bad(f"meta.external shard {i}: size / header bytes / header hash {said}, {Path(p).name} has {have}")
-        for name in ("gguf", "experts"):
+        # format 3 (a dense model): the gguf section holds the tensors that name no shard
+        for name in (("experts",) if thin.get("format") == 3 else ("gguf", "experts")):
             if name in m.sections:
                 bad(f"a thin pack has a {name} section")
 
@@ -355,7 +356,8 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
                     continue           # served from `gguf`; meta.tensors places it
                 place(name, (pre + "dense", int(r[3]), int(r[4]), r[2]))
     for name, e in meta["tensors"].items():
-        place(name, ("external" if thin else e.get("section", "gguf"), e["offset"], e["bytes"], e))
+        in_source = thin and (thin.get("format") != 3 or "shard" in e)
+        place(name, ("external" if in_source else e.get("section", "gguf"), e["offset"], e["bytes"], e))
     missing = [n for n in src.where if n not in where]
     if missing:
         bad(f"{len(missing)} source tensors are nowhere in the pack: {missing[:6]}")

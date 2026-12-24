@@ -310,8 +310,10 @@ def convert(a) -> None:
         return
     arch = A.for_architecture(source_architecture(paths[0]))
     thin = getattr(a, "thin", False)
-    if thin and (arch.name != "qwen4exp" or arch.own_sections):
-        die(f"--thin is built for qwen4exp GGUFs only (this is {arch.name})")
+    # a dense model's thin pack (meta.external format 3): the loader reads one view of the pack and the source GGUF
+    dense_thin = thin and arch.name == "qwen35"
+    if thin and not dense_thin and (arch.name != "qwen4exp" or arch.own_sections):
+        die(f"--thin is built for qwen4exp and qwen35 GGUFs only (this is {arch.name})")
     if not arch.side_sections:
         given = [o for o, v in (("--mmproj", a.mmproj and not arch.mmproj_only), ("--mtp-source", a.mtp_source), ("--mtp-dense", a.mtp_dense),
                                 ("--draft-vocab", a.draft_vocab))
@@ -397,7 +399,7 @@ def convert(a) -> None:
                     raise S.ConvertError(f"{n} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
                 reform[n] = t
         records = [] if dense is None else dense.records
-        if thin and (experts is None or mtp_gguf is not None):
+        if thin and not dense_thin and (experts is None or mtp_gguf is not None):
             raise S.ConvertError("--thin needs a GGUF with routed experts and no draft layer of its own to convert")
         mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else None
         n_vocab = len(kv.get("tokenizer.ggml.tokens") or []) or None
@@ -445,23 +447,27 @@ def convert(a) -> None:
                 if not thin:
                     job.chunks("experts", experts.chunks(), experts.total)
                 job.bytes("experts.layout", experts.layout_text())
+            def reformed(n, t):
+                got = S.convert_tensor(n, t.type_name, model.bytes(n), a.compat_bf16, arch)
+                if isinstance(got, str):
+                    raise S.ConvertError(got)
+                records.append({"name": n, **got[3]})
+                yield got[1]
+            def gguf_section(rows):
+                t = time.time()
+                offs = w.add_parts("gguf", [Stream(t.elements * 2, reformed(n, t)) if n in reform else (src, off, size)
+                                            for n, src, off, size, t in rows], TENSOR_ALIGN)
+                job._report("gguf", w.entries[-1][2], time.time() - t)
+                return dict(zip((x[0] for x in rows), offs))
             if thin:
-                # no gguf and no experts section: the pack reads the source GGUF in place; a tensor's offset is its
-                # absolute offset in its shard
+                # no experts section: the pack reads the source GGUF in place; a tensor's offset is its absolute offset in
+                # its shard.  (A dense pack's gguf section holds what the engine reads in another type than the GGUF's.)
                 tensor_offsets = {n: off for n, _, off, _, _ in tensors}
+                if reform:
+                    tensor_offsets.update(gguf_section([x for x in tensors if x[0] in reform]))
                 shard_of = {os.fspath(p): i for i, p in enumerate(model.paths)}
             else:
-                t = time.time()
-                def reformed(n, t):
-                    got = S.convert_tensor(n, t.type_name, model.bytes(n), a.compat_bf16, arch)
-                    if isinstance(got, str):
-                        raise S.ConvertError(got)
-                    records.append({"name": n, **got[3]})
-                    yield got[1]
-                offs = w.add_parts("gguf", [Stream(t.elements * 2, reformed(n, t)) if n in reform else (src, off, size)
-                                            for n, src, off, size, t in tensors], TENSOR_ALIGN)
-                job._report("gguf", w.entries[-1][2], time.time() - t)
-                tensor_offsets = dict(zip((x[0] for x in tensors), offs))
+                tensor_offsets = gguf_section(tensors)
             own_entries = {}
             copied = []
             for name, section in arch.own_sections.items():
@@ -671,7 +677,7 @@ def main():
     ap.add_argument("--gguf", action="append", metavar="FILE",
                     help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
     ap.add_argument("--thin", action="store_true",
-                    help="with --gguf (qwen4exp): a thin pack that READS the source GGUF in place instead of copying its "
+                    help="with --gguf (qwen4exp, qwen35): a thin pack that READS the source GGUF in place instead of copying its "
                          "quantized tensors and experts (about 1.5 GiB instead of the model's size); the GGUF must stay where "
                          "it is, unchanged (its size and header are checked at every start). --mmap-experts and the resident "
                          "modes are refused on it")

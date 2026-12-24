@@ -83,6 +83,12 @@ of the model's size. The GGUF stays usable by other engines.
 - **`--verify PACK --gguf ...`** checks the shard hashes and every place against the GGUF, and compares the bytes the pack
   does hold.
 
+**Dense models** (qwen35, `convert.py --gguf X.gguf --thin --compat-bf16 --out THIN.basalt`) have no experts. Their thin
+pack is `meta.external` format 3: the `gguf` section holds only what the engine reads in another type than the GGUF has it
+(the token embedding and the GDN a/b projections, as BF16), and every other tensor of `meta.tensors` names its `shard` and
+absolute `offset`. The engine reads both through one view of the pack; output is the same as the full pack's. The GGUF
+rules above apply; the expert bullets do not. (Qwen3.8-27B IQ4_XS: 2.4 GiB instead of 15 GiB.)
+
 ## DeepSeek pack
 
 Sections, the DSpark drafter and how to attach it: [DeepSeek packs](model-file/deepseek.md#deepseek-pack).

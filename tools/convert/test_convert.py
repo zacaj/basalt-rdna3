@@ -957,5 +957,53 @@ class DryRunCliGuardTest(unittest.TestCase):
         self.assertFalse(out_new.exists())
 
 
+class DenseThinTest(unittest.TestCase):
+    """--thin on a dense model (qwen35): the gguf section holds only what is read in another type, the rest stays in the GGUF."""
+
+    def test_dense_thin_pack(self):
+        import verify_pack
+        rng = np.random.default_rng(1)
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            g = GGUFWriter()
+            g.add("general.architecture", "qwen35")
+            g.add("qwen35.block_count", 1, "u32")
+            g.add("tokenizer.ggml.tokens", TOKENS)
+            g.add("tokenizer.chat_template", "{{ x }}")
+            embd = rng.standard_normal((6, 8)).astype(np.float32)
+            head = rng.standard_normal((6, 8)).astype(np.float32)
+            g.add_f32("token_embd.weight", embd)
+            g.add_f32("blk.0.ssm_alpha.weight", head)
+            g.add_f32("output.weight", head)
+            src = g.write(t / "d.gguf")
+
+            def tokenizer_files(first, out_dir):
+                d = Path(out_dir) / "tokenizer"
+                d.mkdir(parents=True, exist_ok=True)
+                files = {"tokenizer.json": b"{}", "vocab.json": json.dumps({x: i for i, x in enumerate(TOKENS)}).encode(),
+                         "merges.txt": b"a b\n", "token_type.json": b"[1]", "chat_template.jinja": b"{{ x }}"}
+                for name, data in files.items():
+                    (d / name).write_bytes(data)
+                return sorted(d.iterdir())
+            args = type("A", (), dict(gguf=[str(src)], mmproj=None, out=str(t / "thin.basalt"), mtp_source=None, mtp_dense=None,
+                                      draft_vocab=None, name="Tiny", compat_bf16=True, no_vision=True, force=False,
+                                      sections_from=None, thin=True, external_path="relative"))()
+            with mock.patch.object(convert, "export_tokenizer", tokenizer_files), contextlib.redirect_stdout(io.StringIO()):
+                convert.convert(args)
+                m = ModelFile(str(t / "thin.basalt"))
+                meta = json.loads(m.read("meta"))
+                self.assertEqual({n for n in m.names() if not n.startswith("tokenizer/")}, {"gguf", "meta"})
+                ext = meta["external"]
+                self.assertEqual((ext["format"], len(ext["shards"]), "experts" in ext), (3, 1, False))
+                tensors = meta["tensors"]
+                self.assertEqual({n for n, e in tensors.items() if "shard" not in e},
+                                 {"token_embd.weight", "blk.0.ssm_alpha.weight"})
+                self.assertEqual(tensors["token_embd.weight"]["type"], "BF16")
+                e = tensors["output.weight"]
+                self.assertEqual(src.read_bytes()[e["offset"]:e["offset"] + e["bytes"]], head.tobytes())
+                self.assertLess(m.section("gguf")[1], 4096 + 2 * 6 * 8 * 2)   # not the output head
+            self.assertTrue(verify_pack.verify(str(t / "thin.basalt"), str(src), workers=1))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -67,7 +67,7 @@ python3 tools/convert/convert.py --gguf Qwen3.8-27B-UD-IQ4_XS.gguf --compat-bf16
 bin/basalt serve --model Qwen3.8-27B.basalt --kv int8 --max-context 90000 --port 3008
 ```
 
-It runs with `--kv int8` (`fp16` and `k8v5` work too) and without a drafter; `--max-running 2` works.
+It runs with `--kv int8` (`fp16` and `k8v5` work too) and without a drafter; `--max-running 2` works. With `--thin` added to the converter command the pack reads the GGUF in place (2.4 GiB instead of 15 GiB, same output; [thin packs](docs/model-file.md#thin-packs-read-the-gguf-in-place)).
 
 Agention's Gyro GGUFs of Qwen4-35B-A3B (trellis-quantized experts, TQ2_T to TQP7, folded by a block Hadamard transform that the engine undoes) run from thin packs. Their `-noPLE` files leave out the per-layer embedding table, so `--ple-gguf` takes it from another GGUF of the model; the MTP drafter comes from an existing Qwen4 MTP pack:
 
