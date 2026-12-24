@@ -4,6 +4,27 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [bug][kv][swift][serve] "kv=fp8 fails to load swift" (2026-12-24): no longer reproduces.  `fp8` is not one of
+  qwen4exp's `--kv` formats (fp16, int8, nvfp4, k8v4, k8v5): CLI and `serve` now refuse it at the flag, with that list.
+  The SIGABRT was `opt_in_check`'s `abort()` on a failed shared-memory opt-in (on purpose); "in idle" is only the phase
+  the crash handler prints.  fp8 where a model lists it runs (inkling2, mistral5 on the CLI; deepseek41's default).
+- [x] [bug][serve] thinking-budget wrap-up stalls with `prompt-cache: 0` (2026-12-24): as designed, no code change.  A
+  wrapped-up reply takes more than one engine request, and with the cache off each reads the whole prompt.  Traced on
+  Glimmer: the capped pass, then a 2-token pass (the thinking opener's tokens do not count against the budget, so the cap
+  is reached 2 short), then the wrap-up pass: two extra reads (41 s each at 24.7k tokens).  With the prompt cache on (the
+  default) there is no pause at all.  Only test configs set 0; keeping a reply's live state with the cache off would touch
+  parking, batch slots and yielding.  For `bench.py` with `prompt-cache 0` use `--set thinking_budget_tokens=4000`.
+  Script: `~/tmp/llama-ab/basalt-bugs/wrap.sh`.
+- [x] [correctness][hygiene] "4 bf16 products still go to hipBLASLt" (2026-12-24): none during a request.  The Swift and
+  Qwen4 prefill traces have 7 and 11 Tensile (`Cijk_`) calls, all before the first request's embedding (load, warm-up).
+- [x] [trap][correctness] trapped Blackwell kernels "not yet reached" (2026-12-24): the `gqa_mma` f16-accumulate MMA is
+  emulated since e2370fdc8, and `qsa_prompt_union_tile`'s trap is compiled for non-gfx11 targets only.
+- [x] [perf][decode][qwen4] fusing the `quantize_q8_1` launches into their producers: not done, 1.8% of kernel busy time
+  without drafting (item 14's profile), under the 5% bar.  The rest of that item stays in TODO.
+- [x] [correctness][glimmer] `prefill_native_bf16_test`'s 1972 differences (2026-12-24, c8df4b5b2): RDNA3's fp16 WMMA
+  rounds its FP32 accumulation up to ~2 ulp off even when every product and sum is exact (hipBLASLt on the same inputs:
+  0 differences), so sums on a BF16 tie, or that cancel to zero, round the other way.  Kernel kept; on HIP the test now
+  accepts only a BF16 rounding of a value within 2^-22 x (sum of term magnitudes) of the exact sum.
 - [x] [correctness][mtp][swift] Swift greedy replies depended on the drafting width (2026-12-24, b44f990da).  One kernel
   cause: `native_mmvq` takes a WMMA kernel for Q4_K from 3 columns, which sums in another order (GDN out projection,
   shared expert, PLE keys); those now use `native_mmvq_width_free`.  With expert placement held fixed (temporary equal

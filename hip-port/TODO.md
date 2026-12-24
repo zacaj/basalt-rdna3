@@ -34,26 +34,9 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
     "fp4 dense: smem: invalid argument".
   * not covered on HIP: nvfp4 / fp8 KV caches served, vision (mmproj), two slots, the NVFP4 pack the NAS runs,
     `experts.cu`'s tile kernels (fault; only all-NVFP4 / all-MXFP8 packs would use them).
-- [ ] [perf][kv][qwen4][nas] `--max-context` costs decode speed even with `--kv-resident` (found 2026-12-16, MTP pack, `--spec 3`, sampled, 3 seeds): code on the NAS 5060 Ti
-  135 tok/s with no context flags, ~125 at max-context 300000, ~108-113 at 400000 (kv-resident 20480 or 32768 makes no difference in that range);
-  prose is unaffected.  `--max-context 400000` alone (no kv-resident) is worse: NAS 80 code, 7900 XT 110 code (-23%), 95 prose (-13%).  On the 7900 XT
-  with kv-resident the cost is ~2% (140 vs 143), so it is the same effect but much smaller there (more VRAM left for experts).  Suspect something
-  sized by max-context in VRAM (per-cell index / selection buffers) that takes room from the expert cache; find it and see if it can be trimmed
-  or kept on the host.  The user runs `max-running 2`, so a high max-context is needed.  Measure with hip-port/bench_mtp.py-style runs plus
-  `--max-context N` at 100k/200k/300k/400k, and check VRAM use and the expert-cache size the start-up prints.
-  RE-MEASURED 2026-12-23 (NAS 5060 Ti, cc49baa70, served, IQ4_XS MTP pack (no IQ3_XXS one there), `spec 3`, `max-running 2`, kv-resident 32768,
-  sampled, 3 seeds): the big drop did NOT reproduce.  Short prompts, code/prose tok/s: default ctx 181.6/126.1, 100k 177.8/125.5, 200k 174.5/129.6,
-  300k 173.2/127.2, 400k 174.4/125.4.  A 15.8k-token source-file prompt: 100k 130.2/134.1, 400k 130.2/130.7.  Warm expert-cache hit ~99% throughout;
-  first cold 15.8k request 114.5 (100k) vs 107.1 (400k), one sample each.  Different pack, prompts and build from the Dec 16 run; which explains
-  the gap is not known.  400k without kv-resident not re-run.
-  The VRAM cost is real: expert slots 7238 (default) / 6501 / 6333 / 6164 / 5999 (400k), ~168 slots (0.27 GiB) per 100k with 2 slots.  Cause: the
-  indexer's pooled keys (fp32 x 128 per 4 cells per QSA layer = 1.28 KB a cell per session, `qsa_state_bytes`), allocated whole in VRAM for
-  max-context; kv-resident streams K/V only.  Possible fix: back them only as a conversation grows (as the elastic KV does) and lend the rest to
-  the expert cache.  Not worth it for speed on these numbers; revisit if real sessions slow down or longer contexts are needed.
 - [ ] [perf][decode][qwen4] other Strata deltas (ms/token): bf16 matvec +0.67 (basalt bf16_f32_mmvf_pair 16-24 us vs Strata's 4 us class), hc8 +0.5, Q8_0 dense +0.4 (packed layout), GDN +0.3.
-- [ ] [perf][decode][qwen4] next: fuse the 111 quantize_q8_1 launches into their producers, fewer/larger small_q80 launches, look at what Strata's decode launches per token
+- [ ] [perf][decode][qwen4] next: fewer/larger small_q80 launches, look at what Strata's decode launches per token
   (profile its engine under rocprofv3) for the kernel count to aim for.
-- [ ] [perf][prefill][glimmer] **TODO: fp16 prompt GEMM.** The prompt GEMM (`native_q4k_mmq_kernel`) is 89% of prefill at ~34 TOPS; its per-sub-block scale/min epilogue is about a third of its time (53 TOPS with it stubbed out). Idea: dequantize the Q4_K weights to fp16 in the LDS staging (q * sc is at most 945, exact in fp16; fold dm.x / dm.y) and run plain fp16 WMMA against fp16 activations with fp32 accumulation: no epilogue, no activation quantize pass, more precise activations; est. +15-25% (dequant costs 15-20%). Risks: prefill numerics differ from decode's int8 dp4a math (KV cache rounding), a new kernel plus an activation conversion pass; re-check KLD and the long-context identity tests (`glim_code.sh`-style) after. Other GEMM ideas: 128x64 tiles / 8 waves (211 VGPRs + scratch today).  Superseded while MMQ is on (see the Glimmer item under Features).
 - [ ] [perf][prefill][dsv4] Prefill FFN time (13-50 s for the same 16384 chunk). Not SSD-bound: during 57-87 s prefills the NVMe was busy 10-11 s, ~62 GB, at
   5.5-6 GB/s while busy (the drive does 11.2 GB/s on expert-sized `O_DIRECT` reads), so a perfect reader saves ~5 s at most. The host thread
   spends 28 s of a fast prefill in `hipEventSynchronize`; what those events wait for (H2D copies or kernels) is not split out.
@@ -66,8 +49,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
         the pool's on-demand backing (`kv_back`/`kv_trim`) and the split-GPU mode both assume resident cells and would need to learn the far range.
       * Value is low: int8 KV is ~0.95 GiB at 128K (docs/models/museglimmer.md), ~7.6 GiB at 1M, and `--gpu-mode split` already covers 1M.  Worth doing
         only if long context on one 12 GB card matters.  Mistral5 is the separate question (line below), on hold.
-- [ ] [trap][correctness][qwen4][mistral5][dsv4] trapped Blackwell kernels not yet reached: `gqa_mma` f16-accumulate MMA, qsa_prompt_union_tile (non-gfx11 only).  Audit 2026-12-23: `gdn_gating_proj` (cluster) was a silently EMPTY kernel on HIP; now the host launchers exit with a message and the kernel has the fault marker.  The two raw `__trap()` sites compiled on HIP (`sampler_split.cuh` k>kSelMax, `mmq.cuh` unused specialization) now use the marker there.
-- [ ] [bug][kv][swift][serve] kv=fp8 fails to load swift (int8 works): [server] error: Swift-Flash-Next-IQ3_XXS did not load: qsa_dec_attn: shared-memory opt-in failed: invalid argument; SIGABRT in idle
 - [ ] [perf][decode][glimmer][kv] Flash attention: tree windows and batched segments fall back to the decode kernels
   (`attn_mma_kernel`, on ptx_compat's emulated m16n8k16).  (The kernel test and the fp8/nvfp4 caches were done 2026-12-24.)
   Tree windows matter: drafted decode on a 25k prompt (spec 12, rocprofv3, 2026-12-24) spends ~6 s of its attention time there
@@ -113,16 +94,11 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
       a KV split across two GPUs, elastic VRAM); its `--kv-resident` for Inkling (docs/BATCHING.md: a 32K window in VRAM, each slot's whole K/V pinned in RAM) is the design reference.
 - [ ] [feat][mistral5][mxfp8] check https://github.com/android-imdad/Carnelian/releases/tag/v2026.12.6, see if any of their mistral optimizations are useful to adapt to basalt
 - [ ] [correctness][mistral5] `mistral5_kernels_parity` passes on HIP after the Dec 20 rebase, but three NVIDIA-frozen hash checks are skipped there: the second `stream_step` read (`a1`) and its q8_1 codes (a0 and the stream write match after explicit `__fmaf_rn` in `step`/`step_rows` and the `t`/`ss` chains), and the taps==4 hashes of `gdp_conv`/`gdp_prep` (`conv_prompt_parity.hpp`). Their FP64 and GPU-vs-GPU checks hold; find the contraction/expf pattern that reproduces them. `gdp_scan_prompt` now bit-matches all frozen hashes (explicit fma chains), and `q8_1_put` uses `x * rcp(d)` like the fast-math `native_quantize_q8_1`. The two-GPU tensor-parallel (`tp_sync.cuh`, `tp_allreduce`, `tp_head`) and Mistral 5 peer-exchange code compiles on HIP now (atomics at system/agent scope, `wall_clock64` timers) but is untested: this machine has one card. `NVFP4` window GEMM, `fp4_dense` TMA kernels and the `__grid_constant__` tensor-map kernels stay unported (stubs / empty qualifier).  Compile flags do not reproduce the three (2026-12-24): `-ffp-contract=off` on `ops/streams/gdp_scan_tc` fails 8 checks; `=on` keeps `stream_step`, `latent_combine` and `gdp_commit` passing but the taps==4 hashes still differ and `gdp_gate_norm` / `gdp_scan_prompt` break.
-- [ ] [feat][fmt][qwen4] IQ3_XXS's own tail is also formats-off (down IQ3_S/21 is not in DM_D_FMTS) but silent: every expert is resident there, so it does not matter.
 - [ ] [perf][prefill] `mul_mat_q` (src/prefill/mmq), what is left after 2026-12-24 (see DONE).  Dense 5120x2816x4096 is ~50 TOPS
   against ~92 raw int8 WMMA and ~78 with a scale epilogue; weight-tile loads are ~0.4-0.5 ms of ~2.5.  The inner loop is 12
   WMMAs against ~48 cvt + ~50 mul/fma (the D4 scales, one per 32 values), so what remains is mostly the epilogue and the
   load/compute barriers.  MoE launches of a few tiles spend as long in the stream-k fixup as in the products (unexplored).
   Tools: `~/tmp/llama-ab/basalt-mmq/` (`mmqbench.cpp TYPE W K T [EXPERTS] [REPS] [--hash]`, `mk.sh`, `sweep.sh`, `ab.sh`).
-- [ ] [correctness][qwen4] bit-level compare against CUDA is not possible (different kernels); per-layer residual dumps would localize sub-noise bugs.
-- [ ] [correctness][hygiene] ~~4 bf16 products still go to hipBLASLt (K or pointer alignment misses `gemm16_fits`).~~  Does not reproduce on the CLI
-  FN w16671 path (2026-12-17): 1502 GT trace calls == 1502 gemm16 launches, zero blas-ish kernels in the profile.  If it is
-  still true anywhere it is the decode-window path or older binaries - re-verify there before spending on it.
 - [ ] [feat][kv][decode] try to avoid the fp16 conversion of the INT8 KV: every attention kernel expands the codes to fp16 in LDS (`v_expand8`, union `expand()`) before the
   WMMA.  RDNA3 has an int8 WMMA (`wmma_i32_16x16x16_iu8`): QK^T could run on the codes directly (scale per 64-dim group applied to the partial sums,
   Q quantized to int8) and skip the expand pass and its LDS traffic; PV needs P quantized (or stay f16 for V).  Costs accuracy - compare logits.
@@ -132,19 +108,13 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [perf][prefill][kv][qwen4] `--kv nvfp4` reads prompts ~35% slower than int8 (26k prompt: ~2300 vs ~3500 tok/s, 2026-12-24):
   `prompt_attn_warp_kernel<2, true>` (emulated MMA) takes 3.5x the INT8 `union_attn_kernel_wmma`'s time.  Give the union kernel
   an NVFP4 decode stage, as `verify_attn` got.  Only matters if nvfp4 is used (opt-in; int8 is the recommended format).
-- [ ] [bug][serve] a thinking-budget wrap-up stalls long requests (seen 2026-12-24 on glimmer, `prompt-cache: 0`, 25k-token prompt,
-  600-token reply + 512 budget): at "thinking budget reached (512 tokens), wrapping up" no token appears for ~90 s (twice a prompt read),
-  then generation resumes at full speed.  Not reproduced with the prompt cache on; not looked into.  It drags down `bench.py` gen speed
-  when a model reasons with thinking off (use `--allow-reasoning`).
 - [ ] [perf][prefill][mxfp8] `prefill::mxfp8` (gfx1100, `src/prefill/moe_mxfp8.cu`) is correct but slow (~1 TOP/s on the MXFP4 products, measured before c7f946a39; `kNS = 1` still at moe_mxfp8.cu:25 on 2026-12-23, re-measure first): double-buffer the W8 weights (kNS=1 now) and drop the per-MMA scale shuffles (hoist them out of the k32 loop).
 - [ ] [feat][perf][mxfp8][mistral5][glimmer] `mx8_dense` (TMA + block-scaled MXFP8 MMA dense product): stubs on HIP (`*_fits` false, callers fall back to `native_mxfp8_mmvq`).  Potential: fp16 WMMA over the
       MXFP8 blocks like `moe_mxfp8.cu` (e4m3 codes -> fp16 exactly, scale per 32 block).
 - [ ] [feat][perf][mxfp8][mistral5] `native_mxfp8_full32` (declines on HIP) and the integrated-GPU `mx_mmvq_cpasync*` kernels (`kCpAsyncOk` false): plain MMVQ runs.  Low value on a discrete card.
 - [ ] [feat][dsv4] `dspark_moe` / ds41 attention on HIP use the compat cp.async helpers; `ds41_attn_mqa_parity` `drafter f16/f32 T4` fused-Q8_1 mismatch on tiny-magnitude data is uninvestigated (KNOWN_FAILING_TESTS.md).
-- [ ] [correctness][glimmer] `prefill_native_bf16_test` (new upstream, `Gemm::native_bf16`: Q6_K -> f16 gemm -> bf16): 1972 one-ulp differences, uninvestigated.
 - [ ] [feat][qwen4] `gdn_window` `rec_tree32`, `dec_gdnf` fused recurrences and the qsa cluster top-k (`query_active_clusters` -> `kUnsupported`): thread-block clusters, no RDNA3 form (no DSMEM); the unfused path runs.
 - [ ] [feat][mistral5] `--gpu-mode tensor` two-card TP2 (`plan_tp2`, `gdp_scan_tc`, `prefill_tp2_ops`, `tp_ops`, `tp_ar_wire`): refused with an error on HIP; every `asm` there is `BASALT_HIP_BODY_UNPORTED`.  Single-card box, so low.
-- [ ] [feat] `vmm::alloc_host` all-devices form is a stub on HIP.
 - [ ] [perf][decode][qwen4] native packs (thin, spliced, trellis) never have the GPU read missed experts over PCIe:
   decode shows `pcie=0.0%`.  Cause: the device-planned MoE tail marks each routed expert as VRAM or CPU only, and
   `ExpertDispatch` takes the PCIe share only in its host-planned branch.  `--exp dm_tail=0` turns the tail off:
@@ -173,6 +143,32 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Deferred (parked on purpose)
 
+- [ ] [deferred][perf][kv][qwen4][nas] `--max-context` costs decode speed even with `--kv-resident` (found 2026-12-16, MTP pack, `--spec 3`, sampled, 3 seeds): code on the NAS 5060 Ti
+  135 tok/s with no context flags, ~125 at max-context 300000, ~108-113 at 400000 (kv-resident 20480 or 32768 makes no difference in that range);
+  prose is unaffected.  `--max-context 400000` alone (no kv-resident) is worse: NAS 80 code, 7900 XT 110 code (-23%), 95 prose (-13%).  On the 7900 XT
+  with kv-resident the cost is ~2% (140 vs 143), so it is the same effect but much smaller there (more VRAM left for experts).  Suspect something
+  sized by max-context in VRAM (per-cell index / selection buffers) that takes room from the expert cache; find it and see if it can be trimmed
+  or kept on the host.  The user runs `max-running 2`, so a high max-context is needed.  Measure with hip-port/bench_mtp.py-style runs plus
+  `--max-context N` at 100k/200k/300k/400k, and check VRAM use and the expert-cache size the start-up prints.
+  RE-MEASURED 2026-12-23 (NAS 5060 Ti, cc49baa70, served, IQ4_XS MTP pack (no IQ3_XXS one there), `spec 3`, `max-running 2`, kv-resident 32768,
+  sampled, 3 seeds): the big drop did NOT reproduce.  Short prompts, code/prose tok/s: default ctx 181.6/126.1, 100k 177.8/125.5, 200k 174.5/129.6,
+  300k 173.2/127.2, 400k 174.4/125.4.  A 15.8k-token source-file prompt: 100k 130.2/134.1, 400k 130.2/130.7.  Warm expert-cache hit ~99% throughout;
+  first cold 15.8k request 114.5 (100k) vs 107.1 (400k), one sample each.  Different pack, prompts and build from the Dec 16 run; which explains
+  the gap is not known.  400k without kv-resident not re-run.
+  The VRAM cost is real: expert slots 7238 (default) / 6501 / 6333 / 6164 / 5999 (400k), ~168 slots (0.27 GiB) per 100k with 2 slots.  Cause: the
+  indexer's pooled keys (fp32 x 128 per 4 cells per QSA layer = 1.28 KB a cell per session, `qsa_state_bytes`), allocated whole in VRAM for
+  max-context; kv-resident streams K/V only.  Possible fix: back them only as a conversation grows (as the elastic KV does) and lend the rest to
+  the expert cache.  Not worth it for speed on these numbers; revisit if real sessions slow down or longer contexts are needed.
+  Deferred 2026-12-24: not worth it on the re-measured numbers above.
+- [ ] [deferred][perf][prefill][glimmer] **TODO: fp16 prompt GEMM.** The prompt GEMM (`native_q4k_mmq_kernel`) is 89% of prefill at ~34 TOPS; its per-sub-block scale/min epilogue is about a third of its time (53 TOPS with it stubbed out). Idea: dequantize the Q4_K weights to fp16 in the LDS staging (q * sc is at most 945, exact in fp16; fold dm.x / dm.y) and run plain fp16 WMMA against fp16 activations with fp32 accumulation: no epilogue, no activation quantize pass, more precise activations; est. +15-25% (dequant costs 15-20%). Risks: prefill numerics differ from decode's int8 dp4a math (KV cache rounding), a new kernel plus an activation conversion pass; re-check KLD and the long-context identity tests (`glim_code.sh`-style) after. Other GEMM ideas: 128x64 tiles / 8 waves (211 VGPRs + scratch today).  Superseded while MMQ is on (see the Glimmer item under Features).
+  Deferred 2026-12-24: MMQ is the default for Glimmer prompt windows (`BASALT_GLIMMER_MMQ=0` turns it off) and the LDS-tiled
+  path this would rewrite only runs without it.
+- [ ] [deferred][feat][fmt][qwen4] IQ3_XXS's own tail is also formats-off (down IQ3_S/21 is not in DM_D_FMTS) but silent: every expert is resident there, so it does not matter.
+  Deferred 2026-12-24: still so (`DM_D_FMTS` has no 21).  It only picks the path for experts outside VRAM, never the output;
+  revisit if an IQ3_XXS setup stops fitting every expert.
+- [ ] [deferred][feat] `vmm::alloc_host` all-devices form is a stub on HIP.
+  Deferred 2026-12-24: HIP has no host VMM (`alloc_host` returns nullptr in every form); both callers (`ram_load.cpp`,
+  `expert_tier_direct.cpp`) fall back to registration / `cudaHostAlloc`.
 - [ ] [deferred][perf][glimmer] drafted decode, solo: the verify windows use tree drafting, so their rows read their own keys and
   run `attn_mma_kernel<1,2,16>` (one row a block, ~105 us a layer), not the flash kernel: 7-8% of kernel time on 2026-12-24,
   so even twice as fast is under 5% of t/s.
@@ -197,6 +193,7 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Notes (context, not work)
 
+- [note][qwen4] bit-level compare against CUDA is not possible (different kernels); per-layer residual dumps would localize sub-noise bugs.
 - [note][qwen4] NOTE (2026-12-16): the "91.9 tok/s" decode figures below came from prompt p_c, where the prompt-lookup (suffix) drafter happened to hit; that prompt
   swings 76.6 greedy / 90.8 sampled with it on.  Real plain decode on the 7900 XT (code/prose prompts, drafting off) is ~78 tok/s greedy AND sampled
   (temp 0.5 / 1.0, top-k 20 or off: 75-79) - there is no sampler slowdown.  Strata's no-spec is 94 (code) / 88 (prose), so plain decode is ~17-20%
