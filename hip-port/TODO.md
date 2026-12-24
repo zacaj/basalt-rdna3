@@ -21,7 +21,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [hygiene] NEEDS USER: add `-Werror=return-type` to the HIP build (a CMake change).  Two `bool` functions without
   a `return` shipped as undefined behaviour and crashed every teardown (see DONE, "serve shutdown SIGSEGV"); clang only
   warns.  All 609 engine sources are clean of it on 2026-12-24.
-- [ ] [perf][mistral5] run code -j 1+2 bench with 150k context per, see if parallel 2 gains speed
 - [ ] [dense][feat][qwen27] HIP dense engine (`hip-port/plan-qwen27-gguf.md`; runs the unsloth IQ4_XS GGUF pack).  Left: windows over
       16 rows (split recurrence, so no drafter), `--kv fp16` prompt kernel over 64 KB, `dense_ops_parity`, parallel slots untested.
 - [ ] [dense][perf][qwen27] IQ4_XS / IQ3 speed in the qwen35 dense engine: every matrix goes through `mmq_run`; 13 tok/s decode and
@@ -105,11 +104,12 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [perf][decode][dsv4][exl3] evaluate if exl3 would be a 'free' win due to idle gpu time to absorb the higher decode costs
 - [ ] [perf][dsv4] Not looked at: per-function CPU profile; the run-to-run ffn swing.
 - [ ] [feat][fmt][qwen4] Never measured on this card (no Qwen4-35B-A3B GGUF in these quants here): IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M, Q2_K, Q3_K, Q4_0, Q5_0, Q5_1, IQ4_NL (basalt has `Fmt<>` for all of these; Strata's RDNA file covers Q4_K/Q5_K/Q6_K/IQ4_XS/IQ3_S/Q8_0). If one turns up: convert with `--sections-from <IQ3 -mtp pack> --compat-bf16`, run the served A/B, check the tail list (`DM_PAIRS`) covers its gate/up+down pair.
-- [ ] [feat][mistral5] parallel support.  Checked 2026-12-23 (code only, not run on HIP): it EXISTS.  `mistral5/adapter.cpp` has `max_slots() = kWindowSegsMax`
-      and `pooled_slots() = true`; `session_batch.cpp` runs every slot's rows as one batch window (router, products, experts once over all rows; each slot's
-      DeltaProduct + sparse attention on its own state/caches, one stream); every slot's cells come from the model KV pool.  The README row ("no parallel slots
-      ... same as upstream") looks stale.  Strata's NemoChonk has no slots either (one request at a time + prefix cache), so nothing to borrow there.
-      Open: run `--max-running 2` on the nemochonk config with two concurrent requests, compare each output with its solo run, then fix the README row.
+- [ ] [correctness][hip][mistral5] decode windows are not bitwise invariant to their row count, so `--diag-batch-check` fails on HIP
+      (every window: logits differ, median 0.7, max 4; a pick differs in 14 of 288) and `docs/architecture/batching.md`'s bitwise claim
+      does not hold here.  Not a slot bug: one session's 3-row window against the same 3 rows fed one at a time differs by 0.6 too.
+      Kernels round by column count (block 0 already differs by 1e-7), and the q8_1 rounding of the second sparse attention's output
+      and of the MoE latents grows that.  Fix = row-count-invariant products; only worth it if exact replay matters (see DONE,
+      2026-12-24, for the method).
 - [ ] [feat][mistral5] kv streaming (`--kv-resident`).  Checked 2026-12-23 (code only): not in basalt's mistral5 (flag not accepted; `--kv fp8|int8` only).  Low need:
       the pool is ~6.4 KB a position (docs/models/mistral5.md), ~0.8 GiB at 128K, ~6.4 GiB at 1M.  If wanted it is the same work as the Glimmer note above (a far-cells view
       in the sparse attention, a pinned alloc beside the pool, `kv_back`/`kv_trim` learning the far range).  Strata's NemoChonk has none either (KV quant bf16/q8_0/q4_0,

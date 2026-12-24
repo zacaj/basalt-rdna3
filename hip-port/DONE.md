@@ -4,6 +4,26 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [perf][feat][mistral5] parallel 2 (`max-running 2`), checked and measured 2026-12-24 on NemoChonk, INT8 KV, `max-context 150000`
+  (per slot, so each request can reach 150k; two 137k-token prompts were read and decoded side by side).  No code change.
+  Served `bench.py`, `prompt-cache 0`, `--set thinking_budget_tokens=4000` (the prompt files' 300-token budget otherwise makes each
+  reply wrap up, and with the cache off that re-reads the whole prompt).  tok/s, `-j 1` -> `-j 2` aggregate (each request):
+
+  | | code | prose | 2 x code-25k, wall seconds, one after the other -> together |
+  |---|---|---|---|
+  | MTP (default) | 116 -> 151 (76) | 113 -> 140 (71) | 39 -> 38 |
+  | `spec 0` | 94 -> 138 (69) | 94 -> 137 (69) | 42 -> 40 |
+
+  Long prompts gain nothing: prompt reading and decode time-slice the card (the first request decodes at ~29 tok/s while the
+  second's prompt is read, which slows from 1870 to 1420 tok/s); no time is lost either.
+  Correctness: served greedy replies with drafting off and `diag-tier-frozen` were coherent and, alone against concurrent pairs,
+  mostly identical (the code reply in 4 of 4); where they parted it was at near-ties.  Replies do not always repeat even alone
+  (adaptive draft widths and the expert tier's CPU/GPU placement change the rounding).  `--diag-batch-check` fails on HIP for a
+  reason that is not the slots: see the row-count item in TODO.  Method: frozen tier; `BASALT_M5_TRACE=1 BASALT_M5_NOGRAPH=1`
+  plus temporary dumps placed the first difference at ulp size in block 0 and its first jump at block 9's sparse attention;
+  logs in `~/tmp/llama-ab/basalt-item18/`.
+  VRAM: during the first benchmark pass (with the reply wrap-ups) the kernel logged "Not enough memory for command submission"
+  and squint crashed and came back (09:19-09:23); the later passes logged none.  2 slots run this card close to full.
 - [x] [perf][mtp][kv][qwen4] view the draft K/V stores in place with `kv-resident` (2026-12-24): measured, not done, nothing to
   gain.  Upper bound measured with `mtp-window 0` (the stores are then viewed in place, and two slots draft in one pass)
   against the default windowed copy, served IQ3_XXS MTP `spec 4`, 2 slots, old/new/new/old: code+prose combined 150.0 / 149.0
