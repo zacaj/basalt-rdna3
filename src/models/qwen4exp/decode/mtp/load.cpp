@@ -444,6 +444,19 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
             const int LR = (int) g.hc_lr, D = (int) (g.hc * g.n_embd), HCn = (int) g.hc;
             for (const char* p : {"attn_hyper_connection.", "mlp_hyper_connection.", "hyper_connection_mixer."}) {
                 const std::string s(p);
+                // an FP8 pack's down and up matrices: not in the blob, their copies were made from the FP8 rows
+                for (const auto& [m, rows, cols] : {std::make_tuple("input_mix_weight_down.weight", LR, D),
+                                                    std::make_tuple("input_mix_weight_up.weight", D, LR)}) {
+                    if (!hc8_converted().count("mtp." + s + m)) continue;
+                    Tensor t;
+                    t.name = s + m;
+                    t.kind = "bf16";
+                    t.rows = rows;
+                    t.cols = cols;
+                    t.dev = hc8_table_adopt("mtp." + t.name, nullptr, rows, cols, plan);
+                    if (t.dev == nullptr) { err = "mtp: no 8-bit copy of " + t.name; return false; }
+                    tensors_.push_back(t);
+                }
                 // the copies of the matrices the blob still holds in bf16, from the model file's table
                 auto prepare = [&](const std::string& n, int rows, int cols) {
                     const uint16_t* w = bf16(n.c_str());

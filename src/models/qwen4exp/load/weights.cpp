@@ -128,6 +128,11 @@ int weights(Context& context) {
     // the 2048-wide shape's hyper-connection down and up matrices: the pack's FP8 copies, their only form
     if (basalt::core::hc_fp8_loaded() && !basalt::core::hc_fp8_place(wt, 0, i8_hi, nullptr, *context.reads, err))
         return fatal_start_error(err);
+    for (const auto& [n, c] : basalt::core::hc8_converted()) {   // FP8 rows held as 8-bit copies (the index lacks them)
+        if (n.rfind("mtp.", 0) == 0) continue;
+        const void* q = basalt::core::hc8_table_adopt(n, nullptr, (int) c.rows, (int) c.cols, *context.reads);
+        if (q == nullptr || !wt.add_bf16(n, c.cols, c.rows, q)) return fatal_start_error("hc8: no 8-bit copy of " + n);
+    }
     // every tensor's shape and engine form against what the kernels read (skipped rows keep their metadata)
     if (!basalt::core::check_all(wt, g, err)) {
         return fatal_start_error(o.model + ": " + err);

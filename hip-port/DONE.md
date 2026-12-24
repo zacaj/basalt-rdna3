@@ -4,6 +4,12 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [feat][stq][qwen4] Qwen4-35B-A3B-STQ-4.000bpw runs on the 7900 XT (2026-12-23). Three gaps: (1) its HC matrices
+  are FP8 only; gfx11 has no FP8 MMA, so they become 8-bit copies at load (`hc8_from_fp8`). (2) int8-row GEMVs of 4+
+  columns (MTP windows) ran the tensor-core kernel; now 3 columns a launch. (3) the prompt-path int8 GEMM was TMA +
+  mbarrier; `hip_gemm_kernel` in `src/prefill/i8_gemm.cu` (dot4), `i8_gemm_epilogue_test` passes. With `--ple-io ram`
+  (the pack was on the HDD: 13 t/s with direct reads), MTP, t/s: code 69, code-25k 106 (prompt 2126), prose 89, two
+  requests 139 / 133. EXL3 4.17 for comparison: code 124, code-25k 115 (prompt 3500), two requests 142 / 134.
 - [x] [bug][dflash2][serve][qwen4][swift] DFlash2 serve abort, fixed 2026-12-23.  `hipMemset2DAsync` refuses a pitched fill over
   several VMM mappings (as the 2D copy does), so `qsa_state_zero` cleared nothing and the latched "invalid argument" surfaced
   later (dequant launch, window end, or a hung verify window); the shim now redoes a refused fill row by row.  Separately, the

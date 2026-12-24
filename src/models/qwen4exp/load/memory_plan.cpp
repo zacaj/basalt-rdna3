@@ -511,7 +511,12 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // the weights the start lays out before the cache (read_pack)
     c.weights += core::cuda_malloc_bytes(k.arena) + core::cuda_malloc_bytes(k.native);
     c.weights += core::cuda_malloc_bytes(k.i8.bytes(0, g.n_layers, true));
-    c.weights += k.hc_fp8.bytes > 0 ? core::cuda_malloc_bytes(k.hc_fp8.bytes)
+#if defined(__HIP_PLATFORM_AMD__)
+    const uint64_t fp8_bytes = k.hc_fp8.bytes * 5 / 4;   // held as 8-bit copies, with copies of the injections
+#else
+    const uint64_t fp8_bytes = k.hc_fp8.bytes;
+#endif
+    c.weights += k.hc_fp8.bytes > 0 ? core::cuda_malloc_bytes(fp8_bytes)
                                     : core::Verifier::hc8_plan_bytes([&](const std::string& n) { return k.names.count(n) > 0; }, g);
     const uint64_t embd = tensor_bytes(tensors, "token_embd.weight");
     const int64_t n_vocab = k.n_vocab;

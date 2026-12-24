@@ -58,6 +58,8 @@ bool MtpDrafter::plan_bytes(const MtpFiles& files, const ModelGeometry& g, uint6
             if (is_hc8_matrix(t)) continue;
             kept = ((kept + 255) & ~(uint64_t) 255) + t.bytes;
         }
+        for (const auto& [name, c] : hc8_converted())   // the copies of the matrices the index does not name
+            if (name.rfind("mtp.", 0) == 0) kept += (uint64_t) c.rows * c.cols * 17 / 16;
         dense = kept;
     }
     out = dense + (uint64_t) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);

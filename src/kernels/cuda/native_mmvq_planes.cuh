@@ -439,6 +439,29 @@ void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, cons
                       int ncols, cudaStream_t s, float softcap, bool tiles = false) {
     const bool gemv = ncols <= 3 && !tiles;
     if (n_in % 256 != 0) throw std::invalid_argument("native MMVQ: Q8_0 planes need K a multiple of 256");
+#if defined(__HIP_PLATFORM_AMD__)
+    if (!gemv) {   // the tensor-core blocks have no AMD body: each segment alone, 3 columns a launch (the same bits)
+        for (int i = 0; i < n_seg; ++i) {
+            const unsigned blocks = unsigned((n_out[i] + 3) / 4);
+            for (int c0 = 0; c0 < ncols; c0 += 3) {
+                SegArgs one_seg{};
+                for (int j = 0; j < 3; ++j) {
+                    one_seg.end[j] = int(blocks);
+                    one_seg.row0[j] = row0[i];
+                    one_seg.n_out[j] = n_out[i];
+                    one_seg.x[j] = x[i] + std::size_t(c0) * (n_in / 32);
+                    one_seg.y[j] = y[i] + std::size_t(c0) * n_out[i];
+                }
+                switch (std::min(3, ncols - c0)) {
+                case 1: launch_pdl(native_q8p_chain_gemv_kernel<1>, dim3(blocks), dim3(128), 0, s, w[i], one_seg, n_in, softcap); break;
+                case 2: launch_pdl(native_q8p_chain_gemv_kernel<2>, dim3(blocks), dim3(128), 0, s, w[i], one_seg, n_in, softcap); break;
+                default: launch_pdl(native_q8p_chain_gemv_kernel<3>, dim3(blocks), dim3(128), 0, s, w[i], one_seg, n_in, softcap); break;
+                }
+            }
+        }
+        return;
+    }
+#endif
     // shape: 0 = 128 x 64, 1 = 64 x 64, 2 = 64 x 32, 3 = 32 x 64 (rows x columns)
     int shape = 3;
     if (ncols > 16) {

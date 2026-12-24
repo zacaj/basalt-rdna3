@@ -80,11 +80,25 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // the hyper-connection matrices' copies: the 2048-wide shape's FP8 rows (hc_fp8, their only form), else the
         // 8-bit copies (hc8)
         if (!basalt::core::hc_fp8_read(model_file, merr)) return fatal_start_error(o.model + ": " + merr);
-        const bool hc_fp8 = basalt::core::hc_fp8_loaded();
+        bool hc_fp8 = basalt::core::hc_fp8_loaded();
+#if defined(__HIP_PLATFORM_AMD__)
+        // no FP8 read on this GPU: the pack's FP8 rows become 8-bit copies, and the start goes on as for an hc8 pack
+        if (hc_fp8) {
+            if (o.gpus.mode != basalt::program::GpuMode::One)
+                return fatal_start_error(o.model + ": a pack with FP8 hyper-connection matrices runs on one GPU on AMD");
+            std::map<std::string, basalt::core::Hc8Copy> table;
+            if (!basalt::core::hc8_from_fp8(srcs, table, merr)) return fatal_start_error(o.model + ": " + merr);
+            basalt::log::info("basalt hc8", "%zu FP8 hyper-connection matrices converted to 8-bit copies",
+                              basalt::core::hc8_converted().size());
+            basalt::core::hc8_set_table(std::move(table));
+            hc_fp8 = false;
+        }
+#endif
+        const bool from_fp8 = !basalt::core::hc8_converted().empty();
         // a thin pack holds no experts section: its experts are gathered from the source GGUF (meta.external.experts)
         const bool thin = model_file.is_thin();
         const bool has_experts = thin ? !srcs.experts_gather.empty() : !srcs.experts.empty();
-        if (srcs.dense.empty() || srcs.dense_index.empty() || (!hc_fp8 && srcs.hc8.empty()) ||
+        if (srcs.dense.empty() || srcs.dense_index.empty() || (!hc_fp8 && !from_fp8 && srcs.hc8.empty()) ||
             (!dense_pack && (!has_experts || srcs.experts_layout.empty()))) {
             return fatal_start_error(o.model + (dense_pack ? " lacks the dense, dense.index or hc8 section"
                                                            : thin ? " lacks the dense, dense.index, experts.layout or hc8 section, or meta.external.experts"
@@ -158,7 +172,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 }
             }
         }
-        if (!hc_fp8) {   // the 8-bit hyper-connection copies
+        if (!hc_fp8 && !from_fp8) {   // the 8-bit hyper-connection copies
             std::map<std::string, basalt::core::Hc8Copy> table;
             if (!basalt::core::hc8_read(srcs.hc8, table, merr)) {
                 return fatal_start_error(o.model + ": " + merr);

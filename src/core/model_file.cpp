@@ -6,6 +6,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
+#include <sstream>
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
@@ -875,5 +876,130 @@ const HcFp8Copy* hc_fp8_find(const std::string& name, int rows, int cols) {
 
 bool hc_fp8_loaded() { return !hc_fp8_table().empty(); }
 const std::map<std::string, HcFp8Copy>& hc_fp8_all() { return hc_fp8_table(); }
+
+// ================================ hc_fp8 -> hc8 ================================
+
+namespace {
+std::map<std::string, HcFp8Copy>& converted_table() {
+    static std::map<std::string, HcFp8Copy> t;
+    return t;
+}
+
+float bf16_value(uint16_t b) {
+    const uint32_t u = (uint32_t) b << 16;
+    float f;
+    std::memcpy(&f, &u, sizeof f);
+    return f;
+}
+
+float e4m3_value(uint8_t c) {
+    const int e = (c >> 3) & 15, m = c & 7;
+    const float v = e == 0 ? std::ldexp((float) m, -9) : std::ldexp(1.0f + (float) m / 8.0f, e - 7);
+    return (c & 0x80) ? -v : v;
+}
+
+// one copy from a matrix's values, as tools/convert/hc8.py `quantize`
+template <class Value>
+bool quantize_hc8(const std::string& name, uint32_t rows, uint32_t cols, Value value, Hc8Copy& c, std::string& err) {
+    if (cols % 32 != 0) { err = "hc8: " + name + ": the columns are not whole groups of 32"; return false; }
+    c.name = name;
+    c.rows = rows;
+    c.cols = cols;
+    c.srow = (cols / 32 + 7) & ~7u;
+    c.data.assign((size_t) rows * cols + (size_t) rows * c.srow * 2, 0);
+    int8_t* q = (int8_t*) c.data.data();
+    uint16_t* sc = (uint16_t*) (c.data.data() + (size_t) rows * cols);
+    float x[32];
+    for (uint32_t r = 0; r < rows; ++r)
+        for (uint32_t g = 0; g < cols / 32; ++g) {
+            float amax = 0;
+            for (int i = 0; i < 32; ++i) {
+                x[i] = value((size_t) r * cols + g * 32 + i);
+                amax = std::max(amax, std::fabs(x[i]));
+            }
+            const _Float16 h = (_Float16) (amax / 127.0f);
+            std::memcpy(&sc[(size_t) r * c.srow + g], &h, 2);
+            const float s = (float) h;
+            for (int i = 0; i < 32; ++i)
+                q[(size_t) r * cols + g * 32 + i] =
+                    s > 0 ? (int8_t) std::clamp(std::nearbyint(x[i] / s), -127.0f, 127.0f) : (int8_t) 0;
+        }
+    return true;
+}
+
+// the copy of a BF16 matrix at `off` of a dense section (kind 4: as stored; kind 1: promoted to f32)
+bool copy_bf16(const FileRange& sec, const std::string& name, uint64_t off, uint64_t bytes, int kind, uint32_t rows,
+               uint32_t cols, std::map<std::string, Hc8Copy>& out, std::string& err) {
+    const uint64_t n = (uint64_t) rows * cols, width = kind == 1 ? 4 : 2;
+    if ((kind != 4 && kind != 1) || bytes != n * width) { err = "hc8: " + name + " is not bf16"; return false; }
+    std::vector<uint8_t> raw((size_t) bytes);
+    if (!read_range_at(sec, off, raw.data(), bytes, err)) return false;
+    const uint16_t* w = (const uint16_t*) raw.data();
+    Hc8Copy c;
+    if (!quantize_hc8(name, rows, cols, [&](size_t i) { return bf16_value(w[kind == 1 ? 2 * i + 1 : i]); }, c, err))
+        return false;
+    out[name] = std::move(c);
+    return true;
+}
+
+// the lines of an index section, each split at whitespace
+bool index_lines(const FileRange& index, std::vector<std::vector<std::string>>& lines, std::string& err) {
+    std::string text((size_t) index.size(), '\0');
+    if (!read_range_at(index, 0, text.data(), text.size(), err)) return false;
+    std::istringstream in(text);
+    for (std::string line; std::getline(in, line);) {
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream is(line);
+        lines.emplace_back();
+        for (std::string f; is >> f;) lines.back().push_back(f);
+    }
+    return true;
+}
+}  // namespace
+
+const std::map<std::string, HcFp8Copy>& hc8_converted() { return converted_table(); }
+
+bool hc8_from_fp8(const ModelSources& s, std::map<std::string, Hc8Copy>& out, std::string& err) {
+    for (const auto& [name, f] : hc_fp8_table()) {
+        const size_t n = (size_t) f.rows * f.cols;
+        std::vector<uint8_t> codes(n);
+        std::vector<uint16_t> scales(f.rows);
+        if (!read_range_at(FileRange(f.path, f.codes, n), 0, codes.data(), n, err) ||
+            !read_range_at(FileRange(f.path, f.scales, (uint64_t) f.rows * 2), 0, scales.data(), (uint64_t) f.rows * 2, err))
+            return false;
+        Hc8Copy c;
+        if (!quantize_hc8(name, f.rows, f.cols,
+                          [&](size_t i) { return e4m3_value(codes[i]) * bf16_value(scales[i / f.cols]); }, c, err))
+            return false;
+        out[name] = std::move(c);
+    }
+    std::vector<std::vector<std::string>> lines;
+    if (!index_lines(s.dense_index, lines, err)) return false;
+    for (const auto& f : lines) {
+        // name, section, kind, offset, bytes, ..., cols (7), rows (8)
+        const bool hc = (f[0].rfind("blk.", 0) == 0 && f[0].find(".hc_") != std::string::npos) ||
+                        f[0].rfind("output_hc_", 0) == 0;
+        if (!hc || out.count(f[0]) || f.size() < 9 || f[1] != "0") continue;
+        if (!f[0].ends_with("_down.weight") && !f[0].ends_with("_up.weight") && !f[0].ends_with("_inject.weight")) continue;
+        if (!copy_bf16(s.dense, f[0], std::stoull(f[3]), std::stoull(f[4]), std::stoi(f[2]), (uint32_t) std::stoul(f[8]),
+                       (uint32_t) std::stoul(f[7]), out, err))
+            return false;
+    }
+    if (!s.mtp_dense_index.empty()) {
+        lines.clear();
+        if (!index_lines(s.mtp_dense_index, lines, err)) return false;
+        for (const auto& f : lines) {
+            // name, kind, rows, cols, offset, bytes
+            if (f.size() != 6 || f[1] != "bf16" || f[0].find("hyper_connection") == std::string::npos) continue;
+            const uint32_t rows = (uint32_t) std::stoul(f[2]), cols = (uint32_t) std::stoul(f[3]);
+            if ((uint64_t) rows * cols * 2 != std::stoull(f[5])) continue;
+            if (!copy_bf16(s.mtp_dense, "mtp." + f[0], std::stoull(f[4]), std::stoull(f[5]), 4, rows, cols, out, err))
+                return false;
+        }
+    }
+    converted_table() = std::move(hc_fp8_table());
+    hc_fp8_table().clear();
+    return true;
+}
 
 }  // namespace basalt::core

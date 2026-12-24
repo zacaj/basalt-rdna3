@@ -25,6 +25,8 @@
 namespace basalt::prefill::i8 {
 namespace {
 
+void check(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64_t& rows);
+
 constexpr int BK = 128;   // K per stage (one 128-byte swizzle row)
 
 void ck(const char* what) {
@@ -517,6 +519,106 @@ __global__ void __launch_bounds__(GV_WARPS * 32) gemv_kernel(const __grid_consta
     }
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+// The tile product on AMD (no TMA, mbarrier or int8 matrix op): a BR x BT output tile a block, each thread MR x MT of
+// it on dot4, the K walked 128 at a time through shared memory. The sums are exact int32 and the epilogue is the GEMM's,
+// so the bits are the GEMV's. Token tiles along grid y, the segments' row tiles along grid x.
+constexpr int HG_NT = 256;
+template <int BR, int BT, int MR, int MT>
+__global__ void __launch_bounds__(HG_NT) hip_gemm_kernel(const __grid_constant__ Args p, const int8_t* __restrict__ act,
+                                                         int64_t K) {
+    constexpr int TT = BT / MT;
+    static_assert((BR / MR) * TT == HG_NT && MR % 2 == 0, "one micro-tile a thread, rows stored in pairs");
+    __shared__ int4 sw[BR * 8], sa[BT * 8];   // 128 values a row, 16 bytes an entry
+    int rt = blockIdx.x, si = 0;
+    while (si + 1 < p.nseg && rt >= p.seg[si].rows / BR) { rt -= p.seg[si].rows / BR; ++si; }
+    const Seg sg = p.seg[si];
+    const int8_t* w = reinterpret_cast<const int8_t*>(p.tm[1 + si].w[0]);
+    const int tid = threadIdx.x, row0 = rt * BR, tok0 = blockIdx.y * BT;
+    const int tr = tid / TT, tt = tid % TT;
+    int acc[MR][MT] = {};
+    for (int64_t k0 = 0; k0 < K; k0 += 128) {
+        __syncthreads();
+        if (sg.planes) {   // the int8 head's bit planes: a 128-value tile of a row keeps its 128 bytes, a thread a block
+            for (int i = tid; i < BR * 4; i += HG_NT) {
+                const int row = i >> 2, j = i & 3;
+                const int8_t* src = w + (int64_t) (row0 + row) * K + k0;
+                basalt::kernels::i8p::Block b;
+                b.nib = *reinterpret_cast<const uint4*>(src + 16 * j);
+                b.top = *reinterpret_cast<const uint2*>(src + 64 + 8 * j);
+                b.low = *reinterpret_cast<const uint2*>(src + 96 + 8 * j);
+                uint32_t q[8];
+                basalt::kernels::i8p::codes(b, q);
+                sw[row * 8 + 2 * j] = make_int4(q[0], q[1], q[2], q[3]);
+                sw[row * 8 + 2 * j + 1] = make_int4(q[4], q[5], q[6], q[7]);
+            }
+        } else {
+            for (int i = tid; i < BR * 8; i += HG_NT)
+                sw[i] = __ldg(reinterpret_cast<const int4*>(w + (int64_t) (row0 + i / 8) * K + k0) + i % 8);
+        }
+        for (int i = tid; i < BT * 8; i += HG_NT) {
+            const int t = tok0 + i / 8;
+            sa[i] = t < p.ntok ? __ldg(reinterpret_cast<const int4*>(act + (int64_t) t * K + k0) + i % 8) : make_int4(0, 0, 0, 0);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            int4 wv[MR];
+#pragma unroll
+            for (int mr = 0; mr < MR; ++mr) wv[mr] = sw[(tr * MR + mr) * 8 + c];
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                const int4 av = sa[(tt * MT + mt) * 8 + c];
+#pragma unroll
+                for (int mr = 0; mr < MR; ++mr) {
+                    acc[mr][mt] = __dp4a(wv[mr].x, av.x, acc[mr][mt]);
+                    acc[mr][mt] = __dp4a(wv[mr].y, av.y, acc[mr][mt]);
+                    acc[mr][mt] = __dp4a(wv[mr].z, av.z, acc[mr][mt]);
+                    acc[mr][mt] = __dp4a(wv[mr].w, av.w, acc[mr][mt]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+        const int tk = tok0 + tt * MT + mt;
+        if (tk >= p.ntok) continue;
+        const float s_tok = p.a_scale[tk];
+#pragma unroll
+        for (int mr = 0; mr < MR; mr += 2) {
+            const int r = row0 + tr * MR + mr;
+            i8_store2(sg.dst, sg.ld, tk, r,
+                      make_float2(i8_value(acc[mr][mt], s_tok, sg.scale[r]), i8_value(acc[mr + 1][mt], s_tok, sg.scale[r + 1])),
+                      p.epi);
+        }
+    }
+}
+
+void hip_gemm(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi,
+              cudaStream_t st, const float* act_scales) {
+    Args p{};
+    int64_t rows = 0;
+    check(seg, nseg, w_cols, tokens, rows);
+    for (int i = 0; i < nseg; ++i) {
+        const Segment& s = seg[i];
+        p.tm[1 + i].w[0] = (unsigned long long) (uintptr_t) s.w;   // the row pointers ride in the unused descriptors
+        p.seg[i] = {s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols), s.dst, s.ld_dst,
+                    (int) s.rows, 0, 0, 0, s.planes ? 1 : 0};
+    }
+    p.a_scale = act_scales ? act_scales : plane_scales(const_cast<void*>(act), tokens, w_cols);
+    p.nseg = nseg;
+    p.ntok = (int) tokens;
+    p.epi = (int) epi;
+    const int8_t* a = static_cast<const int8_t*>(act);
+    if (tokens <= 32) {   // few tokens: 16 a tile, so a window does not compute 64
+        hip_gemm_kernel<128, 16, 4, 2><<<dim3((unsigned) (rows / 128), (unsigned) ((tokens + 15) / 16)), HG_NT, 0, st>>>(p, a, w_cols);
+    } else {
+        hip_gemm_kernel<64, 64, 4, 4><<<dim3((unsigned) (rows / 64), (unsigned) ((tokens + 63) / 64)), HG_NT, 0, st>>>(p, a, w_cols);
+    }
+    ck("gemm");
+}
+#endif
+
 // Rows into a plane: one block per row, with i8_rows.cuh's arithmetic (the producers' fused form gives the same bits).
 template <class T> __device__ __forceinline__ float4 load4(const T* p);
 template <> __device__ __forceinline__ float4 load4<float>(const float* p) { return *reinterpret_cast<const float4*>(p); }
@@ -837,6 +939,9 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     int64_t rows = 0;
     check(seg, nseg, w_cols, tokens, rows);
     const cudaStream_t st = (cudaStream_t) stream;
+#if defined(__HIP_PLATFORM_AMD__)
+    return hip_gemm(seg, nseg, w_cols, act, tokens, epi, st, act_scales);
+#endif
     int* part = static_cast<int*>(ws);
     Plan pl = plan_of(seg, nseg, w_cols, tokens, rows, part != nullptr ? ws_bytes : 0);
     if (pl.sk.ctas > 0) {

@@ -215,4 +215,10 @@ bool hc_fp8_loaded();
 /// Every copy, by name.
 const std::map<std::string, HcFp8Copy>& hc_fp8_all();
 
+/// For a GPU with no FP8 read: an hc8 table built from the pack's FP8 rows (decoded and requantized) and the BF16
+/// hyper-connection matrices of its dense sections.  The hc_fp8 table is emptied, so every reader takes the 8-bit
+/// route; the matrices that had FP8 rows stay listed in hc8_converted() (the dense index does not name them).
+bool hc8_from_fp8(const ModelSources& s, std::map<std::string, Hc8Copy>& out, std::string& err);
+const std::map<std::string, HcFp8Copy>& hc8_converted();
+
 }  // namespace basalt::core

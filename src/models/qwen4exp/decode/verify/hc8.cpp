@@ -145,7 +145,7 @@ uint64_t Verifier::hc8_plan_bytes(const std::function<bool(const std::string&)>&
     }
     if (!basalt::kernels::hc8_enabled()) return 0;
     for (const Hc8Tensor& t : hc8_tensors(g))
-        if (has(t.name)) total += hc8_copy_bytes(t);
+        if (has(t.name) || hc8_converted().count(t.name)) total += hc8_copy_bytes(t);
     return total;
 }
 
