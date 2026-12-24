@@ -589,7 +589,6 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     la.n_vocab = n_vocab;
     la.k = g.n_expert_used;
     la.max_cells = want;
-    la.serve = o.serve;
     la.one_card = !split;
     la.slot0_is_solo = o.batch > 0 && !split;
     la.mtp = mtp_on;

@@ -1,4 +1,4 @@
-// src/models/qwen4exp/load/late_bytes.hpp - what a serve start allocates on its main card after the expert cache is sized,
+// src/models/qwen4exp/load/late_bytes.hpp - what a start (serve or CLI) allocates on its main card after the expert cache is sized,
 // from the pack's geometry and the flags alone. The start sizes its cache beside it (cache_size) and --gpu-plan counts
 // it (memory_plan); neither reads a loaded object.
 #pragma once
@@ -17,7 +17,6 @@ struct LateAsk {
     int64_t n_vocab = 0;
     int64_t k = 0;               ///< the routed experts a token reads
     int64_t max_cells = 0;       ///< the main session's cells (its first QSA state's)
-    bool serve = false;
     bool one_card = true;        ///< the card holds the head and captures the solo windows' graphs
     bool slot0_is_solo = false;  ///< slot 0 is the solo session: its graphs beside the home session's
     bool mtp = false;            ///< the MTP drafter runs (its graphs)

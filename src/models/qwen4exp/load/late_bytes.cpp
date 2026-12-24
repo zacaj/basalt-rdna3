@@ -1,4 +1,4 @@
-// src/models/qwen4exp/load/late_bytes.cpp - the late allocations of a serve start (late_bytes.hpp).
+// src/models/qwen4exp/load/late_bytes.cpp - the late allocations of a start (late_bytes.hpp).
 #include "late_bytes.hpp"
 #include "split_budget.hpp"
 
@@ -18,7 +18,6 @@ constexpr int64_t kGraphBytesPerCount = 22ll << 20;
 }  // namespace
 
 uint64_t window_bytes(const LateAsk& a, int rows) {
-    if (!a.serve) return 0;
     return basalt::core::Verifier::arena_bytes(*a.g, a.head, a.n_vocab, a.k, a.max_cells, rows) +
            basalt::core::Verifier::slots_arena_bytes(*a.g, a.k, a.window_slots, rows);
 }
@@ -32,7 +31,6 @@ uint64_t batch_graph_budget(int rows, int64_t left, bool batch_windows) {
 LateBytes late_bytes(const LateAsk& a, int rows, uint64_t graph_budget, bool taken) {
     LateBytes b;
     b.pin_map = basalt::core::pin_mapping_bytes(a.pinned);
-    if (!a.serve) return b;
     b.windows = rows > 0 ? window_bytes(a, rows) : 0;
     b.draft_bind = a.draft_bind;
     b.runtime = serve::kStartRuntimeBytes + a.peer_prompt;

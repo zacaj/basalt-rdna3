@@ -187,7 +187,6 @@ int cache_size(Context& context) {
         la.n_vocab = n_vocab;
         la.k = ss.k;
         la.max_cells = ss.qsa_states[ss.qsa_primary()].max_cells;
-        la.serve = o.serve;
         la.one_card = stages.empty();
         la.slot0_is_solo = slot0_is_solo;
         la.mtp = *context.mtp_on;

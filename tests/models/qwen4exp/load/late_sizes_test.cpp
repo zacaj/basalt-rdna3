@@ -147,7 +147,6 @@ int main() {
     la.n_vocab = 248320;
     la.k = g.n_expert_used;
     la.max_cells = 32768;
-    la.serve = true;
     la.slot0_is_solo = true;
     la.prompt_reads = true;
     la.window_slots = 4;
