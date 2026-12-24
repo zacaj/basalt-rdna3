@@ -4,6 +4,16 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [perf][correctness][mistral5] sparse attention on native gfx11 WMMA (`sdsa_attend_wmma.cuh`, 2026-12-24); replaces the emulated
+  bf16 m16n8 that stood in for `sdsa_attend_tc`.  NemoChonk-thin-mtp, int8 KV, served, arms alternated old/new/new/old:
+  cold 25k prefill code-25k 1832 -> 1922, prose-25k 1814 -> 1903 tok/s (+4.9%).  Kernel time: whole-row (prefill) 1416 -> 797 ms
+  over 208 launches (1.8x, now 6% of prefill), chunked (decode) 61 -> 25 us a launch; decode itself unchanged within noise
+  (attention was ~4% of it).  `test_attend_stress` passes (max_rel 8e-2 -> 7e-4) and so do the `sdsa_attend vs fp64 reference`
+  checks: the error was Q and P*vs rounded to bf16.  Q is now staged as fp16 value + residual (two products) and P*vs is scaled
+  by 256 (small ones were FP16 subnormals).  All 10 mistral5 tests pass.  Muse Glimmer does not use this kernel (the item's
+  glimmer tag did not apply).  Not done: the row kernel is still far from the card's WMMA rate, but another 2x would be only ~3%
+  of prefill.
+
 - [x] [perf][decode][stq][qwen4] STQ vs EXL3 leftover: int8 GEMVs of 4+ columns run 3 columns a launch — measured, not
   worth a wide kernel (2026-12-24).  Profile of the original STQ-4.000bpw pack (`ple-io ram`, MTP spec 4, `code`):
   `native_q8p_chain_gemv` is 804 ms of 3.8 s busy, but the launches after a split window's first (the ones a wide

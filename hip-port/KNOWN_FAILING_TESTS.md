@@ -11,7 +11,7 @@ Full `ctest -j1` run: 398 ran, 21 failed before the fixes below.  Fixed in the i
 
 | test | status |
 |---|---|
-| `mistral5_sdsa_parity` | 6 checks: `sdsa_attend vs fp64 reference` (mc_rows 5.1e-3 vs 5e-3, fp8/int8) and the new `test_attend_stress` (fp8/int8: ~8e-2): the tensor-core attend is not ported, the bf16-MMA fallback is less precise on its extreme data (TODO) |
+| `mistral5_sdsa_parity` | passes since the gfx11 WMMA attend (2026-12-24, DONE.md); `test_attend_stress`'s fp8 "rows no worse than chunked" clause is skipped on HIP (one kernel body for both) |
 | `museglimmer_kv_nvfp4_parity` | 2 old (decode NVFP4 rows alone == together) + 15 new `prompt staged == inline`: HIP's `attn_prompt` runs `attn_decode` and never writes the staging planes (`written_ok`), so the TMA staging checks cannot hold |
 | `museglimmer_glue_parity` | `rows alone kv 0 window 2048 pos 5000 rows 16` (old, 1 check) + `wrapped path` (same byte, new) |
 | `museglimmer_split_test` | `stq_decode_scratch_bytes scales with batch window rows` (old failure, unchanged) |

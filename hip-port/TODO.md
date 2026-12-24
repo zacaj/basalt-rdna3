@@ -9,8 +9,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [perf][mtp][qwen4] the MTP draft head is an exact pass over the whole vocabulary per draft step: on Gyro-M
   (Q8_0 head) `q80p_rows_kernel<64,1>` is 514 ms of a 4.1 s decode (12%, ~0.9 ms a step, 2026-12-24 profile).  A proxy or
   screened draft head would cut most of it (the q80 screen exists for the DFlash 2 drafter).
-- [ ] [perf][correctness][mistral5][glimmer] `sdsa_attend_tc` (fp8/int8 tensor-core attend): gfx11 runs `attend_rows_kernel` (bf16 MMA) for every length.  Possibly slower than a WMMA/int8-WMMA
-      attend (`wmma_i32_16x16x16_iu8`), and less precise on extreme data: upstream's new `test_attend_stress` fails (max_rel ~8e-2, see KNOWN_FAILING_TESTS.md).
 - [ ] [perf][kv][glimmer][qwen4] FP4 KV decode (`kv4_decode8`) is a software E2M1->fp16 decode on HIP (the PTX `cvt.f16x2.e2m1x2` has no gfx11 form): perf unmeasured, check against INT8 KV.
 - [ ] [perf][glimmer] `attn_prompt` on HIP runs `attn_decode` per row (no flash-style tile sharing), and upstream's new staged-KV prompt path is bypassed (15 `prompt staged` checks in `museglimmer_kv_nvfp4_parity` fail by design): long prompt chunks cost more than needed.
 - [ ] [correctness][mtp][dflash2][swift] greedy replies depend on the drafter (2026-12-24): one prompt, temp 0, the Swift pack's
