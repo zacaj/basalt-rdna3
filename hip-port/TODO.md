@@ -21,8 +21,13 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [hygiene] NEEDS USER: add `-Werror=return-type` to the HIP build (a CMake change).  Two `bool` functions without
   a `return` shipped as undefined behaviour and crashed every teardown (see DONE, "serve shutdown SIGSEGV"); clang only
   warns.  All 609 engine sources are clean of it on 2026-12-24.
-- [ ] [dense][feat][qwen27] HIP dense engine (`hip-port/plan-qwen27-gguf.md`; runs the unsloth IQ4_XS GGUF pack).  Left: windows over
-      16 rows (split recurrence, so no drafter), `--kv fp16` prompt kernel over 64 KB, `dense_ops_parity`, parallel slots untested.
+- [ ] [correctness][kv][serve][qwen27] a turn read from a restored conversation is not bit-identical to the same turn continued in
+  its slot (2026-12-24, max-running 1 or 2; `prompt-cache 0` is deterministic): first-token logprob -0.027550 in the slot, -0.027695
+  after evicting with a 24-token request, -0.027550 again after evicting with a 953-token one; -0.025725 in slot 2.  Text stays
+  coherent.  Stale cells or a restore that leaves something behind; scripts `~/tmp/llama-ab/basalt-item19/two_turn_evict*.py`.
+- [ ] [dense][feat][qwen27] NEEDS USER: add `qwen35` to `build.sh`'s default MODELS?  Without it `llm basalt` cannot run the 27B
+  (README has the separate build).  No drafter yet: `arch/qwen35.py` drops the GGUF's MTP block and packs no DFlash2 (the engine's
+  window kernels now take 32 rows).
 - [ ] [dense][perf][qwen27] IQ4_XS / IQ3 speed in the qwen35 dense engine: every matrix goes through `mmq_run`; 13 tok/s decode and
       ~300 pe (26k) against llama.cpp's 35 and 720.  Profile first; existing decode kernels: `native_mmvq` (IQ4_XS), qwen4exp
       `dense_tc` (IQ4_XS, IQ3_S).

@@ -4,6 +4,21 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [dense][feat][qwen27] the four leftovers of the HIP dense engine (qwen35, 2026-12-24; IQ4_XS pack):
+  * Windows over 16 rows: the split GDN recurrence (AMD's only one for a lone window) now takes up to 32.  This was not only a
+    drafter matter: a served second turn ending in an assistant prefill reads a tail of 17-32 rows as the first decode window and
+    exited the engine ("dec_gdn_rec_split: invalid arguments").  `dec_gdn_parity`'s split modes (build the target, run by hand:
+    not registered in ctest on HIP) agree at T 17..32 with T <= 16 and the verify kernels, bar one Q4_K combination that differs
+    by one q8 byte from T=9 on, as it does with the old 16-row cap.  Served replies with a 23-row tail match the uncached ones.
+  * `--kv fp16` (and `k8v5`): the prompt kernel needed 84 KB of LDS (now 3 warps / 48 query rows on HIP) and then its P V
+    used an fp16-accumulate MMA that was never ported (`mma16816_h`, fp32 accumulate + one rounding now).  120 greedy tokens on a
+    3.4k prompt: fp16 identical to int8, k8v5 coherent with small wording differences.  Prefill 532 t/s (int8 661), decode 13.
+    The same fault was reachable on qwen4exp with `--kv fp16`.
+  * `dense_ops_parity`: the fault was `bf16_rows_dot` (Blackwell tf32 MMA), which the qwen35moe prompt-chunk router and inkling2
+    also use; a fp32-FMA HIP kernel replaces it.  The test passes and runs in ctest again.
+  * Parallel slots (`max-running 2`): no code needed.  Four prompts (one 3.4k) solo and in concurrent pairs give identical greedy
+    replies with `prompt-cache 0`; a pair takes the time of one (13 t/s each).  Two chats with the cache on run cleanly.
+
 - [x] [perf][feat][mistral5] parallel 2 (`max-running 2`), checked and measured 2026-12-24 on NemoChonk, INT8 KV, `max-context 150000`
   (per slot, so each request can reach 150k; two 137k-token prompts were read and decoded side by side).  No code change.
   Served `bench.py`, `prompt-cache 0`, `--set thinking_budget_tokens=4000` (the prompt files' 300-token budget otherwise makes each

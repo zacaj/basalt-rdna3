@@ -13,7 +13,7 @@ Speed against Strata (the other local engine on this card) is mixed: see [Perfor
 | DeepSeek V4.1 Flash | `deepseek41` | IQ1 128G pack | | 48 | 700+ | | |
 | Mistral 5 Nano | `mistral5` | APEX-I-Mini (K-quant trunk, IQ3 experts) + MTP | no KV streaming (same as upstream); 2 slots work | 120 | 1900 | | |
 | Muse Glimmer 1.5 (30B dense) | `museglimmer` |  meta's INT4-Q4_K GGUF + DFlash 2 | slow prefill, limited quant support | 65 | 600 | | |
-| Qwen3.8-27B (dense) | `qwen35` | unsloth IQ4_XS GGUF, no drafter | unoptimized, about a third of llama.cpp's speed (35 tg, 720 pe without drafting); no MTP; not in the default build | 13 | 300 | | |
+| Qwen3.8-27B (dense) | `qwen35` | unsloth IQ4_XS GGUF, no drafter | unoptimized, about a third of llama.cpp's speed (35 tg, 720 pe without drafting); no MTP; 2 slots work; not in the default build | 13 | 300 | | |
 
 Other architectures (`hy4flash`, `inkling2`, `ernie55`, `gemma4`, `glm5next`) are untested.
 
@@ -67,7 +67,7 @@ python3 tools/convert/convert.py --gguf Qwen3.8-27B-UD-IQ4_XS.gguf --compat-bf16
 bin/basalt serve --model Qwen3.8-27B.basalt --kv int8 --max-context 90000 --port 3008
 ```
 
-It runs with `--kv int8` and without a drafter. Parallel slots are untested.
+It runs with `--kv int8` (`fp16` and `k8v5` work too) and without a drafter; `--max-running 2` works.
 
 Agention's Gyro GGUFs of Qwen4-35B-A3B (trellis-quantized experts, TQ2_T to TQP7, folded by a block Hadamard transform that the engine undoes) run from thin packs. Their `-noPLE` files leave out the per-layer embedding table, so `--ple-gguf` takes it from another GGUF of the model; the MTP drafter comes from an existing Qwen4 MTP pack:
 
