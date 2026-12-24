@@ -51,4 +51,12 @@ const Kernel& q8(int nt) {
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
 
+// gate and up in one block: two matrices a stage, so two stages (four would pass gfx1100's 64 KiB LDS)
+const Kernel& q8_swiglu(int nt) {
+    constexpr int Q = (int) Format::Q8, ST2 = 2;
+    static const Kernel k1 = make_kernel<Q, RS, 2, CH, ST2, 1, MW>(), k2 = make_kernel<Q, RS, 2, CH, ST2, 2, MW>(),
+                        k4 = make_kernel<Q, RS, 2, CH, ST2, 2, MW, 2>(), k8 = make_kernel<Q, RS, 2, CH, ST2, 2, MW, 4>();
+    return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
+}
+
 }  // namespace basalt::kernels::wgemm::detail

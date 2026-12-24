@@ -18,6 +18,7 @@ sys.path.insert(0, str(HERE.parent))
 
 import dspark_graft as G  # noqa: E402
 import model_sections as S  # noqa: E402
+from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import ModelFile, ModelWriter  # noqa: E402
 
 TOOL = HERE / "dspark_graft.py"
@@ -72,6 +73,38 @@ def write_pack(path: pathlib.Path, n_vocab: int = N_VOCAB) -> bytes:
     return path.read_bytes()
 
 
+def write_drafter_gguf(path: pathlib.Path, cfg: dict) -> dict[str, np.ndarray]:
+    """The same drafter as a llama.cpp dflash GGUF: matrices BF16, vectors F32. Returns each pack name's stored bytes."""
+    mc = cfg["mtp_config"]
+    w = GGUFWriter()
+    w.add("general.architecture", "dflash")
+    for key, value in (("embedding_length", mc["hidden_size"]), ("feed_forward_length", mc["intermediate_size"]),
+                       ("block_count", mc["num_hidden_layers"]), ("block_size", mc["block_size"]),
+                       ("attention.head_count", mc["num_attention_heads"]),
+                       ("attention.head_count_kv", mc["num_key_value_heads"]), ("attention.key_length", mc["head_dim"]),
+                       ("attention.sliding_window", mc["sliding_window_size"]), ("dspark.markov_rank", mc["markov_rank"])):
+        w.add("dflash." + key, value)
+    w.add("dflash.target_layers", mc["target_layer_ids"])
+    w.add("dflash.attention.sliding_window_pattern", [True] * mc["num_hidden_layers"])
+    w.add("dflash.rope.freq_base", mc["rope_theta"])
+    w.add("dflash.attention.layer_norm_rms_epsilon", mc["rms_norm_eps"])
+    stored = {}
+    for i, (name, form, _, shape, trim) in enumerate(G.wanted(mc, N_VOCAB)):
+        shape = [PADDED if trim and x is None else x for x in shape]
+        vals = np.arange(int(np.prod(shape)), dtype=np.float32) % 7 + i
+        rest = name[len("dspark."):]
+        if rest.startswith("blk."):
+            _, layer, leaf = rest.split(".", 2)
+            src = f"blk.{layer}.{G.GGUF_LAYER.get(leaf, leaf)}"
+        else:
+            src = G.GGUF_GLOBAL[rest]
+        data = (vals.astype("<f4") if form == "F32" else G._f32_to_bf16(vals)).tobytes()
+        w.add_raw(src, list(reversed(shape)), form, data)
+        stored[name] = data[:N_VOCAB * shape[1] * 2] if trim else data
+    w.write(path)
+    return stored
+
+
 class GraftTest(unittest.TestCase):
     def test_graft_and_roll_back(self):
         with tempfile.TemporaryDirectory() as d:
@@ -124,6 +157,25 @@ class GraftTest(unittest.TestCase):
                                        "--undo-dir", str(undo)], capture_output=True, text=True)
             self.assertEqual(rollback.returncode, 0, rollback.stderr + rollback.stdout)
             self.assertEqual(hashlib.sha256(pack.read_bytes()).digest(), hashlib.sha256(before).digest())
+
+    def test_graft_from_a_drafter_gguf(self):
+        with tempfile.TemporaryDirectory() as d:
+            td = pathlib.Path(d)
+            stored = write_drafter_gguf(td / "dspark.gguf", config())
+            pack = td / "model.basalt"
+            write_pack(pack)
+            r = subprocess.run([sys.executable, str(TOOL), "--gguf", str(td / "dspark.gguf"), "--into", str(pack),
+                                "--undo-dir", str(td / "undo")], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            m = ModelFile(str(pack))
+            meta = json.loads(m.read("meta"))
+            self.assertEqual(meta["gguf_kv"]["inkling2.dspark.target_layers"], [3, 7, 11, 15])
+            self.assertEqual(meta["gguf_kv"]["inkling2.dspark.block_count"], 1)
+            blob = m.read(G.SECTION)
+            for name, want in stored.items():
+                e = meta["tensors"][name]
+                self.assertEqual(blob[e["offset"]:e["offset"] + e["bytes"]], want, name)
+            self.assertEqual(meta["tensors"]["dspark.markov.w1.weight"]["shape"], [2, N_VOCAB])
 
     def test_refuses_a_second_drafter(self):
         with tempfile.TemporaryDirectory() as d:

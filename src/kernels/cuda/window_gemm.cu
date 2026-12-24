@@ -276,6 +276,7 @@ int f8_warps(const Call& c) {
 
 const Kernel& kernel_for(const Call& c, int nt) {
     const bool swiglu = c.epi == Epilogue::SwiGLU;
+    if (c.fmt == Format::Q8 && swiglu) return detail::q8_swiglu(nt);
     if (c.fmt != Format::Nvfp4 && swiglu) refuse("an FP8 or BF16 SwiGLU pair", c);
     if (c.fmt == Format::F8) return detail::f8(f8_warps(c), nt);
     if (c.fmt == Format::Bf16) return detail::bf16(nt);

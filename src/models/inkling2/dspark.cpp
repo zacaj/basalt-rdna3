@@ -55,7 +55,7 @@ void ws_need(const DsparkGeometry& d, size_t& partial, size_t& tickets) {
     partial = tickets = 0;
     const auto need = [&](int64_t K, std::initializer_list<int64_t> rows, wg::Epilogue epi) {
         wg::Call c;
-        c.fmt = wg::Format::Nvfp4;
+        c.fmt = kDsBlockFmt;
         c.K = K;
         c.epi = epi;
         c.n = 0;
@@ -215,9 +215,9 @@ model::Result dspark_plan(const Pack& pack, core::LoadPlan& reads, int file, int
     w->head_sc = w->dev(dspark_screen_bytes(kE, g.n_vocab), ok);
     w->fold_sc = w->dev(dspark_screen_bytes(kDsRank, g.n_vocab), ok);
     if (!ok) return fail("out of device memory");
-    basalt::log::info("basalt inkling2", "drafter: DSpark, %d layers reading target visits %d, %d, %d, %.2f GiB on the GPU (NVFP4 block products, Q8_0 context projections, the screen's copies), "
+    basalt::log::info("basalt inkling2", "drafter: DSpark, %d layers reading target visits %d, %d, %d, %.2f GiB on the GPU (%s block products, Q8_0 context projections, the screen's copies), "
                       "%.0f MB of token rows in host memory",
-                      d.n_layers, d.targets[0], d.targets[1], d.targets[2], (double) w->bytes() / (double) (1ull << 30),
+                      d.n_layers, d.targets[0], d.targets[1], d.targets[2], (double) w->bytes() / (double) (1ull << 30), kDsBlockQ8 ? "Q8_0" : "NVFP4",
                       (double) g.n_vocab * kDsRank * 2 / 1e6);
     out = std::move(w);
     return {};
@@ -287,6 +287,22 @@ model::Result DsparkWeights::finish(const void* head_q8, const uint16_t* emb, co
             basalt::prefill::q8::transpose_scales(vsc, kKV, kE, L.v_ctx_sc_t, s);
             const struct { void** w; uint64_t rows, K; } m[kFp4Mats] = {
                 {&L.wq, kQ, kE}, {&L.wk, kKV, kE}, {&L.wv, kKV, kE}, {&L.wo, kE, kQ}, {&L.gate, ff, kE}, {&L.up, ff, kE}, {&L.down, kE, ff}};
+            if constexpr (kDsBlockQ8) {   // planes in place (as k_ctx/v_ctx above), each matrix's scale 1
+                for (int i = 0; i < kFp4Mats; ++i) {
+                    const size_t q8_b = q8_bytes(m[i].rows, m[i].K);
+                    void* t = nullptr;
+                    if (cudaMalloc(&t, q8_b) != cudaSuccess) throw std::runtime_error("out of device memory planing the drafter");
+                    bk::wgemm::q8_planes(*m[i].w, (int64_t) m[i].rows, (int64_t) m[i].K, t, s);
+                    cudaMemcpyAsync(*m[i].w, t, q8_b, cudaMemcpyDeviceToDevice, s);
+                    const cudaError_t e = cudaStreamSynchronize(s);
+                    cudaFree(t);
+                    if (e != cudaSuccess) throw std::runtime_error("planing its products failed");
+                }
+                const float ones[kFp4Mats] = {1, 1, 1, 1, 1, 1, 1};
+                cudaMemcpyAsync(L.fp4_scale, ones, sizeof ones, cudaMemcpyHostToDevice, s);
+                if (cudaStreamSynchronize(s) != cudaSuccess) throw std::runtime_error("planing its products failed");
+                continue;
+            }
             for (int i = 0; i < kFp4Mats; ++i) {
                 void* old_w = *m[i].w;
                 const size_t fp4_b = bk::nvfp4p::bytes((int64_t) m[i].rows, (int64_t) m[i].K);

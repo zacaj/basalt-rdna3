@@ -1,6 +1,7 @@
 // src/models/inkling2/dspark_internal.hpp - constants and helpers the DSpark translation units share.
 #pragma once
 
+#include "basalt/kernels/window_gemm.hpp"
 #include "models/inkling2/dspark.hpp"
 
 #include <cstddef>
@@ -15,6 +16,16 @@ constexpr uint64_t kKvScaleBytes = (uint64_t) kKvHeads * (kHeadDim / 64) * 2;   
 constexpr int kFrRing = 32;                // positions whose Markov context the ring keeps
 constexpr int kSlice = 8;                  // rows of one commit step (MMVQ's widest)
 constexpr int kRingExtra = 64;             // a sliding-window layer's ring: its window, a block and a window's rows past it
+
+// The format of a layer's block products (q, k, v, o, gate, up, down) on the window gemm: NVFP4 planes rounded from
+// Q8_0, or, on AMD, which has no NVFP4 window gemm, the Q8_0 itself in planes (with unit matrix scales).
+#if defined(__HIP_PLATFORM_AMD__)
+constexpr bool kDsBlockQ8 = true;
+#else
+constexpr bool kDsBlockQ8 = false;
+#endif
+constexpr basalt::kernels::wgemm::Format kDsBlockFmt =
+    kDsBlockQ8 ? basalt::kernels::wgemm::Format::Q8 : basalt::kernels::wgemm::Format::Nvfp4;
 
 inline int64_t ring_cells(const DsparkGeometry& d) { return (int64_t) d.window + kRingExtra; }
 inline int64_t full_cells(int64_t context) { return context + kDsBlock; }
