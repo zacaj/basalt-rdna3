@@ -259,6 +259,24 @@ def source_paths(given) -> list[Path]:
     return S.expand_shards(paths[0]) if len(paths) == 1 else paths
 
 
+def add_ple(model, path, kv, arch) -> None:
+    """--ple-gguf: the per-layer embedding table from another GGUF of the same model (Agention's -noPLE files); its rows
+    must be the ones the model's n-gram hashes address."""
+    if arch.name != "qwen4exp":
+        raise S.ConvertError(f"--ple-gguf is for qwen4exp models (this is {arch.name})")
+    if not Path(path).is_file():
+        raise S.ConvertError(f"missing input: {path}")
+    model.add_tensor(path, "per_layer_token_embd.weight")
+    t = model.where["per_layer_token_embd.weight"][1]
+    sizes = kv.get("qwen4exp.ple.head_vocab_sizes") or []
+    dim = int(kv.get("qwen4exp.embedding_length_per_layer_input", 0) or 0)
+    rows = sum(int(v) for v in sizes)
+    shape = [int(d) for d in t.shape]
+    if len(shape) != 2 or shape[0] != dim or not rows <= shape[1] < rows + 512:   # llama.cpp pads the rows
+        raise S.ConvertError(f"{Path(path).name}: per_layer_token_embd.weight is {shape}, this model's n-gram heads "
+                             f"address [{dim}, {rows}]")
+
+
 def same_tokens(a, b) -> bool:
     """Two token lists of one vocabulary: equal, except that an unused id may be `[PADn]` in one (llama.cpp's name) and
     `<|reserved_token_n|>` in the other (tiktoken_tokenizer.py's, as in a pack built from the Qwen4 checkpoint)."""
@@ -335,6 +353,8 @@ def convert(a) -> None:
         model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset(),
                               size_of=lambda name, t: arch.own_section_bytes(name, t))
         arch.split_source(model, {k: v for g in model.files for k, v in g.metadata.items()})
+        if getattr(a, "ple_gguf", None):
+            add_ple(model, a.ple_gguf, {k: v for g in model.files for k, v in g.metadata.items()}, arch)
         kv, tensors = source_tensors(model, arch.own_sections)
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
         if not arch.side_sections:
@@ -651,6 +671,8 @@ def main():
     ap.add_argument("--external-path", choices=("abs", "relative"), default="relative",
                     help="with --thin: how the pack names the GGUF files: relative to the pack (default; they move "
                          "together) or absolute paths")
+    ap.add_argument("--ple-gguf", metavar="FILE", help="qwen4exp: take the per-layer embedding table from this GGUF of the same "
+                    "model (for --gguf files that leave it out, Agention's -noPLE)")
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
     ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")

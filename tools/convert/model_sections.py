@@ -172,6 +172,23 @@ class SourceModel:
                     raise ConvertError(f"{p.name}: duplicate tensor {t.name}")
                 self.where[t.name] = (g, t, p)
 
+    def add_tensor(self, path, name: str) -> None:
+        """Take the one tensor `name` from another GGUF (the PLE table of a model whose own file leaves it out)."""
+        p = pathlib.Path(path)
+        g = GGUFFile(p)
+        t = next((t for t in g.tensors if t.name == name), None)
+        if t is None:
+            raise ConvertError(f"{p.name}: no tensor {name}")
+        if name in self.where:
+            raise ConvertError(f"{name}: the model's own GGUF already holds it; drop --ple-gguf")
+        n = self.size_of(name, t)
+        if n is None or g.data_start + t.offset + n > p.stat().st_size:
+            raise ConvertError(f"{p.name}: unsupported or truncated tensor {name}")
+        self.where[name] = (g, t, p)
+        self.paths.append(p)
+        self.files.append(g)
+        self.sizes.append(p.stat().st_size)
+
     def bytes(self, name: str) -> np.ndarray:
         return self.bytes_len(name, self.size_of(name, self.where[name][1]))
 
