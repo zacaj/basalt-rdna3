@@ -6,24 +6,22 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Todos (higher priority first)
 
-- [ ] [correctness][mtp][swift] Swift greedy replies still depend on the drafting width (2026-12-24, after the fixes in DONE):
-  `serve`, temp 0, `spec 0` against `spec 4` differ on 4 of 4 short prompts (from character 100-950), also with `adapt-swaps 0`
-  and a 16K context; a repeat at the same spec is identical.  Qwen4-35B-A3B is now identical across spec 0/2/4/8, so it is
-  something Swift runs and Qwen4 does not (48 value heads, other expert quants, most experts off the card).  Next: the CLI with
-  `BASALT_ROW_HASH=1` at two `--spec` values (scripts `~/tmp/llama-ab/basalt-determinism/{rh,greedy}.sh`, `greedy.py`).
-- [ ] [correctness][mtp][qwen4] drafts depend on earlier requests (2026-12-24): the same prompt in one server session drafts at
-  74% or 69% accepted (`max-running 2`), so the draft layer reads state a previous request left.  The text no longer depends on
-  it (DONE), only the acceptance.
+- [ ] [correctness][mtp][qwen4] a reused slot still drafts very slightly differently (2026-12-24, after the fix in DONE):
+  text and accepted counts repeat, but after another prompt the first round's draft probability moves in the 4th decimal
+  (0.9427 / 0.9436) and, in one repeat, the learned threshold split mid-request (0.2994 / 0.3042).  So a slot's previous
+  request still leaves something a draft reads (suspects, not checked: the draft layer's cells in the slot's store, the
+  prompt-lookup drafter's index).  Repro: `~/tmp/llama-ab/basalt-swiftdet/drafts.py` against `serve` with prompt cache
+  and `adapt-swaps` off; log the drafts to a file (the engine's stderr does not reach the server log).
 - [ ] [dense][perf][qwen27] qwen35 dense speed, what is left after 2026-12-24 (see DONE; DFlash2: code ~74 tok/s, prose ~47):
   * prefill is now ~70% MMQ (`mul_mat_q<type,96>`, IQ4_XS 16.5 s of a 43 s profiled 26k prompt): the general MMQ tuning
     item below (`mul_mat_q`) applies (share measured before the 2026-12-24 MMQ pass, +4-6% served).
   * decode attention after a long prompt: `decode_wmma_kernel` is ~570 us a call at 26k cells (16 a token, ~9 ms),
     latency bound (~15 us a 32-cell chunk).  Prefetching the next chunk into registers made it slower (837 us); unexplored:
     more splits/less LDS a block for more blocks in flight.
-  * `gqa_prompt_wmma.cuh` has the same zero-P pattern as the decode kernel had (DONE), across chunk lengths: a cached and
-    an uncached read of one prompt may differ in the last bit.  Not checked.
-  * qwen4exp packs with Q4_K matrices still reach `native_mmvq`'s WMMA kernel from 3 columns (`layer_internal.hpp`), so
-    their greedy replies may move with the draft depth.  Not checked.
+  * `gqa_prompt_wmma.cuh` has the zero-P pattern the decode kernel had (DONE): a row gets P = 0 against the V of cells
+    past it, and which cells are loaded depends on the chunk length, so a cached and an uncached read of one prompt may
+    differ in the last bit (read in the code, not measured).  The fix would be the decode kernel's (VALU for partly seen
+    groups, skip unseen ones).
   * drafted prose is ~47 tok/s (accepted 0.47) against code 74 (0.70).
 - [ ] [dense][perf][inkling2] what is left after the 2026-12-24 pass (see DONE):
   * prefill (~2100 tok/s): `mul_mat_q` was ~45% of it before the 2026-12-24 MMQ pass (+1.5%; the general `mul_mat_q` item below), then the new

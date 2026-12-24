@@ -4,6 +4,21 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [correctness][mtp][swift] Swift greedy replies depended on the drafting width (2026-12-24, b44f990da).  One kernel
+  cause: `native_mmvq` takes a WMMA kernel for Q4_K from 3 columns, which sums in another order (GDN out projection,
+  shared expert, PLE keys); those now use `native_mmvq_width_free`.  With expert placement held fixed (temporary equal
+  cache slot counts, `--prefill-cpu-share 0 --adapt-swaps 0`) the CLI's row hashes and 300 tokens are identical at
+  `--spec 2/4/8`.  In normal serving Swift can still differ by width, and that is left as is: CPU and GPU experts round
+  differently, and which run where moves with the width (verify buffers change the cache's slot count, 9093 / 9071, the
+  prefill's borrowed slots, adaptive swaps).  Served speed, A/B/B/A on Swift IQ3_XXS: prose 74.0 / 74.8, code-25k
+  83.6 / 82.0, code 102.7 / 96.8 with acceptance 0.77 / 0.75 (at equal acceptance the same).  A Q4_K output head (none
+  of the packs here) would still use the WMMA kernel over a window.
+- [x] [correctness][mtp][qwen4] drafts depended on earlier requests (2026-12-24, c7565475a): `Session::reset()` had no
+  caller and the lone slot's draft threshold (`solo_cum_`) was never reset, so each request began with the last one's
+  learned threshold and second-tier countdown.  Both now start over, per slot, with a request's first read.  With prompt
+  cache and `adapt-swaps` off, four repeats of a prompt accept the same count (190 of 400, `draft_n` 297-301); the
+  reported 74% / 69% spread did not reproduce there before or after.  Default settings after: 68-70%.  A smaller
+  leftover is in TODO.
 - [x] [correctness][mtp][serve][qwen4] greedy replies depended on the draft width (2026-12-24).  Two causes, neither a compile
   flag: (1) an fp16 WMMA is 1 ulp off when a zero operand meets a nonzero one, so a 2-row INT8 `verify_attn` packet differed
   from the rows alone (the shorter row's P = 0 against the longer row's V): V is zeroed past each row's end, and
@@ -420,6 +435,8 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
     `gqa_window_parity` (old kernel: 32 of 85 rows differ).
   * GDN: the one-row path's state comes from the commit (`gdn_commit.cu`), a window's from the recurrence's registers, and
     clang fused their multiply-adds differently: `fp contract(off)` in `gdn_commit.cu` and `gdn_window.cu` (also qwen4exp's).
+    Speed on Qwen4-35B-A3B IQ3_XXS with and without the two pragmas (A/B/B/A): code 186 / 188, prose 124 / 123, code-25k
+    153 / 164 with acceptance 0.71 / 0.75 (the same at equal acceptance): no measurable cost.
   * Q4_K target matrices: `native_mmvq` takes a WMMA kernel from 3 columns, with another summation order: the dense engine
     calls `native_q4_k_mmvq` itself.
   Served speed, A/B/B/A medians of 4: code 73.5 = 73.5, prose 47.5 / 47.8, code-25k 48.0 / 47.3 (noise).
