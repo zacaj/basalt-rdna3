@@ -160,7 +160,7 @@ struct Attn {
     int stq_r0 = 0;                      ///< first row index inside stq_T (for attn_rows chunking)
     int stq_T = 0;                       ///< total rows T of the enclosing decode window
     int chunk_min = 16;                  ///< keys a split chunk holds at least (a multiple of 16): long for a prompt window's rows
-    bool flash = false;                  ///< [HIP] a prompt window: the native-WMMA flash kernel (F16 and I8 caches, one segment, no tree)
+    bool flash = false;                  ///< [HIP] the native-WMMA flash kernel (16 query heads a kv head, one segment, no tree)
     bool lo_q = true;                    ///< the scores take the queries as two fp16 terms (false: one, half the score products)
 };
 /// A tree window's kept path into place: in every layer's caches (`n` layers, k and v), the cell of position w0 + path[k]

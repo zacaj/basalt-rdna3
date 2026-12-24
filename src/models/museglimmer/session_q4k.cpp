@@ -78,7 +78,7 @@ void Session::body_q4k(int rows, int head, float* logits, bool tree) {
         // setup; 256 and up leave the SMs idle) and score on one fp16 term of the queries, as llama.cpp's f16 attention does
         a.flash = !getenv("BASALT_NO_FLASH");
         const bool is_prompt = rows > kRows;
-        if (is_prompt || (a.flash && !a.tree && (a.kv_type == KvType::F16 || a.kv_type == KvType::I8))) a.chunk_min = 128;
+        if (is_prompt || (a.flash && !a.tree)) a.chunk_min = 128;
         if (is_prompt) a.lo_q = false;
         attn_rows(a, qd, rows, st);
         widen_bf16(static_cast<const uint16_t*>(x.act), x.mlp, (int64_t) rows * qd, st);

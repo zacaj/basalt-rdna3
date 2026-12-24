@@ -35,9 +35,19 @@ void ck(cudaError_t e) {
 
 double fp16(float x) { return (double) __half2float(__float2half_rn(x)); }
 
+// the FP8 caches' values: E4M3's positive values by code, E2M1's magnitudes by code
+float e4m3(int b) { return (b >> 3) ? (8 + (b & 7)) / 8.f * std::ldexp(1.f, (b >> 3) - 7) : (b & 7) / 8.f * std::ldexp(1.f, -6); }
+int e4m3_nearest(float a) {
+    int best = 0;
+    for (int b = 1; b < 127; ++b)
+        if (std::fabs(e4m3(b) - a) < std::fabs(e4m3(best) - a)) best = b;
+    return best;
+}
+constexpr float kE2m1[8] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+
 // One layer: `rows` positions from pos0 over keys [max(0, p - window + 1), p] (window 0: [0, p]), a cache of `cap` cells.
 void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, double q_std,
-         mg::KvType type = mg::KvType::F16, bool decode = false) {
+         mg::KvType type = mg::KvType::F16, bool decode = false, bool flash = false) {
     constexpr int H = 32, KV = 2, HD = mg::kHeadDim, G = H / KV;
     const int64_t keys = pos0 + rows;
     std::mt19937 rng(1234 + window);
@@ -57,7 +67,26 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
             auto* cell = cache.data() + (p % cap) * stride;
             for (int i = 0; i < KV * HD; ++i) {
                 float& value = x[(size_t) (p * KV * HD + i)];
-                if (type == mg::KvType::F16) {
+                if (type == mg::KvType::F8) {
+                    const int code = e4m3_nearest(std::fabs(value)) | (value < 0 ? 0x80 : 0);
+                    cell[i] = (uint8_t) code;
+                    value = (value < 0 ? -1.f : 1.f) * e4m3(code & 127);
+                } else if (type == mg::KvType::N4) {   // [n_kv][HD / 2] codes, then [n_kv][HD / 16] group scales
+                    const int group = i / mg::kKvGroup4;
+                    uint8_t& sc = cell[KV * HD / 2 + group];
+                    if (i % mg::kKvGroup4 == 0) {
+                        float amax = 0;
+                        for (int e = 0; e < mg::kKvGroup4; ++e) amax = std::max(amax, std::fabs(x[(size_t) (p * KV * HD + i + e)]));
+                        sc = (uint8_t) std::max(1, e4m3_nearest(amax / 6));
+                    }
+                    const float v = std::fabs(value) / e4m3(sc);
+                    int m = 0;
+                    for (int c = 1; c < 8; ++c)
+                        if (std::fabs(kE2m1[c] - v) < std::fabs(kE2m1[m] - v)) m = c;
+                    const int code = m | (value < 0 ? 8 : 0);
+                    cell[i / 2] = (uint8_t) (i & 1 ? cell[i / 2] | (code << 4) : code);
+                    value = (value < 0 ? -1.f : 1.f) * kE2m1[m] * e4m3(sc);
+                } else if (type == mg::KvType::F16) {
                     const __half v = __float2half_rn(value);
                     std::memcpy(cell + i * 2, &v, 2);
                 } else {
@@ -110,6 +139,7 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
         d.q = a.q, d.pos = dp, d.gate = a.gate, d.ld_gate = a.ld_gate, d.sh = a.sh;
         d.kv.c[0] = a.kv, d.kv_type = type, d.max_keys = keys;
         d.scratch = scratch, d.act = dout;
+        d.flash = flash, d.chunk_min = flash ? 128 : d.chunk_min;
         mg::attn_decode(d, n, nullptr);
         std::vector<uint16_t> bits(count);
         ck(cudaMemcpy(bits.data(), dout, count * sizeof(uint16_t), cudaMemcpyDeviceToHost));
@@ -225,6 +255,20 @@ int main() {
     run("int8 decode, one and two tiles in the same group", 0, 1088, 1017, 63, 0.25, mg::KvType::I8, true);
     run("int8 decode, across 4096 keys", 0, 4160, 4089, 16, 0.25, mg::KvType::I8, true);
     run("int8 decode, unequal strides across ring wrap", 2048, 4128, 4120, 16, 0.25, mg::KvType::I8, true);
+#if defined(__HIP_PLATFORM_AMD__)
+    // the native-WMMA flash kernel (Attn::flash), every cache format
+    const mg::KvType kinds[] = {mg::KvType::F16, mg::KvType::I8, mg::KvType::F8, mg::KvType::N4};
+    const char* names[] = {"fp16", "int8", "fp8", "nvfp4"};
+    for (int k = 0; k < 4; ++k) {
+        char name[96];
+        std::snprintf(name, sizeof name, "flash %s, one and two tiles in the same group", names[k]);
+        run(name, 0, 1088, 1017, 63, 0.25, kinds[k], true, true);
+        std::snprintf(name, sizeof name, "flash %s, across 4096 keys", names[k]);
+        run(name, 0, 4160, 4089, 16, 0.25, kinds[k], true, true);
+        std::snprintf(name, sizeof name, "flash %s, unequal strides across ring wrap", names[k]);
+        run(name, 2048, 4128, 4120, 16, 0.25, kinds[k], true, true);
+    }
+#endif
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

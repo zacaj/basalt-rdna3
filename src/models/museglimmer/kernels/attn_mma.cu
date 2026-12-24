@@ -485,7 +485,7 @@ void launch(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
 // and the probabilities, exchanged the same way, are already the B operand of O^T[d][head] = V^T . P^T (A = V^T rows, the
 // keys in the order even then odd on both). The chunk's unnormalized output, max and sum go to the decode attention's
 // scratch, so attn_merge_kernel finishes it. Scores take the queries as one fp16 term (the decode split's lo term is left
-// out); K, V and the probabilities are fp16 as in attn_mma_kernel, the sums fp32. F16 and I8 caches.
+// out); K, V and the probabilities are fp16 as in attn_mma_kernel, the sums fp32. Every cache format is staged as fp16.
 typedef _Float16 FlV16 __attribute__((ext_vector_type(16)));
 typedef float FlV8 __attribute__((ext_vector_type(8)));
 constexpr int kFlRows = 4, kFlKeys = 32, kFlKLd = HD + 8, kFlVLd = 24;
@@ -559,6 +559,24 @@ __global__ void __launch_bounds__(kFlRows * 32) attn_flash_kernel(MmaArgs a, int
                     const uint4* src = reinterpret_cast<const uint4*>(base + kv_elem(cs, cell, sh.n_kv, h, HD, 2) * 2 + 32 * c);
                     uint4 w[2] = {src[0], src[1]};
                     const __half* hh = reinterpret_cast<const __half*>(w);
+#pragma unroll
+                    for (int e = 0; e < 16; ++e) dst[e] = ok ? __half2float(hh[e]) : 0.f;
+                } else if constexpr (KF == (int) KvType::N4) {   // 8 code bytes of the 16 values, their group's E4M3 scale
+                    constexpr int kRowB = HD / 2;
+                    const uint2 w = *reinterpret_cast<const uint2*>(base + kv_elem(cs, cell, sh.n_kv, h, kRowB, 1) + 8 * c);
+                    const uint32_t sc = base[kv_elem(cs, cell, sh.n_kv, 0, kRowB, 1) + (int64_t) sh.n_kv * kRowB + h * (HD / kKvGroup4) + c];
+                    const uint4 d[2] = {kv4_decode8(w.x, sc), kv4_decode8(w.y, sc)};
+                    const __half* hh = reinterpret_cast<const __half*>(d);
+#pragma unroll
+                    for (int e = 0; e < 16; ++e) dst[e] = ok ? __half2float(hh[e]) : 0.f;
+                } else if constexpr (KF == (int) KvType::F8) {
+                    const uint4 w = *reinterpret_cast<const uint4*>(base + kv_elem(cs, cell, sh.n_kv, h, HD, 1) + 16 * c);
+                    const unsigned* u = reinterpret_cast<const unsigned*>(&w);
+                    __half2 d[8];
+#pragma unroll
+                    for (int e = 0; e < 8; ++e)
+                        d[e] = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (u[e >> 1] >> (16 * (e & 1))), __NV_E4M3));
+                    const __half* hh = reinterpret_cast<const __half*>(d);
 #pragma unroll
                     for (int e = 0; e < 16; ++e) dst[e] = ok ? __half2float(hh[e]) : 0.f;
                 } else {
@@ -663,10 +681,11 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     const int64_t keys = d.sh.window > 0 && d.max_keys > d.sh.window ? d.sh.window : d.max_keys;
     // a window's rows share their tiles: kDecRows rows of one segment a block (a tree's rows each read their own keys)
 #if defined(__HIP_PLATFORM_AMD__)
-    if (d.flash && !d.tree && d.kv.at.n == 0 && d.sh.n_head == 16 * d.sh.n_kv &&
-        (d.kv_type == KvType::F16 || d.kv_type == KvType::I8)) {
+    if (d.flash && !d.tree && d.kv.at.n == 0 && d.sh.n_head == 16 * d.sh.n_kv) {
         const dim3 fgrid((unsigned) chunk_bound(keys, d.chunk_min), (unsigned) ((rows + kFlRows - 1) / kFlRows * d.sh.n_kv));
-        if (d.kv_type == KvType::I8) launch_flash<(int) KvType::I8>(a, rows, fgrid, st);
+        if (d.kv_type == KvType::N4) launch_flash<(int) KvType::N4>(a, rows, fgrid, st);
+        else if (d.kv_type == KvType::F8) launch_flash<(int) KvType::F8>(a, rows, fgrid, st);
+        else if (d.kv_type == KvType::I8) launch_flash<(int) KvType::I8>(a, rows, fgrid, st);
         else launch_flash<(int) KvType::F16>(a, rows, fgrid, st);
         check("attn_flash");
         return;
