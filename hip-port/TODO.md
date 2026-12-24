@@ -14,9 +14,9 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [correctness][mtp][qwen4] drafts depend on earlier requests (2026-12-24): the same prompt in one server session drafts at
   74% or 69% accepted (`max-running 2`), so the draft layer reads state a previous request left.  The text no longer depends on
   it (DONE), only the acceptance.
-- [ ] [dense][perf][qwen27] qwen35 dense speed, what is left after 2026-12-24 (see DONE: ~30 tok/s decode, ~660 pe):
+- [ ] [dense][perf][qwen27] qwen35 dense speed, what is left after 2026-12-24 (see DONE: ~30 tok/s decode, ~680 pe):
   * prefill is now ~70% MMQ (`mul_mat_q<type,96>`, IQ4_XS 16.5 s of a 43 s profiled 26k prompt): the general MMQ tuning
-    item below (`mul_mat_q`) applies.
+    item below (`mul_mat_q`) applies (share measured before the 2026-12-24 MMQ pass, +4-6% served).
   * decode attention after a long prompt: `decode_wmma_kernel` is ~570 us a call at 26k cells (16 a token, ~9 ms),
     latency bound (~15 us a 32-cell chunk).  Prefetching the next chunk into registers made it slower (837 us); unexplored:
     more splits/less LDS a block for more blocks in flight.
@@ -30,7 +30,7 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   * drafted prose is ~40 tok/s (accepted 0.43) against code 65 (0.72); the drafter pass itself was ~22 ms a window in one
     CLI run, unprofiled.
 - [ ] [dense][perf][inkling2] what is left after the 2026-12-24 pass (see DONE):
-  * prefill (~2100 tok/s): `mul_mat_q` is now ~45% of it (the general `mul_mat_q` tuning item below), then the new
+  * prefill (~2100 tok/s): `mul_mat_q` was ~45% of it before the 2026-12-24 MMQ pass (+1.5%; the general `mul_mat_q` item below), then the new
     attention ~16%, the Q8 GEMM ~11%, `ctrl_down_prompt_kernel` ~5%.
   * decode: `native_q8p_chain_gemv` (the Q8_0 projections) is the largest kernel, ~3.8 ms/token; 16-byte loads a lane in
     the same chain order gave no speed (bit-identical, reverted), so it is not the load pattern.  Then the expert kernels
@@ -68,7 +68,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   hc_read 94 x 2.0 ms = 0.18 s (a3b: 156 x 0.7 = 0.11).  The a3b path got tuned; the flash path has not.
 - [ ] [perf][prefill][swift] `gdn_chunk_kernel_wmma<__hip_bfloat16, 48>`: 36 x 23.2 ms = 0.83 s vs Q4's `<bf16, 32>` 60 x 6.3 ms (per chunk per GDN layer
   23 ms vs 6.3 ms = 3.7x for 1.5x the value heads).  The HV=48 instantiation is the slow one (decode has the same 48-heads note).
-- [ ] [perf][prefill][swift] MMQ on Swift's mixed i-quants (types 42/21/22/20/17/16/18): ~2.6 s total across 3035 calls, avg 0.7-1.3 ms (Q4's formats ~1.0 s).
 - [ ] [perf][prefill][swift] expert streaming: FN streams 19756 of 24447 expert activations (81%; 25.68 GiB of experts the 13.5 GiB cache does not hold,
   "RAM budget 54.32 GiB holds" them) vs Q4 4949/16305 with 0.00 GiB outside the cache.  Engine-side host time was 89.9 ms and the
   merged kernel busy is 14.3 s of the 15.2 s prefill, so DMA streaming is mostly overlapped - but this profile did not trace
@@ -130,12 +129,11 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [feat][mistral5][mxfp8] check https://github.com/android-imdad/Carnelian/releases/tag/v2026.12.6, see if any of their mistral optimizations are useful to adapt to basalt
 - [ ] [correctness][mistral5] `mistral5_kernels_parity` passes on HIP after the Dec 20 rebase, but three NVIDIA-frozen hash checks are skipped there: the second `stream_step` read (`a1`) and its q8_1 codes (a0 and the stream write match after explicit `__fmaf_rn` in `step`/`step_rows` and the `t`/`ss` chains), and the taps==4 hashes of `gdp_conv`/`gdp_prep` (`conv_prompt_parity.hpp`). Their FP64 and GPU-vs-GPU checks hold; find the contraction/expf pattern that reproduces them. `gdp_scan_prompt` now bit-matches all frozen hashes (explicit fma chains), and `q8_1_put` uses `x * rcp(d)` like the fast-math `native_quantize_q8_1`. The two-GPU tensor-parallel (`tp_sync.cuh`, `tp_allreduce`, `tp_head`) and Mistral 5 peer-exchange code compiles on HIP now (atomics at system/agent scope, `wall_clock64` timers) but is untested: this machine has one card. `NVFP4` window GEMM, `fp4_dense` TMA kernels and the `__grid_constant__` tensor-map kernels stay unported (stubs / empty qualifier).  Compile flags do not reproduce the three (2026-12-24): `-ffp-contract=off` on `ops/streams/gdp_scan_tc` fails 8 checks; `=on` keeps `stream_step`, `latent_combine` and `gdp_commit` passing but the taps==4 hashes still differ and `gdp_gate_norm` / `gdp_scan_prompt` break.
 - [ ] [feat][fmt][qwen4] IQ3_XXS's own tail is also formats-off (down IQ3_S/21 is not in DM_D_FMTS) but silent: every expert is resident there, so it does not matter.
-- [ ] [perf][prefill][qwen4] `mul_mat_q` (src/prefill/mmq) - ~440 ms, ~43% of prefill GPU; tuning so far: J=112 now runs two x-tiles a warp (-16..20% on that
-  tile, bit-identical; J=80 measured slower with it).  Findings: the products, not the weight-tile loads, are ~2/3 of a call (ablation
-  with `BASALT_MMQ_ABLATE` 1/2 in mmq.cuh - the call mix changes with routing, so compare per-(type, J) averages); only ~19% of the
-  int8 WMMA peak.  Each 16x16 tile pays ~28 VALU (cvt, scale, fma) + 4 dB LDS reads per 2 WMMAs, one block a CU (LDS 53 KiB of 64) with
-  barriers between load and compute, so nothing overlaps.  Ideas: halve tile_x per sync (32 KiB blocks -> 2 a CU), prefetch the next
-  weight tile into registers during the products, fold dA*dB once per j-tile instead of per element, I=64 tiles.
+- [ ] [perf][prefill] `mul_mat_q` (src/prefill/mmq), what is left after 2026-12-24 (see DONE).  Dense 5120x2816x4096 is ~50 TOPS
+  against ~92 raw int8 WMMA and ~78 with a scale epilogue; weight-tile loads are ~0.4-0.5 ms of ~2.5.  The inner loop is 12
+  WMMAs against ~48 cvt + ~50 mul/fma (the D4 scales, one per 32 values), so what remains is mostly the epilogue and the
+  load/compute barriers.  MoE launches of a few tiles spend as long in the stream-k fixup as in the products (unexplored).
+  Tools: `~/tmp/llama-ab/basalt-mmq/` (`mmqbench.cpp TYPE W K T [EXPERTS] [REPS] [--hash]`, `mk.sh`, `sweep.sh`, `ab.sh`).
 - [ ] [correctness][qwen4] bit-level compare against CUDA is not possible (different kernels); per-layer residual dumps would localize sub-noise bugs.
 - [ ] [correctness][hygiene] ~~4 bf16 products still go to hipBLASLt (K or pointer alignment misses `gemm16_fits`).~~  Does not reproduce on the CLI
   FN w16671 path (2026-12-17): 1502 GT trace calls == 1502 gemm16 launches, zero blas-ish kernels in the profile.  If it is

@@ -369,6 +369,22 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Prefill
 
+- [x] MMQ (`mul_mat_q`, src/prefill/mmq) on gfx11, 2026-12-24 (commits 22b646a83, 8c3bdf118; also covers the "MMQ on Swift's
+  mixed i-quants" item).  All bit-identical to the old kernels (`mmqbench --hash` on types 6/7/8/10/11/12/13/14/16/17/18/20/21/22/23/
+  39/40/42; 5 MMQ ctests; greedy replies identical on qwen4 IQ3, qwen35 and inkling2).
+  * Q2_K had no WMMA kernel and ran the emulated m16n8 path: `vec_dot_q2_K_q8_1_wmma_gfx11`, 44.4 -> 4.6 ms on a
+    5120x2816x4096 product (16-expert MoE 5.8 -> 0.5 ms).  J is capped at 64 for Q2_K (80 and up spill).
+  * a J that is not a multiple of 16 also took the emulated path (2-4x slower): the J pick skips it now.  Launches of 20-40
+    tokens and small MoE launches of every type are 1.6-4x faster.
+  * one `ds_load_b128` per WMMA operand instead of `2addr` pairs: 4-13% on dense products.
+  * served `code-25k` prefill, cold, alternating against the previous binary: qwen35 27B IQ4_XS 660/641 -> 686/679 tok/s
+    (+4-6%), inkling2 2119-2133 -> 2159 (+1.5%),
+    qwen4 IQ3_XXS 3874-3887 -> 3900-3907 (+0.7%).
+  * Rejected: llama.cpp's RDNA3 shape (128 threads, I=64; slower except NVFP4 MoE), a vector copy of the activation tile
+    into LDS (dense slower), folding Q2_K's minima pass into the main loop (slower).  llama.cpp's Q2_K loader requantizes to
+    Q8_0 (approximate), so it was not taken.  Strata's own int8
+    expert kernels are dp4a ones for RDNA2 (`i8_expert_rule.hpp`), nothing to borrow for gfx11.
+
 - [x] `union_attn_kernel_wmma` (qsa_prompt_union_tile.cuh, int8 pool, GATE/BF variants): 127 -> 37 ms (3172 -> 918 us a call), prefill
   ~1885 tok/s, GPU 927 ms.  Native 16x16x16 F16 WMMA: QK^T with the decoded K tile as A and the resident queries as B, PV with V
   decoded transposed; 32-key stages (queries stay in LDS).  `BASALT_UNION_EMU=1` selects the old kernel.  Not bit-identical (softmax
