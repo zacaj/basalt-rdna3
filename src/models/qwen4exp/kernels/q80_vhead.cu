@@ -99,8 +99,10 @@ __device__ __forceinline__ float sum_scatter(float (&v)[M], int lane) {
 // ---- the layout
 
 // One block of NB threads per row: the row is read whole, then written back in the other layout.
+// The threads overwrite each other's source bytes, so w is not __restrict__: with it, clang moves the code loads past
+// __syncthreads (AMD gfx1100), and a few rows in every thousand came out wrong.
 template <int NB>
-__global__ void __launch_bounds__(NB) q80p_pack_kernel(uint8_t* __restrict__ w) {
+__global__ void __launch_bounds__(NB) q80p_pack_kernel(uint8_t* w) {
     uint8_t* row = w + (size_t) blockIdx.x * q80p::row_bytes(NB);
     const int b = threadIdx.x;
     const Q80Block* src = reinterpret_cast<const Q80Block*>(row) + b;
@@ -139,7 +141,7 @@ __global__ void __launch_bounds__(NB) q80p_pack_kernel(uint8_t* __restrict__ w) 
 }
 
 template <int NB>
-__global__ void __launch_bounds__(NB) q80p_unpack_kernel(uint8_t* __restrict__ w) {
+__global__ void __launch_bounds__(NB) q80p_unpack_kernel(uint8_t* w) {   // no __restrict__: as q80p_pack_kernel
     uint8_t* row = w + (size_t) blockIdx.x * q80p::row_bytes(NB);
     const int b = threadIdx.x;
     int8_t q[32];

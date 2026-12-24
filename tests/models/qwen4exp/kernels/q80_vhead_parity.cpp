@@ -305,12 +305,17 @@ int main(int argc, char** argv) {
     {
         void* rt = nullptr;
         ck(cudaMalloc(&rt, hw.size()), "rt");
-        ck(cudaMemcpyAsync(rt, wp, hw.size(), cudaMemcpyDeviceToDevice, s), "rt copy");
-        k::q80p_unpack(rt, kNin, rows, s);
         std::vector<uint8_t> back(hw.size());
-        ck(cudaMemcpyAsync(back.data(), rt, back.size(), cudaMemcpyDeviceToHost, s), "rt down");
-        ck(cudaStreamSynchronize(s), "rt sync");
-        const bool ok = back == hw;
+        bool ok = true;
+        // the pack rewrites each row in place, so a mis-ordered read is a race: one round trip can pass by luck
+        for (int it = 0; it < 16 && ok; ++it) {
+            ck(cudaMemcpyAsync(rt, hw.data(), hw.size(), cudaMemcpyHostToDevice, s), "rt up");
+            k::q80p_pack(rt, kNin, rows, s);
+            k::q80p_unpack(rt, kNin, rows, s);
+            ck(cudaMemcpyAsync(back.data(), rt, back.size(), cudaMemcpyDeviceToHost, s), "rt down");
+            ck(cudaStreamSynchronize(s), "rt sync");
+            ok = back == hw;
+        }
         std::printf("planes: pack + unpack %s\n", ok ? "bitwise the Q8_0 rows" : "DIFFERS");
         if (!ok) fail = 1;
         cudaFree(rt);

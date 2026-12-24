@@ -389,7 +389,7 @@ void launch_cols(const uint8_t* w, const float* sw, Act x, float* y, int n_rows,
 }
 
 // one block of NT threads per WPB rows, a warp a row: the row read whole, then written back as planes
-__global__ void __launch_bounds__(NT) i8p_pack_kernel(uint8_t* __restrict__ w, int64_t n) {
+__global__ void __launch_bounds__(NT) i8p_pack_kernel(uint8_t* w, int64_t n) {   // in place: no __restrict__ (q80p_pack)
     const int lane = threadIdx.x & 31;
     const int64_t r = (int64_t) blockIdx.x * WPB + (threadIdx.x >> 5);
     if (r >= n) return;
