@@ -23,10 +23,19 @@ namespace {
 // inputs' stages 2 to 16; the inputs' stages 32 and 64 with the outputs' stages 1 to 4; the outputs' stages 8 to 32
 // with 64, whose pairing of rows r and r + 64, the scales and fp16(suh * svh * value / 128) finish in registers.
 #if defined(__HIP_PLATFORM_AMD__)
-constexpr int kDqRow = kHad;   // RDNA3's 64 KiB of LDS a block holds exactly 128 x 128 floats: no padding column (bank conflicts, but it launches)
+constexpr int kDqRow = kHad;   // RDNA3's 64 KiB of LDS a block holds exactly 128 x 128 floats: no padding column
 #else
 constexpr int kDqRow = kHad + 1;
 #endif
+// The index of value c of the tile's row r.  Rows kDqRow = 128 floats apart all start in the same bank, so HIP skews
+// them: row r's values are rotated by 9 r, and lanes on neighbouring rows fall in different banks again.
+__device__ __forceinline__ int dq_at(int r, int c) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return r * kDqRow + ((c + 9 * r) & (kDqRow - 1));
+#else
+    return r * kDqRow + c;
+#endif
+}
 constexpr int kDqHalf = kHad / 2;   // outputs a half
 constexpr int kDqT = 512;           // threads a block
 constexpr size_t kDqSmem = (size_t) kHad * kDqRow * sizeof(float);   // the tile's rows
@@ -82,7 +91,7 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
             const uint32_t* tp = w + band_words<K2, N>(8 * nb + n8, kt_n) + (size_t) (8 * kb + kt) * tile_stride<K2, N>();
             uint32_t st[8];
             states8<K2, N>(tp, lane, st);
-            float* o = sm + (16 * n8 + (lane >> 2)) * kDqRow + 16 * kt + r0;
+            const int or_ = 16 * n8 + (lane >> 2), oc = 16 * kt + r0;
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 float a, c;
@@ -95,9 +104,9 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
                     a = mul1(st[2 * i]);
                     c = mul1(st[2 * i + 1]);
                 }
-                float* e = o + (i >> 1) * 8 * kDqRow + (i & 1) * 8;
-                e[0] = a + c;
-                e[1] = a - c;
+                const int r = or_ + (i >> 1) * 8, col = oc + (i & 1) * 8;
+                sm[dq_at(r, col)] = a + c;
+                sm[dq_at(r, col + 1)] = a - c;
             }
         }
     }
@@ -107,27 +116,27 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
         for (int u = 0; u < 2; ++u) {
             const int idx = t + kDqT * u;
             const int g = idx >> 7;
-            float* e = sm + (idx & 127) * kDqRow + (g & 1) + ((g >> 1) << 5);
+            const int r = idx & 127, col = (g & 1) + ((g >> 1) << 5);
             float v[16];
 #pragma unroll
-            for (int m = 0; m < 16; ++m) v[m] = e[2 * m];
+            for (int m = 0; m < 16; ++m) v[m] = sm[dq_at(r, col + 2 * m)];
             dq_bfly<16>(v);
 #pragma unroll
-            for (int m = 0; m < 16; ++m) e[2 * m] = v[m];
+            for (int m = 0; m < 16; ++m) sm[dq_at(r, col + 2 * m)] = v[m];
         }
     }
     __syncthreads();
     {   // 8 outputs x 4 inputs 32 apart: the inputs' stages 32 and 64, then the outputs' stages 1 to 4
-        float* e = sm + (t >> 5) * 8 * kDqRow + (t & 31);
+        const int r0 = (t >> 5) * 8, c0 = t & 31;
         float v[32];   // [input][output]
 #pragma unroll
-        for (int m = 0; m < 32; ++m) v[m] = e[(m & 7) * kDqRow + (m >> 3) * 32];
+        for (int m = 0; m < 32; ++m) v[m] = sm[dq_at(r0 + (m & 7), c0 + (m >> 3) * 32)];
 #pragma unroll
         for (int r = 0; r < 8; ++r) dq_bfly<4>(v + r, 8);
 #pragma unroll
         for (int c = 0; c < 4; ++c) dq_bfly<8>(v + 8 * c);
 #pragma unroll
-        for (int m = 0; m < 32; ++m) e[(m & 7) * kDqRow + (m >> 3) * 32] = v[m];
+        for (int m = 0; m < 32; ++m) sm[dq_at(r0 + (m & 7), c0 + (m >> 3) * 32)] = v[m];
     }
     __syncthreads();
 #pragma unroll
@@ -137,8 +146,8 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
         float v[16];
 #pragma unroll
         for (int m = 0; m < 8; ++m) {
-            v[m] = sm[(8 * m + j) * kDqRow + k];
-            v[8 + m] = sm[(kDqHalf + 8 * m + j) * kDqRow + k];
+            v[m] = sm[dq_at(8 * m + j, k)];
+            v[8 + m] = sm[dq_at(kDqHalf + 8 * m + j, k)];
         }
         dq_bfly<8>(v);
         dq_bfly<8>(v + 8);
