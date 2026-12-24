@@ -8,6 +8,7 @@
 // window and the ring for the positions before the window, and each row writes its own ring slot: a window of at most
 // kDecodeRows rows touches distinct slots, and none of the kConv - 1 its rows read before it (kDecodeRows + kConv - 1 <=
 // kConvRing).
+#include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
@@ -232,8 +233,8 @@ __device__ __forceinline__ void kv_read_ahead(const MixNorm& a) {
         if (pj >= 0) {
             const int w = which == 2 ? kWidth : kKvHeads * kHeadDim;
             const float* ring = which == 0 ? a.ring_k : which == 1 ? a.ring_v : a.ring_a;
-            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(ring + (size_t) (pj % kConvRing) * w), "r"((unsigned) (w * 4))
-                         : "memory");
+            BASALT_PTX_HINT(asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(ring + (size_t) (pj % kConvRing) * w), "r"((unsigned) (w * 4))
+                                         : "memory"));
         }
     }
     const int lo = a.kv_window > 0 ? max(0, p0 - a.kv_window + 1) : 0;
@@ -249,7 +250,7 @@ __device__ __forceinline__ void kv_read_ahead(const MixNorm& a) {
         const uint64_t start = i < n1 ? (uint64_t) c0 * a.kv_cell + i * kPiece : (i - n1) * kPiece;
         const uint64_t end = i < n1 ? (uint64_t) c0 * a.kv_cell + b1 : b2;
         const uint64_t take = min(kPiece, end - start);
-        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(base + start), "r"((unsigned) take) : "memory");
+        BASALT_PTX_HINT(asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(base + start), "r"((unsigned) take) : "memory"));
     }
 }
 
@@ -633,9 +634,8 @@ __global__ void __launch_bounds__(256) ctrl_up_kernel(CtrlArgs a, int rows_all) 
         vg += __shfl_xor_sync(0xffffffffu, vg, 4);
         vf += __shfl_xor_sync(0xffffffffu, vf, 4);
         if (part == 0 && row < kWidth) {
-            float g, f;
-            asm("tanh.approx.f32 %0, %1;" : "=f"(g) : "f"(vg));
-            asm("tanh.approx.f32 %0, %1;" : "=f"(f) : "f"(vf));
+            const float g = basalt::kernels::tanh_approx(vg);
+            const float f = basalt::kernels::tanh_approx(vf);
             const size_t idx = (size_t) (r0 + t) * kWidth + row;
             yb[((size_t) s * kBatchRows + r0 + t) * kWidth + row] = (1.f - f) * a.dest[s][idx] + g * a.msg[s][idx];
         }
@@ -697,9 +697,8 @@ __global__ void __launch_bounds__(256) ctrl_up_rows_kernel(CtrlArgs a, int rows_
         if (t >= rows) break;
         const float vg = ((pg[tt][0] + pg[tt][1]) + (pg[tt][2] + pg[tt][3])) + ((pg[tt][4] + pg[tt][5]) + (pg[tt][6] + pg[tt][7]));
         const float vf = ((pf[tt][0] + pf[tt][1]) + (pf[tt][2] + pf[tt][3])) + ((pf[tt][4] + pf[tt][5]) + (pf[tt][6] + pf[tt][7]));
-        float g, f;
-        asm("tanh.approx.f32 %0, %1;" : "=f"(g) : "f"(vg));
-        asm("tanh.approx.f32 %0, %1;" : "=f"(f) : "f"(vf));
+        const float g = basalt::kernels::tanh_approx(vg);
+        const float f = basalt::kernels::tanh_approx(vf);
         const size_t idx = (size_t) (r0 + t) * kWidth + row;
         yb[((size_t) s * kBatchRows + r0 + t) * kWidth + row] = (1.f - f) * a.dest[s][idx] + g * a.msg[s][idx];
     }
@@ -859,7 +858,11 @@ void controllers(const CtrlArgs& a, int streams, int rows, void* stream) {
     // 3-4 rows read their inputs once for 4 outputs (they are 8 rows x 18 KB), 5+ rows once for 2 (twice the blocks, half
     // the dots and sums on each one's chain), a lone row keeps rank blocks
     if (rows > kDecodeRows) {   // a batch window
+#if defined(__HIP_PLATFORM_AMD__)
+        constexpr int O = 4, RM = kDecodeRows;   // gfx11's 64 KiB takes 4 outputs' 36 KB of weights, not 8's 72
+#else
         constexpr int O = 8, RM = kDecodeRows;   // 8 outputs' weights are 72 KB of shared memory
+#endif
         auto* k = ctrl_down_wide_kernel<O, RM>;
         const size_t sm = (size_t) O * kWidth * 4;
         static thread_local int set_dev = -1;

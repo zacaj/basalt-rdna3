@@ -9,6 +9,8 @@
 // tensor cores with fp32 accumulation, and the sink joins the denominator at the end. A key at or after the chunk's first
 // position comes from the chunk's own buffer (a full layer's cache, a sliding-window layer's stage), an earlier one from
 // the cache (a window ring or the full cache).
+#include "basalt/kernels/ptx_compat.cuh"
+namespace bk_ptx = basalt::kernels;
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/models/inkling2/prompt_kernels.hpp"
 #include "attn_mma.cuh"
@@ -24,7 +26,15 @@
 namespace basalt::models::inkling2 {
 namespace {
 
+#if defined(__HIP_PLATFORM_AMD__)
+// gfx11's 64 KiB of shared memory: half the positions a block (the exchanged bias is 3.5 KiB a warp) and no far path
+// (its copies are synchronous here, so it had nothing to overlap), which leaves the near path's 63-65 KiB.
+constexpr int kPos = 32;                  // positions a block
+constexpr bool kFarPath = false;
+#else
 constexpr int kPos = 64;                  // positions a block
+constexpr bool kFarPath = true;
+#endif
 constexpr int kWarpsPerHead = kPos / 16;  // 16 positions a warp
 constexpr int kWarps = 3 * kWarpsPerHead;
 constexpr int kThreads = kWarps * 32;
@@ -54,11 +64,12 @@ struct RawKvTile {
 // Keep K/V ping-pong tiles separate from the relative-bias exchange so every tile (including sliding-window and near
 // tiles within kExtent) overlaps its cp.async transfer with tensor-core compute.
 constexpr int kFarStages = 4;
+constexpr int kFarSlots = kFarPath ? kFarStages : 1;   // the far path's shared-memory tiles
 template <KvKind K>
 union Smem {
     struct {
-        RawKvTile<K> raw[kFarStages];
-        KvTile kt[2];
+        RawKvTile<K> raw[kFarSlots];
+        KvTile kt[kFarPath ? 2 : 1];
     } far_q;
     struct {
         RawKvTile<K> raw[2];
@@ -70,7 +81,7 @@ union Smem {
 
 template <>
 union Smem<KvKind::F16> {
-    KvTile tf[kFarStages];
+    KvTile tf[kFarSlots];
     struct {
         KvTile t0;
         KvTile t1;
@@ -91,7 +102,7 @@ using attn_mma::mma16816;
 using attn_mma::smem_u32;
 
 __device__ __forceinline__ void cp16(void* dst, const void* src, bool ok) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(ok ? 16 : 0));
+    bk_ptx::cp_async<16, true>(smem_u32(dst), src, ok ? 16 : 0);
 }
 __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
@@ -108,7 +119,7 @@ __device__ __forceinline__ float quad_sum(float v) {
 
 __device__ __forceinline__ uint32_t e4m3x2_to_h2(uint16_t u) {
     const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) u, __NV_E4M3);
-    return (uint32_t) h.x | ((uint32_t) h.y << 16);
+    return *reinterpret_cast<const uint32_t*>(&h);
 }
 
 __device__ __forceinline__ int64_t wrap_key(int64_t key, int64_t cap, bool pow2) {
@@ -330,7 +341,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
     const bool chunk_pow2 = a.chunk_cap > 0 && (a.chunk_cap & (a.chunk_cap - 1)) == 0;
 
     int64_t k_first = (lo / kKeys) * kKeys;
-    if (a.window == 0) {
+    if constexpr (kFarPath) if (a.window == 0) {
         const int64_t k_fast_end = min(a.pos0 - kKeys, q0 - kExtent - (kKeys - 1));
         const int n_fast = (k_fast_end >= k_first) ? (int) ((k_fast_end - k_first) / kKeys + 1) : 0;
         if (n_fast >= kFarStages) {
@@ -338,43 +349,43 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
 #pragma unroll
                 for (int s = 0; s < kFarStages - 1; ++s) {
                     load_tile_f16(a, sm.tf[s], kvh, k_first + (int64_t) s * kKeys, lo, hi, tid, cap_pow2, chunk_pow2);
-                    asm volatile("cp.async.commit_group;\n" ::: "memory");
+                    bk_ptx::cp_async_commit();
                 }
             } else {
 #pragma unroll
                 for (int s = 0; s < kFarStages - 1; ++s) {
                     load_raw_tile<K>(a, sm.far_q.raw[s], kvh, k_first + (int64_t) s * kKeys, lo, hi, tid, cap_pow2, chunk_pow2);
-                    asm volatile("cp.async.commit_group;\n" ::: "memory");
+                    bk_ptx::cp_async_commit();
                 }
-                asm volatile("cp.async.wait_group 2;\n" ::: "memory");
+                bk_ptx::cp_async_wait<2>();
                 __syncthreads();
                 unpack_raw_tile<K>(sm.far_q.raw[0], sm.far_q.kt[0], tid);
                 load_raw_tile<K>(a, sm.far_q.raw[3], kvh, k_first + 3 * kKeys, lo, hi, tid, cap_pow2, chunk_pow2);
-                asm volatile("cp.async.commit_group;\n" ::: "memory");
+                bk_ptx::cp_async_commit();
             }
             for (int ti = 0; ti < n_fast; ++ti) {
                 if constexpr (K == KvKind::F16) {
                     const int rem_after = min(kFarStages - 2, (n_fast - 1) - ti);
-                    if (rem_after == 2) asm volatile("cp.async.wait_group 2;\n" ::: "memory");
-                    else if (rem_after == 1) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
-                    else asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+                    if (rem_after == 2) bk_ptx::cp_async_wait<2>();
+                    else if (rem_after == 1) bk_ptx::cp_async_wait<1>();
+                    else bk_ptx::cp_async_wait<0>();
                     __syncthreads();
                     if (ti + 3 < n_fast) {
                         load_tile_f16(a, sm.tf[(ti + 3) & 3], kvh, k_first + (int64_t) (ti + 3) * kKeys, lo, hi, tid, cap_pow2, chunk_pow2);
-                        asm volatile("cp.async.commit_group;\n" ::: "memory");
+                        bk_ptx::cp_async_commit();
                     }
                 } else {
                     if (ti + 1 < n_fast) {
                         const int last_issued = min(n_fast - 1, ti + 3);
                         const int rem_after = last_issued - (ti + 1);
-                        if (rem_after == 2) asm volatile("cp.async.wait_group 2;\n" ::: "memory");
-                        else if (rem_after == 1) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
-                        else asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+                        if (rem_after == 2) bk_ptx::cp_async_wait<2>();
+                        else if (rem_after == 1) bk_ptx::cp_async_wait<1>();
+                        else bk_ptx::cp_async_wait<0>();
                     }
                     __syncthreads();
                     if (ti + 4 < n_fast) {
                         load_raw_tile<K>(a, sm.far_q.raw[ti & 3], kvh, k_first + (int64_t) (ti + 4) * kKeys, lo, hi, tid, cap_pow2, chunk_pow2);
-                        asm volatile("cp.async.commit_group;\n" ::: "memory");
+                        bk_ptx::cp_async_commit();
                     }
                     if (ti + 1 < n_fast) {
                         unpack_raw_tile<K>(sm.far_q.raw[(ti + 1) & 3], sm.far_q.kt[(ti + 1) & 1], tid);
@@ -457,8 +468,9 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
         rf[2] = pack_h2(ra[8], ra[9]);
         rf[3] = pack_h2(rb[8], rb[9]);
     }
-    const int bt = tid / 24, bb = (tid % 24) * 4;
-    static_assert(kThreads == kRel * 24 && kBand == 24 * 4, "band tile thread map");
+    constexpr int kPerCol = kThreads / kRel, kBandRows = kBand / kPerCol;   // threads a band column, rows a thread
+    const int bt = tid / kPerCol, bb = (tid % kPerCol) * kBandRows;
+    static_assert(kThreads % kRel == 0 && kBand % kPerCol == 0, "band tile thread map");
     const auto far = [&](int64_t k0) { return q0 - k0 - (kKeys - 1) >= kExtent; };
 
     __half (*band)[kBandLd] = [&]() -> __half (*)[kBandLd] {
@@ -476,7 +488,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
             load_tile_f16(a, sm.near.t0, kvh, k_first, lo, hi, tid, cap_pow2, chunk_pow2);
         else
             load_raw_tile<K>(a, sm.near_q.raw[0], kvh, k_first, lo, hi, tid, cap_pow2, chunk_pow2);
-        asm volatile("cp.async.commit_group;\n" ::: "memory");
+        bk_ptx::cp_async_commit();
     }
     for (int64_t k0 = k_first; k0 <= hi; k0 += kKeys) {
         const bool has_next = k0 + kKeys <= hi;
@@ -485,19 +497,19 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
                 load_tile_f16(a, cur ? sm.near.t0 : sm.near.t1, kvh, k0 + kKeys, lo, hi, tid, cap_pow2, chunk_pow2);
             else
                 load_raw_tile<K>(a, sm.near_q.raw[cur ^ 1], kvh, k0 + kKeys, lo, hi, tid, cap_pow2, chunk_pow2);
-            asm volatile("cp.async.commit_group;\n" ::: "memory");
+            bk_ptx::cp_async_commit();
         }
         if (!far(k0)) {
             const int64_t d0 = q0 - k0 - (kKeys - 1) + bb;
             const float* row = a.rel_table + (size_t) bt * kExtent;
 #pragma unroll
-            for (int u = 0; u < 4; ++u) {
+            for (int u = 0; u < kBandRows; ++u) {
                 const int64_t d = d0 + u;
                 band[bb + u][bt] = __float2half_rn(d >= 0 && d < kExtent ? row[d] : 0.f);
             }
         }
-        if (has_next) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
-        else asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        if (has_next) bk_ptx::cp_async_wait<1>();
+        else bk_ptx::cp_async_wait<0>();
         __syncthreads();
         if constexpr (K != KvKind::F16) {
             unpack_raw_tile<K>(sm.near_q.raw[cur], sm.near_q.kt, tid);

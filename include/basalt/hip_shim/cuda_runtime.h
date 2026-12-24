@@ -67,6 +67,7 @@ using cudaFunction_t = hipFunction_t;
 #define cudaErrorSetOnActiveProcess hipErrorSetOnActiveProcess
 #define cudaErrorInvalidDevice hipErrorInvalidDevice
 #define cudaErrorInvalidValue hipErrorInvalidValue
+#define cudaErrorLaunchFailure hipErrorLaunchFailure
 #define cudaErrorUnknown hipErrorUnknown
 #define cudaErrorMemoryAllocation hipErrorMemoryAllocation
 #define cudaErrorPeerAccessAlreadyEnabled hipErrorPeerAccessAlreadyEnabled

@@ -2,6 +2,8 @@
 // key/value head and one slice, a lane a key.
 #pragma once
 
+#include "basalt/kernels/ptx_compat.cuh"
+namespace bk_ptx = basalt::kernels;
 #include "attn_common.cuh"
 
 #include "basalt/kernels/kv_fp4.cuh"
@@ -59,7 +61,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
             if constexpr (!FP8 && !INT8 && !NVFP4) {
 #pragma unroll
                 for (int i = 0; i < kLoads; ++i) attn_cp16(vrow + 4 * i, vp + i, true);
-                asm volatile("cp.async.commit_group;" ::: "memory");
+                bk_ptx::cp_async_commit();
             } else {
 #pragma unroll
                 for (int i = 0; i < kLoads; ++i) vr[i] = __ldg(vp + i);
@@ -77,7 +79,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
             if constexpr (!FP8 && !INT8 && !NVFP4) {
 #pragma unroll
                 for (int i = 0; i < kLoads; ++i) attn_cp16(vrow + 4 * i, vbase, false);
-                asm volatile("cp.async.commit_group;" ::: "memory");
+                bk_ptx::cp_async_commit();
             } else {
 #pragma unroll
                 for (int i = 0; i < kLoads; ++i) vr[i] = make_uint4(0, 0, 0, 0);
@@ -175,8 +177,8 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
                 for (int j = 0; j < 4; ++j) {
                     const __half2_raw h0 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (ww[j] & 0xFFFFu), __NV_E4M3);
                     const __half2_raw h1 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (ww[j] >> 16), __NV_E4M3);
-                    vrow[8 * i + 2 * j + 0] = (uint32_t) h0.x | ((uint32_t) h0.y << 16);
-                    vrow[8 * i + 2 * j + 1] = (uint32_t) h1.x | ((uint32_t) h1.y << 16);
+                    vrow[8 * i + 2 * j + 0] = half2_bits(h0);
+                    vrow[8 * i + 2 * j + 1] = half2_bits(h1);
                 }
             }
         }
@@ -193,7 +195,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
             for (int u = 0; u < 4; ++u) acc[h][u] *= corr;
             m[h] = mn;
         }
-        if constexpr (!FP8 && !INT8 && !NVFP4) asm volatile("cp.async.wait_group 0;" ::: "memory");
+        if constexpr (!FP8 && !INT8 && !NVFP4) bk_ptx::cp_async_wait<0>();
         __syncwarp();
         for (int j = 0; j < kTile; ++j) {
             const uint2 u = *reinterpret_cast<const uint2*>(&sm.v[w][j][lane * 2]);

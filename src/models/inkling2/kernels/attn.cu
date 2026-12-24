@@ -66,6 +66,9 @@ void attention_decode_int8_init() { (void) mma_device(opt_in_device()); }
 
 // Only full-cache INT8 has an MMA reader. Its cutoff is a property of the row, not the padded launch bound.
 static bool mma_decode(const AttnArgs& a, int rows, int64_t max_keys) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return false;   // the int8 MMA reader is not ported: the split kernel reads int8 caches
+#endif
     const int limit = (a.seg.at.n > 0 || a.seg.at_d != nullptr) ? kBatchRows : kDecodeRows;
     return a.int8 && a.window == 0 && rows <= limit && (kMmaSingleton || rows >= 2) && max_keys >= kMmaMinKeys;
 }
@@ -236,6 +239,12 @@ void attention_decode_int8_test_set_slices(int slices) {
 void attention_window(const AttnPrep& pa, const AttnArgs& a, int rows, int64_t max_keys, void* scratch, void* stream) {
     if (rows <= 0) return;
     const int fused_splits = (int) std::max<int64_t>(1, (max_keys + kUnit - 1) / kUnit);
+#if defined(__HIP_PLATFORM_AMD__)
+    // the fused kernel merges its slices through a thread-block cluster's shared memory, which RDNA has none of
+    decode_prepare(pa, rows, stream);
+    attention_decode(a, rows, max_keys, scratch, nullptr, stream);
+    return;
+#endif
     if (!a.int8 || rows > kFusedRows || fused_splits > kClusterSplits || a.q8 == nullptr || a.seg.at.n > 0 ||
         a.seg.at_d != nullptr || mma_decode(a, rows, max_keys)) {
         decode_prepare(pa, rows, stream);

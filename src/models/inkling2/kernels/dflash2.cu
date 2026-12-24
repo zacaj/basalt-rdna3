@@ -1,5 +1,6 @@
 // src/models/inkling2/kernels/dflash2.cu - Inkling 2's DFlash 2 block-diffusion drafter kernels
 // (include/basalt/models/inkling2/dflash2_kernels.hpp).
+#include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/models/inkling2/dflash2_kernels.hpp"
 
 #include "basalt/kernels/pdl.hpp"
@@ -45,11 +46,7 @@ void check(const char* what) {
 __device__ __forceinline__ float bf16f(uint16_t u) { return __uint_as_float((uint32_t) u << 16); }
 __device__ __forceinline__ uint16_t f2bf16(float v) { return __bfloat16_as_ushort(__float2bfloat16_rn(v)); }
 
-__device__ __forceinline__ float fast_tanh(float x) {
-    float y;
-    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
-}
+__device__ __forceinline__ float fast_tanh(float x) { return basalt::kernels::tanh_approx(x); }
 
 __device__ __forceinline__ float softcap_val(float v, float cap) {
     return cap > 0.f ? cap * fast_tanh(v / cap) : v;

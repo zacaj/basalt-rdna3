@@ -1,5 +1,7 @@
 // src/models/inkling2/kernels/prompt_ops.cu - the prompt path's small kernels: the staged sliding-window keys moved into
 // the window rings, the rows' positions, the experts' remap and combine.
+#include "basalt/kernels/ptx_compat.cuh"
+namespace bk_ptx = basalt::kernels;
 #include "basalt/models/inkling2/prompt_kernels.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
 
@@ -74,24 +76,50 @@ void stage_to_ring(const void* k_stage, const void* v_stage, int64_t stage_cap, 
 namespace {
 
 __device__ __forceinline__ unsigned tf32_of(float f) {
+#if defined(__HIP_PLATFORM_AMD__)
+    const unsigned u = __float_as_uint(f);   // round to 10 mantissa bits, ties away from zero
+    return (u & 0x7f800000u) == 0x7f800000u ? u : (u + 0x1000u) & 0xffffe000u;
+#else
     unsigned r;
     asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(f));
     return r;
+#endif
 }
 
 __device__ __forceinline__ void cp16_cg(void* dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src));
+    basalt::kernels::cp_async<16, true>((unsigned) __cvta_generic_to_shared(dst), src);
 }
 
 __device__ __forceinline__ void mma_tf32_2(float (&acc)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
                                            unsigned l0, unsigned l1, unsigned l2, unsigned l3, unsigned wv) {
     const unsigned b0 = wv << 16, b1 = wv & 0xFFFF0000u;
+#if defined(__HIP_PLATFORM_AMD__)
+    // The m16n8k8 fragments as PTX lays them out: lane (g, c) holds A[g][2c..2c+1] (a0, a2), A[g+8][2c..2c+1] (a1, a3),
+    // B[2c..2c+1][g] (b0, b1) and C[g][2c..2c+1] (acc 0, 1), C[g+8][2c..2c+1] (acc 2, 3).
+    const int lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
+    const float av[2] = {__uint_as_float(a0) + __uint_as_float(l0), __uint_as_float(a2) + __uint_as_float(l2)};
+    const float av8[2] = {__uint_as_float(a1) + __uint_as_float(l1), __uint_as_float(a3) + __uint_as_float(l3)};
+    const float bv[2] = {__uint_as_float(b0), __uint_as_float(b1)};
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int kt = k >> 1, kk = k & 1;
+        const float x = __shfl_sync(0xffffffffu, av[kk], g * 4 + kt), y = __shfl_sync(0xffffffffu, av8[kk], g * 4 + kt);
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const float w = __shfl_sync(0xffffffffu, bv[kk], (2 * c + j) * 4 + kt);
+            acc[j] = fmaf(x, w, acc[j]);
+            acc[2 + j] = fmaf(y, w, acc[2 + j]);
+        }
+    }
+    return;
+#else
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
                  : "r"(l0), "r"(l1), "r"(l2), "r"(l3), "r"(b0), "r"(b1));
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 
 __device__ __forceinline__ float quad_sum_f(float v) {
@@ -125,7 +153,7 @@ __global__ void __launch_bounds__(32 * kCdW) ctrl_down_prompt_kernel(const float
             const int r = q / (kCdK / 8), k8 = (q % (kCdK / 8)) * 8;
             cp16_cg(&ws[buf][r][k8], w_down + (size_t) min(nb + r, rank - 1) * w_ld + w_col0 + k0 + k8);
         }
-        asm volatile("cp.async.commit_group;\n" ::);
+        bk_ptx::cp_async_commit();
     };
 
     float acc_d[2][4] = {}, acc_m[2][4] = {};
@@ -136,9 +164,9 @@ __global__ void __launch_bounds__(32 * kCdW) ctrl_down_prompt_kernel(const float
         for (int kc = 0; kc < nkc; ++kc) {
             if (kc + 1 < nkc) {
                 load_stage((kc + 1) & 1, xsrc, w_col0, kc + 1);
-                asm volatile("cp.async.wait_group 1;\n" ::);
+                bk_ptx::cp_async_wait<1>();
             } else {
-                asm volatile("cp.async.wait_group 0;\n" ::);
+                bk_ptx::cp_async_wait<0>();
             }
             __syncthreads();
             const int buf = kc & 1;
@@ -235,7 +263,8 @@ ctrl_up_blend_prompt_kernel(const float* __restrict__ dest, const float* __restr
                 cp16_cg(&wg[r][k8], w_gf + (size_t) (c0 + r) * rank + k0 + k8);
                 cp16_cg(&wf[r][k8], w_gf + (size_t) (kWidth + c0 + r) * rank + k0 + k8);
             }
-            asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::);
+            bk_ptx::cp_async_commit();
+            bk_ptx::cp_async_wait<0>();
         } else {
             for (int q = tid; q < kCuT * (kCuK / 4); q += 32 * kCuW) {
                 const int r = q / (kCuK / 4), k4 = (q % (kCuK / 4)) * 4;

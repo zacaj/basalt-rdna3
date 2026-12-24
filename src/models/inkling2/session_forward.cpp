@@ -335,7 +335,11 @@ void Session::run_layer(const Visit& v, const float* hid, const float* const* bl
             throw std::runtime_error("inkling2: the projection fill's fork failed");
         l2_fill(m_.layer(g_.visits[(size_t) vi + 1].layer).proj, proj_bytes(), k.fl_blocks, x.fl_sink_, k.fl_st);
     };
+#if defined(__HIP_PLATFORM_AMD__)
+    const bool fast_experts = false;   // the tile kernels of experts.cu fault on gfx11 (inkling2_experts_parity)
+#else
     const bool fast_experts = (w.gu_type == 40 || w.gu_type == 46) && w.d_type == w.gu_type;
+#endif
     if (fast_experts) {
         experts_gate_up(ec, k.stream);
         if (on_cpu) {   // the card's rows, the RAM experts' rows beside them, then the finish

@@ -289,7 +289,16 @@ if(BASALT_BACKEND STREQUAL "HIP")
     endforeach()
   endfunction()
   # host-side test sources that include the fp8/bf16 headers, which ROCm only supports in clang (not g++)
-  set(BASALT_HIP_CLANG_SOURCES tests/kernels/window_gemm_parity.cpp)
+  set(BASALT_HIP_CLANG_SOURCES tests/kernels/window_gemm_parity.cpp
+      src/models/inkling2/kernels/kernels_parity.cpp
+      src/models/inkling2/kernels/kernels_parity_batch.cpp
+      src/models/inkling2/kernels/kernels_parity_cpu_abort.cpp
+      src/models/inkling2/kernels/kernels_parity_cpu_ring.cpp
+      src/models/inkling2/kernels/kernels_parity_decode.cpp
+      src/models/inkling2/kernels/experts_parity.cpp
+      src/models/inkling2/kernels/prompt_parity.cpp
+      src/models/inkling2/kernels/prompt_parity_attention.cpp
+      src/models/inkling2/kernels/prompt_parity_experts.cpp)
   # The grouped expert kernels and the persistent decode MoE kernel run the same row_dot_multi, the former with a compile-time K
   # (unrolled) and the latter looped; clang's HIP default -ffp-contract=fast fuses their multiply-adds differently (about 1 ulp, Q5_1 down
   # at 2-entry chunks) and breaks the "same bits whichever kernel runs" contract the parity tests check.  No measurable decode cost

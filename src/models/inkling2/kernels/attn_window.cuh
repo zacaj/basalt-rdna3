@@ -2,6 +2,8 @@
 // window's rows together, and the slice count of a launch.
 #pragma once
 
+#include "basalt/kernels/ptx_compat.cuh"
+namespace bk_ptx = basalt::kernels;
 #include "attn_common.cuh"
 
 #include "basalt/kernels/kv_fp4.cuh"
@@ -85,7 +87,7 @@ __global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps 
         if constexpr (!FP8 && !INT8 && !NVFP4) {
 #pragma unroll
             for (int i = 0; i < kLoads; ++i) attn_cp16(sm.v[w][lane] + 4 * i, vp + i, true);
-            asm volatile("cp.async.commit_group;" ::: "memory");
+            bk_ptx::cp_async_commit();
         } else {
 #pragma unroll
             for (int i = 0; i < kLoads; ++i) vr[i] = __ldg(vp + i);
@@ -103,7 +105,7 @@ __global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps 
         if constexpr (!FP8 && !INT8 && !NVFP4) {
 #pragma unroll
             for (int i = 0; i < kLoads; ++i) attn_cp16(sm.v[w][lane] + 4 * i, vbase, false);
-            asm volatile("cp.async.commit_group;" ::: "memory");
+            bk_ptx::cp_async_commit();
         } else {
 #pragma unroll
             for (int i = 0; i < kLoads; ++i) vr[i] = make_uint4(0, 0, 0, 0);
@@ -167,7 +169,7 @@ __global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps 
     // started at the wait they put those reads in front of the preparation's (2-3x its time in the window)
     bk::pdl_launch_dependents();
     if (active) {
-        if constexpr (!FP8 && !INT8 && !NVFP4) asm volatile("cp.async.wait_group 0;" ::: "memory");
+        if constexpr (!FP8 && !INT8 && !NVFP4) bk_ptx::cp_async_wait<0>();
         if (valid && key >= p0) {   // a row of this window, as prepared above
             const uint4* kp = reinterpret_cast<const uint4*>(fs.kw[key - p0]);
             const uint4* vp = reinterpret_cast<const uint4*>(fs.vw[key - p0]);
@@ -322,8 +324,8 @@ __global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps 
     // the slices' shared memory to the merging blocks: a release and an acquire of shared memory only (a cluster-wide
     // release of every state space is a GPU-scope fence that waits for the cache and ring stores; no block of the cluster
     // reads those)
-    asm volatile("fence.release.sync_restrict::shared::cta.cluster;\n\tbarrier.cluster.arrive.relaxed.aligned;\n\t"
-                 "barrier.cluster.wait.aligned;\n\tfence.acquire.sync_restrict::shared::cluster.cluster;" ::: "memory");
+    BASALT_PTX_ONLY(asm volatile("fence.release.sync_restrict::shared::cta.cluster;\n\tbarrier.cluster.arrive.relaxed.aligned;\n\t"
+                                 "barrier.cluster.wait.aligned;\n\tfence.acquire.sync_restrict::shared::cluster.cluster;" ::: "memory"));
     if (s < kGroup) {   // head g * 3 + s: the row's slices merged with the sink, gated, rounded to q8_1 (a warp a block of 32)
         const int h = s, d = threadIdx.x;
         cg::cluster_group cluster = cg::this_cluster();
@@ -362,7 +364,7 @@ __global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps 
     // no block leaves while the merging blocks still read its slice: an arrival without release semantics (a release
     // here is a GPU-scope fence that waits for the q8_1 stores to be acknowledged); the merging blocks' remote loads
     // are complete, their values are in the stores above
-    asm volatile("barrier.cluster.arrive.relaxed.aligned;\n\tbarrier.cluster.wait.aligned;" ::: "memory");
+    BASALT_PTX_ONLY(asm volatile("barrier.cluster.arrive.relaxed.aligned;\n\tbarrier.cluster.wait.aligned;" ::: "memory"));
 }
 
 int launch_splits(int64_t max_keys, int slices) {

@@ -18,6 +18,13 @@
 #define BASALT_PTX_ONLY(...) __VA_ARGS__
 #endif
 
+// A hint with no AMD form (a bulk prefetch): the NVIDIA text as written, nothing on AMD.
+#if defined(__HIP_PLATFORM_AMD__)
+#define BASALT_PTX_HINT(...) ((void) 0)
+#else
+#define BASALT_PTX_HINT(...) __VA_ARGS__
+#endif
+
 namespace basalt::kernels {
 
 #if defined(__HIP_PLATFORM_AMD__)
