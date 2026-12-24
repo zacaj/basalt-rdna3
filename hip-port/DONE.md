@@ -4,6 +4,28 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [feat][mtp][dflash2] option to override drafter pack contents with external files (2026-12-24): `--drafter-file FILE`
+  (config `drafter-file`).  FILE is a `.basalt` whose `mtp/*`, `dflash2`, `dmtp` sections and metadata replace all of the
+  pack's (another pack of the same model, or a drafter-only file from `convert.py --for-pack`: a DFlash2 directory, a
+  llama.cpp `dflash` GGUF, or an `mtp_fetch.py` directory).  The draft layer's hyper-connection matrices live in the
+  pack-wide hc8/hc_fp8 tables, so those are swapped too.  The disk conversation cache's identity includes the file.
+  Unusable files stop the start (missing, no drafter, other width/depth/vocabulary, lacking the `--drafter`, `--spec 0`).
+  Checked, served `bench.py` 2 runs, code / prose tok/s (accepted), Qwen4 IQ3_XXS pack, spec 4:
+
+  | drafter | code | prose |
+  |---|---|---|
+  | pack's MTP | 170 (0.78) | 113 (0.55) |
+  | `--drafter-file`, copy of its MTP | 174 (0.80) | 114 (0.56) |
+  | copy with the HC matrices zeroed (proves the file's are used) | 107 (0.59) | 95 (0.46) |
+  | UD-IQ4_XS pack's MTP (`--drafter mtp`) | 167 (0.79) | 110 (0.54) |
+  | DFlash2 drafter-only file from the HF directory, spec 8 | 160 (0.65) | 101 (0.50) |
+
+  The HF-directory route writes the same `dflash2` bytes as `--into`.  Swift with the GGUF DFlash2 (Q4_0): 71/54 tok/s
+  (0.50/0.35) against the pack's own 73/55 (0.52/0.39), tensors cosine > 0.995 to the HF copy; llama.cpp stores
+  `target_layers` one higher than the HF config.  Not done: an MTP layer in llama.cpp's GGUF form is not read (needs the
+  requantize-to-Q2_0 importer, see TODO); `--mtp-source` for a drafter-only file is only tested on a synthetic
+  directory (`test_drafter_file.py`; no fetched MTP directory here).
+
 - [x] [perf][gyro] The two Qwen4 Gyro GGUFs (M: TQ2_T; L: TQP6 gate/up, TQP7 down) run on the 7900 XT (2026-12-24).
   CPU rows (scalar, AVX2), GPU grouped decode through the int8 codebook, fp16 dequantizer for the prompt, and the
   files' Hadamard folding (decode rotates the activations, the prompt dequantizer turns the weights back). Packs are

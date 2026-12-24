@@ -6,7 +6,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Todos (higher priority first)
 
-- [ ] [feat][mtp][dflash2] option to override drafter pack contents with external files 
 - [ ] [perf][gyro][stq][exl3] generate a set of qwen4 packs where everything is identical except for which of the trellis types you use, so that we can evaluate the performance without any side effects (liek different mtp, or different dense weights or up/down, etc if any of those aren't trellis).  do an optimization pass over each of these.
   Note (2026-12-24, after Gyro, see DONE): the Gyro GGUFs' dense weights are all Q8_0 (1.88 GB; the IQ3 pack's are
   Q8_0 + Q6_K), so "identical" packs must take dense, MTP and PLE from one source and swap only the experts.
@@ -22,6 +21,10 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
       attend (`wmma_i32_16x16x16_iu8`), and less precise on extreme data: upstream's new `test_attend_stress` fails (max_rel ~8e-2, see KNOWN_FAILING_TESTS.md).
 - [ ] [perf][kv][glimmer][qwen4] FP4 KV decode (`kv4_decode8`) is a software E2M1->fp16 decode on HIP (the PTX `cvt.f16x2.e2m1x2` has no gfx11 form): perf unmeasured, check against INT8 KV.
 - [ ] [perf][glimmer] `attn_prompt` on HIP runs `attn_decode` per row (no flash-style tile sharing), and upstream's new staged-KV prompt path is bypassed (15 `prompt staged` checks in `museglimmer_kv_nvfp4_parity` fail by design): long prompt chunks cost more than needed.
+- [ ] [correctness][mtp][dflash2][swift] greedy replies depend on the drafter (2026-12-24): one prompt, temp 0, the Swift pack's
+  own MTP vs its own DFlash2 differ from character 328; its DFlash2 vs the GGUF DFlash2 from 661.  Qwen4-35B-A3B IQ3_XXS
+  gave identical replies with MTP, borrowed MTP and DFlash2.  docs/models say greedy output is bitwise the same with
+  drafting on or off: on HIP a window's width or composition seems to reach the values (EXL3 MTP vs no-spec diverged too).
 - [ ] [bug][mtp][serve][qwen4] crash after running prose x5 and code-25k x5 on qwen4-iq3:
       [server] error: engine reported mtp: spilling the working K/V failed
       [server] s1 done  pp=55/0c  tg=0  end=error
@@ -125,6 +128,7 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   compare draft acceptance and decode speed.  Needs an importer to the `mtp.*` BF16 directory + manifest `tools/convert/mtp_fetch.py` writes
   (dequantize Q4_0, map blk.40.* / nextn.* names and check the layout against the HF tensors); the experts would still be requantized to Q2_0
   unless the converter learns a Q4_0 expert blob (the engine's `mtp/experts` layout is Q2_0 only).  Basalt's way (BF16 -> Q2_0) goes first.
+  2026-12-24: the same importer would let `convert.py --for-pack` take an MTP GGUF as a `--drafter-file` (see DONE).
 - [ ] [feat][glimmer] implement chunked prompt eval from NVFP4 code for Q4, check for other features missing from Q4
 - [ ] [feat][glimmer] consider IQ4,EXL3,STQ quants instead of Q4 for less VRAM use / better speed
 - [ ] [feat][glimmer][fmt] Muse Glimmer 1.5 runs on HIP from the **Q4_K GGUF** only (`convert.py --gguf Muse-Glimmer-1.5-30B-INT4-Q4_K-meta-models.gguf --no-vision [--dspark dflash-...gguf] --out X.basalt`; plan, measurements and design notes in `hip-port/glimmer-q4k-plan.md`). NVFP4 and STQ packs stay unsupported (no FP4 matrix cores; STQ kernels are stubs). Done on the Q4_K route: logits vs llama.cpp (KLD 5.8e-4 / 6e-5), DFlash 2 drafter from `dspark/gguf`, WMMA Q4_K kernels (3+ columns), LDS-tiled prompt GEMM, 128-row prompt windows, native-WMMA flash attention for prompt windows. Now (7900 XT, int8 KV): prompt ~559 tok/s (llama.cpp 886), decode 32 plain / `--spec 12-16` 55-57 prose, 87-92 code (llama.cpp with the drafter 46 / 61). 2026-12-22: decode attention moved to the flash kernel, +14-36% plain (see `plan-glimmer-perf.md`). Prompt windows moved to MMQ: ~523 -> ~635 tok/s; the fp16 prompt GEMM item above is superseded while MMQ is on.  Unsupported on this route: see the item below.
