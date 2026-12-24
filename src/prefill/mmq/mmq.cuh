@@ -377,6 +377,14 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
             return ggml_cuda_mmq_make_q8_1_funcs<type, J, fallback>(
                 ggml_cuda_mmq_load_tiles_q5_1<type, J, fallback>);
         case GGML_TYPE_Q2_K:
+#if defined(__GFX11__)
+            if constexpr (J % 16 == 0 && kMmqDirectWmma) {
+                return ggml_cuda_mmq_util_funcs(
+                    ggml_cuda_mmq_load_tiles_q2_K<type, J, fallback>,
+                    ggml_cuda_mmq_vec_dot_q2_K_q8_1_wmma_gfx11<type, J, fallback>,
+                    ggml_cuda_mmq_write_back_wmma_gfx12<type, J, fallback>);
+            }
+#endif
             return ggml_cuda_mmq_util_funcs(
                 ggml_cuda_mmq_load_tiles_q2_K<type, J, fallback>,
                 ggml_cuda_mmq_vec_dot_q2_K_q8_1_mma<type, J, fallback>,
@@ -1194,6 +1202,17 @@ void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, 
         if (mmq_get_nbytes_shared(config) > smpbo) {
             continue;
         }
+#if defined(__HIP_PLATFORM_AMD__)
+        // Only a J of whole 16-token tiles runs the WMMA kernels; the others take the emulated m16n8 path, bit-identical
+        // and 2-4x slower (J = 24 against 32 at 20 tokens: 0.21 against 0.09 ms).
+        if (J % 16 != 0 && kMmqDirectWmma) {
+            continue;
+        }
+        // gfx11: Q2_K's kernel spills past J = 64 (6.7 ms against 4.7 on a 5120x2816x4096 product)
+        if (type == GGML_TYPE_Q2_K && J > 64) {
+            continue;
+        }
+#endif
 
         const int ntiles_x = (args.ncols_opt + config.J - 1) / config.J;
 

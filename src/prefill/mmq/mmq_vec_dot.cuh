@@ -571,6 +571,116 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_wmma_gfx12_impl(
 #endif
 }
 
+#if defined(__GFX11__)
+// Q2_K against D2S6 activations on RDNA3's WMMA: the terms of ggml_cuda_mmq_vec_dot_q2_K_q8_1_mma, in the same order
+// (its sums are bit-identical), without the m16n8 emulation (17x slower).  A scale and a minimum per 16 weight values, so
+// each 32-value step is two WMMAs; the activation scale per 64.  The minima take the activations' 16-value sums: stored
+// for the first 96 of each 128, computed with a WMMA against ones for the last 32.
+template <ggml_type type, int J, bool fallback>
+static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q2_K_q8_1_wmma_gfx11(
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+    using basalt::kernels::hip_wmma::i32x8_t;
+    using i32x4_t = int __attribute__((ext_vector_type(4)));
+
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback);
+    constexpr int ntx         = mmq_direct_ntx<J>();
+
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int l16  = lane & 15;
+    const int hi   = lane >> 4;
+    const int wx   = static_cast<int>(threadIdx.y) / ntx;
+    const int wy   = static_cast<int>(threadIdx.y) % ntx;
+    const int i0   = wx * (ntx * 16);
+
+    const int   * x_qs = x;
+    const half2 * x_dm = (const half2 *) (x_qs + 2 * MMQ_TILE_NE_K);
+    const int   * y_qs = y + 4;
+    const half2 * y_ds = (const half2 *) y;
+    const i32x4_t ones{0x01010101, 0x01010101, 0x01010101, 0x01010101};
+
+#pragma clang loop unroll(disable)
+    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_1) {
+        const int k0 = k00 + k01;
+        const bool last = k01 >= MMQ_TILE_NE_K * 3 / 4;
+
+        i32x4_t wX[ntx][2];
+        float2  dm[ntx][2];
+#pragma unroll
+        for (int n = 0; n < ntx; ++n) {
+            const int i = i0 + n * 16 + l16;
+            const int x_base = i * sram_stride + k0;
+            wX[n][0] = i32x4_t{x_qs[x_base + 0], x_qs[x_base + 1], x_qs[x_base + 2], x_qs[x_base + 3]};
+            wX[n][1] = i32x4_t{x_qs[x_base + 4], x_qs[x_base + 5], x_qs[x_base + 6], x_qs[x_base + 7]};
+            dm[n][0] = __half22float2(x_dm[i * sram_stride + k0 / (QI8_1 / 2) + 0]);
+            dm[n][1] = __half22float2(x_dm[i * sram_stride + k0 / (QI8_1 / 2) + 1]);
+        }
+
+#pragma unroll
+        for (int j0 = 0; j0 < J; j0 += ntx * 16) {
+            const int j_col = j0 + wy * 16;
+            if (j_col >= J) continue;
+            const int y_row = (j_col + l16) * MMQ_TILE_Y_K + k01;
+            const i32x4_t wY0{y_qs[y_row + 0], y_qs[y_row + 1], y_qs[y_row + 2], y_qs[y_row + 3]};
+            const i32x4_t wY1{y_qs[y_row + 4], y_qs[y_row + 5], y_qs[y_row + 6], y_qs[y_row + 7]};
+
+            float dB[8];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const float2 d = __half22float2(y_ds[(j_col + 2 * e + hi) * MMQ_TILE_Y_K]);
+                dB[e] = k01 < MMQ_TILE_NE_K / 2 ? d.x : d.y;
+            }
+            i32x8_t mB0{0, 0, 0, 0, 0, 0, 0, 0}, mB1{0, 0, 0, 0, 0, 0, 0, 0};
+            if (last) {
+                mB0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, wY0, true, ones, mB0, false);
+                mB1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, wY1, true, ones, mB1, false);
+            }
+
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+                const int sum_base = (j0 / 16 + n) * 8;
+                i32x8_t wC0{0, 0, 0, 0, 0, 0, 0, 0}, wC1{0, 0, 0, 0, 0, 0, 0, 0};
+                wC0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, wY0, true, wX[n][0], wC0, false);
+                wC1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, wY1, true, wX[n][1], wC1, false);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    float tmp = wC0[e] * dm[n][0].x + wC1[e] * dm[n][1].x;
+                    if (last) {
+                        tmp -= mB0[e] * dm[n][0].y + mB1[e] * dm[n][1].y;
+                    }
+                    sum[sum_base + e] += tmp * dB[e];
+                }
+            }
+        }
+    }
+
+    // the minima's term of the first 96 values, from the stored sums
+#pragma clang loop unroll(disable)
+    for (int k01 = 0; k01 < MMQ_TILE_NE_K * 3 / 4; k01 += QI8_1) {
+        float2 mA[ntx];
+#pragma unroll
+        for (int n = 0; n < ntx; ++n) {
+            const int i = i0 + n * 16 + l16;
+            const int k0 = (k00 + k01) / (QI8_1 / 2);
+            mA[n] = make_float2(__half22float2(x_dm[i * sram_stride + k0]).y, __half22float2(x_dm[i * sram_stride + k0 + 1]).y);
+        }
+#pragma unroll
+        for (int j0 = 0; j0 < J; j0 += ntx * 16) {
+            const int j_col = j0 + wy * 16;
+            if (j_col >= J) continue;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const float2 sB = __half22float2(y_ds[(j_col + 2 * e + hi) * MMQ_TILE_Y_K + (1 + k01 / QI8_1)]);
+#pragma unroll
+                for (int n = 0; n < ntx; ++n) {
+                    sum[(j0 / 16 + n) * 8 + e] -= mA[n].x * sB.x;
+                    sum[(j0 / 16 + n) * 8 + e] -= mA[n].y * sB.y;
+                }
+            }
+        }
+    }
+}
+#endif
+
 template <ggml_type type, int J, bool fallback, mmq_q8_1_ds_layout ds_layout>
 static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_wmma_gfx12(
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
