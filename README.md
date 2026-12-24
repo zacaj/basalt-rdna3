@@ -26,7 +26,6 @@ Open bugs and missing pieces are tracked at the top of [hip-port/TODO.md](hip-po
 - MXFP4/8 support is limited/slow
 - One card tested (7900 XT, gfx1100). The two-GPU peer, split and tensor code compiles but has not run.
 - Several attention and decode kernels still run on emulated `m16n8k16` MMA helpers or dp4a fallbacks, and are candidates for speedups.
-- Known crashes: the DFlash 2 drafter aborts in `--serve` mode with speculation on (Qwen4 and Flash-Next packs), the server can segfault at shutdown, and K/V swap has crashed. See [hip-port/TODO.md](hip-port/TODO.md).
 
 
 ## Requirements
