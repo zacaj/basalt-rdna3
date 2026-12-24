@@ -9,8 +9,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [perf][mtp][qwen4] the MTP draft head is an exact pass over the whole vocabulary per draft step: on Gyro-M
   (Q8_0 head) `q80p_rows_kernel<64,1>` is 514 ms of a 4.1 s decode (12%, ~0.9 ms a step, 2026-12-24 profile).  A proxy or
   screened draft head would cut most of it (the q80 screen exists for the DFlash 2 drafter).
-- [ ] [feat][perf][mistral5] vocab-proxy head (`mx_vhead`: `mx_vscore_kernel`, `mx_packed32`): `mx_vhead_supported` returns false on HIP, so decode scores the full head.  A gfx11 port
-      (LDS-pipelined, no cp.async / dp4a pipeline) would roughly halve the head's bytes at decode: potentially a good decode gain.
 - [ ] [perf][correctness][mistral5][glimmer] `sdsa_attend_tc` (fp8/int8 tensor-core attend): gfx11 runs `attend_rows_kernel` (bf16 MMA) for every length.  Possibly slower than a WMMA/int8-WMMA
       attend (`wmma_i32_16x16x16_iu8`), and less precise on extreme data: upstream's new `test_attend_stress` fails (max_rel ~8e-2, see KNOWN_FAILING_TESTS.md).
 - [ ] [perf][kv][glimmer][qwen4] FP4 KV decode (`kv4_decode8`) is a software E2M1->fp16 decode on HIP (the PTX `cvt.f16x2.e2m1x2` has no gfx11 form): perf unmeasured, check against INT8 KV.
@@ -173,6 +171,14 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Deferred (parked on purpose)
 
+- [ ] [deferred][mistral5] vocab-proxy head (`mx_vhead`, HIP: `mx_vhead_supported` returns false).  Parked 2026-12-24 after profiling: it
+  applies only to an MXFP8 head, and the only mistral5 pack here (NemoChonk-thin-mtp, GGUF quants) has a Q6_K head.  That full head
+  (262144 rows, ~1.0 ms a pass at ~650 GB/s) is 4.5-5% of decode kernel span with MTP and 8-8.6% with `spec 0` (served, rocprofv3,
+  code and prose; `~/tmp/llama-ab/basalt-item6/`), so a proxy head could gain at most ~3% with MTP, ~5.5% without, less the ~0.2 GiB
+  it takes from the expert tier.  If an MXFP8 pack or a no-drafter workload turns up: for Q6_K, `q6k_vhead` already compiles on HIP
+  (no `__CUDA_ARCH__` stubs; untested there for this use) and is the cheaper route than porting `mx_vhead`.  Bigger in the same
+  profile: MoE gate/up and down (~35-40%), `step_rows_kernel` (~8%, one launch a row), and a 32768-row BF16 product (~4.5%,
+  probably the MTP draft head).
 - [ ] [deferred][qwen4][trap] `mid_chain`: a GDN layer's qkv/z projections + recurrence + output projection as one persistent kernel (sm_90+; replaces ~3 launches in each of the 30 GDN layers). Why not now: it is built on dense_tc (wgmma/TMA), so it needs an AMD WMMA dense kernel first; a persistent kernel needs every CTA resident and hands phases over through global counters (design is one CTA per SM for 170 SMs, the 7900 XT has 96 CUs: new deadlock/abort-word risk, and it must stay bit-identical to dense_tc's order); and our launch-removal tests saved only each removed kernel's own time (~1.5 us), so the gain is unproven. Revisit if the spec-3 profile or a gap analysis shows inter-kernel idle dominating.
 - [ ] [deferred][qwen4][trap] `attn_chain`, `qsa_mid`, `qsa_select_cluster`, `gdn_window` cluster paths (sm_90 thread-block clusters). Why not now: AMD has no clusters / distributed shared memory, so each needs a different synchronisation design (global atomics or a CTA-per-unit rewrite), they touch only the 10 attention layers' launches, and no measurement says the separate kernels cost much.
 - [ ] [deferred][qwen4] `dense_tc_*` wgmma/TMA-ring dense Q8_0 and `dense_sk_q8` (wide windows on int8 mma.sync). Why not now: a wgmma/TMA port makes no sense on RDNA3; the real question is Q8_0 dense speed, which runs at ~410 GB/s (60% of peak, 1.5-1.7 ms/token). Strata's equivalent kernels (native_q8_0_packed + small mmvq) total ~1.37 ms on IQ4_XS vs our ~1.68, i.e. ~0.3 ms/token (~3%) and Strata is slower end to end, so it is a modest, AMD-specific kernel job (the rdna_q80_dpp / wmma_t8 kernels are the reference), not a port. Do after the MoE-down kernel.
