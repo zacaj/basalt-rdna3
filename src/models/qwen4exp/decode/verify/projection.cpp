@@ -35,7 +35,7 @@ void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int 
         kernels::dense_tc(type, w, xq, y, n_in, n_out, n, s);
     else {
         if (mask & bit) note_fallback("dense_tc projection on native_mmvq", bit, type);
-        kernels::native_mmvq(type, w, xq, y, n_in, n_out, n, s);
+        kernels::native_mmvq_width_free(type, w, xq, y, n_in, n_out, n, s);
     }
 }
 

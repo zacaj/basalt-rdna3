@@ -119,7 +119,7 @@ void swiglu_down(const NativeSharedWeights& nw, const float* gate, const float* 
         return;
     }
     native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
-    native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    native_mmvq_width_free(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
 }
 }  // namespace
 
@@ -152,8 +152,8 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
         if (shared_tiles(n_tok)) native_i8row_mmvq_tiles_multi(m, 2, x_q8_1, (int) n_embd, n_tok, stream);
         else native_i8row_mmvq_multi(m, 2, x_q8_1, (int) n_embd, n_tok, stream);
     } else {
-        native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
-        native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
+        native_mmvq_width_free(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+        native_mmvq_width_free(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
     }
     swiglu_down(nw, gate, up, out, n_ff, n_embd, n_tok, stream);
     if (gate_inp_bf16 == nullptr && g_ready != nullptr) cudaStreamWaitEvent(cs, (cudaEvent_t) g_ready, 0);
@@ -190,13 +190,13 @@ void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* g
         if (shared_tiles(n_tok)) native_i8row_mmvq_tiles_multi(m, 2, nw.q8_1, (int) n_embd, n_tok, stream);
         else native_i8row_mmvq_multi(m, 2, nw.q8_1, (int) n_embd, n_tok, stream);
     } else {
-    native_mmvq(nw.gate_type, nw.gate_data, nw.q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+    native_mmvq_width_free(nw.gate_type, nw.gate_data, nw.q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
     if (stream2 != nullptr) {
-        native_mmvq(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream2);
+        native_mmvq_width_free(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream2);
         cudaEventRecord((cudaEvent_t) join, (cudaStream_t) stream2);
         cudaStreamWaitEvent(cs, (cudaEvent_t) join, 0);
     } else {
-        native_mmvq(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
+        native_mmvq_width_free(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
     }
     }
     swiglu_down(nw, gate, up, out, n_ff, n_embd, n_tok, stream);

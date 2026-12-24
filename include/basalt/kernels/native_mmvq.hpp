@@ -128,6 +128,10 @@ void native_q3_k_mmvq(const void* weights, const void* x_q8_1, float* y,
 void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream);
 
+// native_mmvq with each column's bits the same at every `ncols` on gfx11 too (its Q4_K WMMA kernel, taken from 3
+// columns, sums in another order): for products whose column count follows the decode window's width.
+void native_mmvq_width_free(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+                            int n_in, int n_out, int ncols, void* stream);
 void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream);
 

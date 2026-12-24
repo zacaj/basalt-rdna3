@@ -758,4 +758,18 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
 
 
 
+void native_mmvq_width_free(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+                            int n_in, int n_out, int ncols, void* stream) {
+#if defined(__HIP_PLATFORM_AMD__)
+    if (ggml_type == 12) {   // Q4_K: its matrix-vector kernel directly, not the WMMA one native_mmvq takes from 3 columns
+        const size_t xrow = native_q8_1_bytes(n_in, 1);
+        for (int c0 = 0; c0 < ncols; c0 += MAX_NCOLS)
+            native_q4_k_mmvq(weights, (const uint8_t*) x_q8_1 + (size_t) c0 * xrow, y + (size_t) c0 * n_out, n_in, n_out,
+                             std::min(MAX_NCOLS, ncols - c0), stream);
+        return;
+    }
+#endif
+    native_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
+}
+
 }  // namespace basalt::kernels

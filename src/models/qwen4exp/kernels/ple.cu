@@ -149,7 +149,7 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
         bf16_gemv_fp32_mmvf(emb, w.key_bf16, d_key, n_embd, hc_dim, stream);
     } else if (native_key) {
         native_quantize_q8_1(emb, w.key_native_q8_1, n_embd, 1, stream);
-        native_mmvq(w.key_native_type, w.key_native_data, w.key_native_q8_1,
+        native_mmvq_width_free(w.key_native_type, w.key_native_data, w.key_native_q8_1,
                     d_key, n_embd, hc_dim, 1, stream);
     } else {
         quantize_q8_0(emb, d_act, n_embd, st);
@@ -217,7 +217,7 @@ void ple_key_rows(const float* emb, int T, const PleWeights& w, float* key, void
         throw std::invalid_argument("ple_key_rows: the key needs BF16 or a Q2_0, IQ3_XXS, IQ4_XS or Q8_0 native key, "
                                     "q8_1 scratch and the exact multi-column layout");
     native_quantize_q8_1(emb, q8_1, ple_n_embd(), T, stream);
-    native_mmvq(w.key_native_type, w.key_native_data, q8_1, key, ple_n_embd(), ple_hc_dim(), T, stream);
+    native_mmvq_width_free(w.key_native_type, w.key_native_data, q8_1, key, ple_n_embd(), ple_hc_dim(), T, stream);
 }
 
 }  // namespace basalt::kernels
