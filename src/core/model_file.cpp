@@ -235,7 +235,7 @@ struct JsonParser {
         v.f = std::strtod(tok.c_str(), nullptr);
         return true;
     }
-    bool value(Json& v, int depth) {
+    bool value(Json& v, int depth, size_t keep = Json::kJsonArrayKeep) {
         if (depth > 64) return fail("nesting too deep");
         ws();
         if (p >= end) return fail("unexpected end");
@@ -254,7 +254,9 @@ struct JsonParser {
                 if (p >= end || *p != ':') return fail("expected ':'");
                 ++p;
                 Json child;
-                if (!value(child, depth + 1)) return false;
+                // the trellis experts' rotation signs (prism.hadamard.*, thousands of items) are read whole
+                if (!value(child, depth + 1, key.rfind("prism.", 0) == 0 ? Json::kJsonArrayKeepWhole : Json::kJsonArrayKeep))
+                    return false;
                 v.members[std::move(key)] = std::move(child);
                 ws();
                 if (p < end && *p == ',') { ++p; continue; }
@@ -270,7 +272,7 @@ struct JsonParser {
             for (;;) {
                 Json child;
                 if (!value(child, depth + 1)) return false;
-                if (v.items.size() < Json::kJsonArrayKeep) v.items.push_back(std::move(child));
+                if (v.items.size() < keep) v.items.push_back(std::move(child));
                 ++v.count;
                 ws();
                 if (p < end && *p == ',') { ++p; continue; }

@@ -148,6 +148,13 @@ inline const char* ggml_type_name(uint32_t t) {
         return "EXL3R_7";
     case 188:
         return "EXL3R_8";
+    // APR trellis experts (Agention's Gyro GGUFs; kernels/cpu/tq_cpu.hpp)
+    case 144: return "TQ2_T";
+    case 145: return "TQK6";
+    case 146: return "TQK7";
+    case 147: return "TQP5";
+    case 148: return "TQP6";
+    case 149: return "TQP7";
     // STQ-Trellis PAIR1 experts (kernels/cpu/exl3_cpu.hpp): 192 + (n - 24) / 2 for n >= 24,
     // 213 + (n - 16) / 2 for n < 24 (appended; 192 .. 212 unchanged)
     case 213: return "STQ_P1_N16";
@@ -304,6 +311,12 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 128;
         bytes = 132;
         return true;
+    case 144: elems = 128; bytes = 34; return true;   // APR trellis: {fp16 d; steps} (kernels/cpu/tq_cpu.hpp)
+    case 145: elems = 128; bytes = 26; return true;
+    case 146: elems = 128; bytes = 30; return true;
+    case 147: elems = 128; bytes = 42; return true;
+    case 148: elems = 128; bytes = 50; return true;
+    case 149: elems = 128; bytes = 58; return true;
     case 181: case 182: case 183: case 184: case 185: case 186: case 187: case 188:   // EXL3 n-gram row: fp16 scale + K-bit steps; 160 here, a tensor's own width in block_geometry(TensorInfo)
         elems = 160;
         bytes = 2 + 20 * (int) (t - 180);

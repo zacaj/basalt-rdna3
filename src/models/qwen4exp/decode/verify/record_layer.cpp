@@ -6,6 +6,8 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/hadamard.hpp"
+#include "basalt/kernels/cpu/tq_cpu.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/models/qwen4exp/kernels/native_router.hpp"
@@ -509,8 +511,10 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         }
     }
     // dm: the route kernel wrote nat_xq_ (q8_1 rows); a float-row layer's grouped call and a tile layer's gate/up read
-    // mixed_, which stays live until post
-    if (dm || v_.tile_type(l) != 0) {}
+    // mixed_, which stays live until post.  Folded trellis experts (Gyro) take H (s x): their rows are written again.
+    const bool rotated = basalt::kernels::cpu::expert_layout().native && basalt::kernels::cpu::hadamard_spec().any() &&
+                         basalt::kernels::cpu::tq_supported(basalt::kernels::cpu::expert_layout().fmt[(size_t) l].gu_type);
+    if ((dm && !rotated) || v_.tile_type(l) != 0) {}
     else if (basalt::kernels::cpu::expert_layout().native)
         native_expert_act_rows(basalt::kernels::cpu::expert_layout().fmt[(size_t) l], xm, n, v_.nat_xq_, cs);
     else

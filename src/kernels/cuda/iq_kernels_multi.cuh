@@ -176,6 +176,11 @@ __device__ __forceinline__ const uint32_t* stage_iq_grid(uint32_t* s_buf, int ti
         for (int i = tid; i < 256; i += nthreads) s_buf[i] = iq3xxs_grid[i];
         __syncthreads();
         return s_buf;
+    } else if constexpr (TY >= 144 && TY <= 149) {   // the trellis int8 codebook, 2048 u16
+        const uint32_t* src = (const uint32_t*) tq_lut_i8;
+        for (int i = tid; i < 1024; i += nthreads) s_buf[i] = src[i];
+        __syncthreads();
+        return s_buf;
     } else if constexpr (TY == 29 || TY == 19) {
         uint2* dst = (uint2*) s_buf;
         const uint2* src = (const uint2*) iq1s_grid_gpu;
@@ -190,7 +195,7 @@ __device__ __forceinline__ const uint32_t* stage_iq_grid(uint32_t* s_buf, int ti
 template<int TY, bool STAGE_GRID = kStageIqGrid<TY>>
 struct IqGridWords {
     static constexpr int value = !STAGE_GRID ? 4 : (TY == 22 || TY == 29 || TY == 19) ? 2048 : (TY == 17) ? 1024 : (TY == 16) ? 512 :
-                                 (TY == 18) ? 256 : 4;
+                                 (TY == 18) ? 256 : (TY >= 144 && TY <= 149) ? 1024 : 4;
 };
 
 // mmvq_kernel with the columns taken NC at a time.  After warp_sum every lane holds the same sum, so lane c stores

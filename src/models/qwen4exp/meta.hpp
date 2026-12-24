@@ -7,6 +7,7 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
+#include "basalt/kernels/cpu/hadamard.hpp"
 
 #include <string>
 
@@ -27,6 +28,44 @@ inline int shape_of(const core::ModelGeometry& g) {
 /// Makes the geometry's shape the one the kernels and planners run on (after `geometry_from_meta` accepted it).
 inline void select_shape(const core::ModelGeometry& g) {
     if (const int i = shape_of(g); i >= 0) active_shape_index_ref() = i;
+}
+
+/// The Hadamard folding of a pack's routed experts (`prism.hadamard.*`, Agention's Gyro files; hadamard.hpp): empty when
+/// the pack states none.  A folding the engine cannot apply (another transform or block, or one that leaves some expert
+/// matrix unfolded) is refused: run unrotated, such experts give plausible-looking garbage.
+template <class Meta>
+inline std::string hadamard_from_meta(const Meta& g, int64_t n_layers, basalt::kernels::cpu::HadamardSpec& out) {
+    out = {};
+    const MetaValue* block = g.get("prism.hadamard.block_size");
+    if (!block) return "";
+    const auto text = [&](const char* key) { const MetaValue* v = g.get(key); return v ? v->s : std::string(); };
+    if (block->u != 128 || text("prism.hadamard.transform") != "normalized-sylvester-walsh-hadamard" ||
+        text("prism.hadamard.axis") != "input-last-dimension" || text("prism.hadamard.sign_mode") != "explicit")
+        return "prism.hadamard: only the normalized Sylvester-Walsh-Hadamard transform over 128 input values with explicit "
+               "signs is built";
+    const MetaValue* widths = g.get("prism.hadamard.sign_widths");
+    const MetaValue* values = g.get("prism.hadamard.sign_values");
+    const MetaValue* names = g.get("prism.hadamard.weight_names");
+    if (!widths || !values || !names) return "prism.hadamard: sign_widths, sign_values or weight_names is missing";
+    size_t at = 0;
+    for (const MetaValue& w : widths->items) {
+        const int64_t n = (int64_t) w.num();
+        if (n <= 0 || n % 128 || at + (size_t) n > values->items.size()) return "prism.hadamard: bad sign_widths";
+        std::vector<float>& s = out.signs[(int) n];
+        s.resize((size_t) n);
+        for (int64_t i = 0; i < n; ++i) s[(size_t) i] = values->items[at + (size_t) i].num() < 0 ? -1.0f : 1.0f;
+        at += (size_t) n;
+    }
+    size_t folded = 0;
+    for (const MetaValue& v : names->items) {
+        long long l = -1;
+        char role[8] = {};
+        if (std::sscanf(v.s.c_str(), "blk.%lld.ffn_%4[a-z]_exps.weight", &l, role) == 2 && l >= 0 && l < n_layers) ++folded;
+        else return "prism.hadamard: a folded weight that is not a routed expert of a main layer: " + v.s;
+    }
+    if (folded != (size_t) n_layers * 3) return "prism.hadamard: only experts folded in every layer and every role are built";
+    out.block = 128;
+    return "";
 }
 
 /// The geometry a pack's metadata states.  The layer count, the expert count and the top-k are the pack's own; the widths

@@ -89,6 +89,13 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ================================================================================
+Agention's llama.cpp fork (https://github.com/agentionai/llama.cpp, commit 073bc9e68): the trellis (APR) expert formats
+and codebook (ggml/src/ggml-common.h, ggml-cuda/tq.cuh), by way of Strata, in include/basalt/ggml/ggml_common_tq.h,
+src/kernels/cuda/tq_lut_i8.cuh, src/kernels/cuda/iq_kernels_tq*.cuh and src/kernels/cpu/tq_*.
+MIT, the ggml licence text above.
+================================================================================
+
+================================================================================
 llama.cpp gguf-py (tools/ggufq.py)
 ================================================================================
 

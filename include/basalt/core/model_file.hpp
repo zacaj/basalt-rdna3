@@ -58,13 +58,14 @@ bool read_range_at(const FileRange& r, uint64_t off, void* dst, uint64_t n, std:
 struct Json {
     enum class Type { Null, Bool, Int, Float, String, Array, Object };
     static constexpr size_t kJsonArrayKeep = 64;
+    static constexpr size_t kJsonArrayKeepWhole = 1 << 16;   ///< members whose key starts with "prism."
     Type type = Type::Null;
     bool b = false;
     bool neg = false;          ///< Int: the value is -u
     uint64_t u = 0;            ///< Int: magnitude
     double f = 0;              ///< Float
     std::string s;
-    std::vector<Json> items;   ///< Array (first kJsonArrayKeep)
+    std::vector<Json> items;   ///< Array (first kJsonArrayKeep; prism.*: kJsonArrayKeepWhole)
     uint64_t count = 0;        ///< Array: the real length
     std::map<std::string, Json> members;
 

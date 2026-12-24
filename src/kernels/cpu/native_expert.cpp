@@ -4,6 +4,8 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "sectors/planes.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/hadamard.hpp"
+#include "basalt/kernels/cpu/tq_cpu.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
 #include "basalt/kernels/cpu/iq_avx2.hpp"
@@ -198,6 +200,40 @@ void mx8_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* h
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
                 float swiglu_limit, int up_type) {
     if (up_type < 0) up_type = gu_type;
+    if (tq_supported(gu_type) || tq_supported(d_type)) {
+        // APR trellis (Gyro): one trellis family per layer, Q8_0 activations, the plain SwiGLU
+        if (!tq_supported(gu_type) || !tq_supported(d_type) || up_type != gu_type || swiglu_limit > 0.f) {
+            err = "native experts: a trellis layer needs trellis gate, up and down of one gate/up type and the plain SwiGLU";
+            return false;
+        }
+        if (n_embd <= 0 || n_ff <= 0 || n_embd % kTqBlock || n_ff % kTqBlock || n_embd > kTqMaxN || n_ff > kTqMaxN ||
+            n_ff > kNativeMaxFF) {
+            err = "native experts: trellis expert geometry " + std::to_string(n_embd) + " x " + std::to_string(n_ff) +
+                  " is not whole 128-value blocks within the pool's buffers";
+            return false;
+        }
+        f.gu_type = gu_type;
+        f.up_type = gu_type;
+        f.d_type = d_type;
+        f.gu_act = f.d_act = GGML_TYPE_Q8_0;
+        f.n_embd = n_embd;
+        f.n_ff = f.n_ffk = n_ff;
+        f.swiglu_limit = 0.f;
+        f.gate_softcap = f.up_softcap = 0.f;
+        f.gu_row = f.up_row = (size_t) (n_embd / kTqBlock) * tq_block_bytes(gu_type);
+        f.d_row = (size_t) (n_ff / kTqBlock) * tq_block_bytes(d_type);
+        f.up_off = f.gu_row * (size_t) n_ff;
+        f.down_off = 2 * f.up_off;
+        f.tail = 0;
+        f.bytes = f.down_off + f.d_row * (size_t) n_embd;
+        f.act_bytes = ggml_row_size(GGML_TYPE_Q8_0, n_embd);
+        f.h_bytes = ggml_row_size(GGML_TYPE_Q8_0, n_ff);
+        if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes) {
+            err = "native experts: activation larger than the pool's buffers";
+            return false;
+        }
+        return true;
+    }
     const bool pair = stq_pair_supported(gu_type) || stq_pair_supported(d_type);
     if (exl3_supported(gu_type) || exl3_supported(d_type) || pair) {
         // one trellis codebook per layer: the mul1 ids and the PAIR1 ids do not mix
@@ -349,12 +385,23 @@ void quantize_act(int act_type, const float* x, void* dst, int64_t n) {
     traits(act_type)->from_float(x, dst, n);
 }
 
+// x rotated for Hadamard-folded experts (hadamard.hpp), in this thread's buffer (valid until its next call)
+const float* rotated(const float* x, int n) {
+    thread_local std::vector<float> r;
+    r.assign(x, x + n);
+    hadamard_rotate(r.data(), n, hadamard_spec().block, hadamard_signs(n));
+    return r.data();
+}
+
 }  // namespace
 
 void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
     if (f.gu_act == kNativeActF32) {   // EXL3: transformed per expert, inside the row kernels
         std::memcpy(dst, x, f.act_bytes);
         return;
+    }
+    if (tq_supported(f.gu_type) && hadamard_spec().any()) {   // folded experts take H (s * x)
+        x = rotated(x, (int) f.n_embd);
     }
     quantize_act(f.gu_act, x, dst, f.n_embd);
 }
@@ -371,6 +418,7 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
         quantize_act(f.d_act, hk.data(), dst, f.n_ffk);
         return;
     }
+    if (tq_supported(f.d_type) && hadamard_spec().any()) h = rotated(h, (int) f.n_ff);
     quantize_act(f.d_act, h, dst, f.n_ff);
 }
 
@@ -396,6 +444,12 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
                 const float v = x <= 0.f && std::isfinite(c) ? 0.f : c * std::tanh(x / c);
                 ff[t][r] = v * v;
             }
+        return;
+    }
+    if (tq_supported(f.gu_type)) {
+        for (int t0 = 0; t0 < nt; t0 += kTqMaxTokens)
+            tq_gu_rows(tq_isa(), f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act + t0,
+                       std::min(kTqMaxTokens, nt - t0), ff + t0, r0, r1);
         return;
     }
     if (exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type)) {
@@ -538,6 +592,12 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
                       int r0, int r1) {
     if (f.down_sectors) {
         for (int t = 0; t < nt; ++t) sector_fallback(f, blob + f.down_off, hq[t], out[t], r0, r1);
+        return;
+    }
+    if (tq_supported(f.d_type)) {
+        for (int t0 = 0; t0 < nt; t0 += kTqMaxTokens)
+            tq_rows(tq_isa(), f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq + t0,
+                    std::min(kTqMaxTokens, nt - t0), out + t0, r0, r1);
         return;
     }
     if (exl3_supported(f.d_type) || stq_pair_supported(f.d_type)) {

@@ -9,7 +9,7 @@ Speed against Strata (the other local engine on this card) is mixed: see [Perfor
 | Model | Architecture  | Tested On | Issues | tg/s @600 | pe/s @ 25k | Strata tg | pe |
 |---|---|---|---|---|---|---|---|
 | Qwen3.8 Flash-Next | `qwen4exp` | IQ3_XXS + MTP | | 105 | 2400 | 105 | 2000 | 
-| Qwen4-35B-A3B | `qwen4exp` | IQ3_XXS, IQ4_XS, EXL3 and Q5_K_M + MTP.  | DFlash2 runs but is mostly slower than MTP | 180 | 4000 | 140 | 3300 |
+| Qwen4-35B-A3B | `qwen4exp` | IQ3_XXS, IQ4_XS, EXL3, Gyro-M/L and Q5_K_M + MTP.  | DFlash2 runs but is mostly slower than MTP | 180 | 4000 | 140 | 3300 |
 | DeepSeek V4.1 Flash | `deepseek41` | IQ1 128G pack | | 48 | 700+ | | |
 | Mistral 5 Nano | `mistral5` | APEX-I-Mini (K-quant trunk, IQ3 experts) + MTP | no parallel slots or KV streaming (same as upstream) | 120 | 1800 | | |
 | Muse Glimmer 1.5 (30B dense) | `museglimmer` |  meta's INT4-Q4_K GGUF + DFlash 2 | slow prefill, limited quant support | 60 | 600 | | |
@@ -69,6 +69,14 @@ bin/basalt serve --model Qwen3.8-27B.basalt --kv int8 --max-context 90000 --port
 ```
 
 It runs with `--kv int8` and without a drafter. Parallel slots are untested.
+
+Agention's Gyro GGUFs of Qwen4-35B-A3B (trellis-quantized experts, TQ2_T to TQP7, folded by a block Hadamard transform that the engine undoes) run from thin packs. Their `-noPLE` files leave out the per-layer embedding table, so `--ple-gguf` takes it from another GGUF of the model; the MTP drafter comes from an existing Qwen4 MTP pack:
+
+```bash
+python3 tools/convert/convert.py --gguf Qwen4-35B-A3B-Gyro-M-noPLE-agentionai.gguf \
+  --ple-gguf Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf \
+  --sections-from Qwen4-35B-A3B-IQ3_XXS-mtp-thin.basalt --thin --compat-bf16 --out Qwen4-35B-A3B-Gyro-M-mtp-thin.basalt
+```
 
 Many of the Hugging Face packs linked in [docs/models/](docs/models/) are NVFP4 builds. This card cannot run NVFP4 packs, so build from the GGUF or BF16 checkpoint instead. [docs/models/models.json](docs/models/models.json) lists the models with their architectures and suggested settings.
 

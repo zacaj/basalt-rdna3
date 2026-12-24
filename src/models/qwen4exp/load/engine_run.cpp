@@ -23,6 +23,7 @@
 #include "models/qwen4exp/adapter.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "models/qwen4exp/meta.hpp"
+#include "basalt/kernels/cpu/tq_cpu.hpp"
 
 namespace basalt::models::qwen4exp {
 
@@ -411,6 +412,11 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             const std::string refused = geometry_from_meta(pack_meta, g0);
             if (!refused.empty()) return fatal_start_error(o.model + ": " + refused);
             select_shape(g0);
+            basalt::kernels::cpu::HadamardSpec had;
+            const std::string bad = hadamard_from_meta(pack_meta, g0.n_layers, had);
+            if (!bad.empty()) return fatal_start_error(o.model + ": " + bad);
+            if (had.any()) basalt::log::info("basalt generate", "experts are Hadamard-folded (block %d): their inputs are rotated", had.block);
+            basalt::kernels::cpu::hadamard_set(std::move(had));
         } catch (const std::exception& e) {
             return fatal_start_error(o.model + ": " + e.what());
         }
@@ -475,6 +481,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                     }
                 }
             }
+            if (basalt::kernels::cpu::hadamard_spec().any() && !basalt::kernels::cpu::tq_supported(f.gu_type))
+                return fatal_start_error("Hadamard-folded experts are built for the trellis types only");
+            if ((o.peer_device >= 1 || split_mode || tensor_mode) && basalt::kernels::cpu::tq_supported(f.gu_type))
+                return fatal_start_error("trellis (Gyro) experts run on one GPU only (not with peer, split, or tensor)");
             if ((o.peer_device >= 1 || split_mode || tensor_mode) && exl3) {   // peer, split, or tensor
                 char msg[224];
                 std::snprintf(msg, sizeof msg, "layer %lld's experts are %s/%s: EXL3/STQ experts run on one GPU only "

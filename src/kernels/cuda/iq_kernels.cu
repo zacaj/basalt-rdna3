@@ -9,6 +9,8 @@
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/kernels/cpu/hadamard.hpp"
+#include "basalt/kernels/cpu/tq_cpu.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/mxfp4_scale.hpp"
 #include "basalt/kernels/packed_byte.hpp"
@@ -45,6 +47,7 @@
 #include "mxfp4_expert_staged.cuh"
 #include "mxfp4_sectors.cuh"
 #include "iq_kernels_quant.cuh"
+#include "iq_kernels_tq_ops.cuh"
 #include "iq_kernels_launch.cuh"
 #include "mxfp4_down_sparse.cuh"   // after the launch helpers: its launches are programmatic dependents too
 
@@ -193,6 +196,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 39: return (size_t) (n / 32) * sizeof(block_mxfp4);
         case 40: return (size_t) (n / 64) * sizeof(block_nvfp4);
         case 46: return (size_t) (n / 128) * sizeof(block_mxfp8);
+        case 144: case 145: case 146: case 147: case 148: case 149: return (size_t) (n / 128) * cpu::tq_block_bytes(t);
         case 30: return (size_t) n * 2;   // BF16: the token embedding only (iq_embed_rows, iq_dequant_f32)
         default: return 0;
     }
@@ -235,6 +239,17 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
     check("iq_mmvq");
 }
 
+void iq_dequant_rows_f16(int t, const void* src, int64_t rows, int64_t width, uint16_t* dst, void* stream,
+                         const float* scale) {
+    if (!cpu::tq_supported(t)) {
+        iq_dequant_f16(t, src, rows * width, dst, stream, scale);
+        return;
+    }
+    if (width % 128 != 0 || scale) { basalt::log::error("basalt", "iq_dequant_rows_f16: bad arguments"); std::exit(1); }
+    tq_dequant_rows(t, src, rows, width, (__half*) dst, 1, 0, (cudaStream_t) stream);
+    check("iq_dequant_rows_f16");
+}
+
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale) {
     if (n % 256 != 0 || !is_iq(t)) { basalt::log::error("basalt", "iq_dequant_f16: bad arguments"); std::exit(1); }
     dequant_flat_kernel<__half><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, (__half*) dst, scale);
@@ -275,6 +290,13 @@ void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream)
 void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst, void* stream,
                        const float* scale, int up_type) {
     if (up_type < 0) up_type = t;
+    if (cpu::tq_supported(t)) {   // trellis: gate row r to dst row 2 r, up row r to 2 r + 1
+        if (n_embd % 128 != 0 || up_type != t || scale) { basalt::log::error("basalt", "iq_dequant_gu_f16: bad trellis arguments"); std::exit(1); }
+        tq_dequant_rows(t, gate, n_ff, n_embd, (__half*) dst, 2, 0, (cudaStream_t) stream);
+        tq_dequant_rows(t, up, n_ff, n_embd, (__half*) dst, 2, 1, (cudaStream_t) stream);
+        check("iq_dequant_gu_f16");
+        return;
+    }
     // checked like the other entry points: an unknown type would leave `dst` unwritten, a wrong prompt and no error
     if (n_embd % 256 != 0 || !is_iq(t) || !is_iq(up_type)) { basalt::log::error("basalt", "iq_dequant_gu_f16: type %d / %d / %lld", t, up_type, (long long) n_embd); std::exit(1); }
     const int64_t per_row = n_embd / 256;
@@ -289,8 +311,18 @@ size_t native_expert_act_bytes(const cpu::NativeFmt& f) {
 }
 
 void native_expert_act_rows(const cpu::NativeFmt& f, const float* x, int64_t rows, void* y, void* stream) {
-    if (f.gu_act == cpu::kNativeActF32) exl3_copy_rows(x, (float*) y, rows * f.n_embd, stream);
-    else quantize_q8_1_rows(x, rows, f.n_embd, y, stream);
+    if (f.gu_act == cpu::kNativeActF32) {
+        exl3_copy_rows(x, (float*) y, rows * f.n_embd, stream);
+    } else if (cpu::tq_supported(f.gu_type) && cpu::hadamard_spec().any()) {   // folded experts read H (s x)
+        const int bpr = (int) (f.n_embd / 128);
+        if (rows <= 0) return;
+        const long long nb = rows * bpr;
+        tq_had_q8_1_kernel<<<(unsigned) ((nb + 7) / 8), 256, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, nb, bpr,
+                                                                                       tq_signs((int) f.n_embd));
+        check("native_expert_act_rows/rotate");
+    } else {
+        quantize_q8_1_rows(x, rows, f.n_embd, y, stream);
+    }
 }
 
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type) noexcept {
@@ -303,7 +335,10 @@ bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_
 #undef MIX_OK
         default: break;
     }
-    return mix && qg > 0 && qd > 0 && is_iq(gu_type) && is_iq(d_type) && n_embd % qg == 0 && n_ff % qd == 0 &&
+    // trellis layers: trellis gate, up and down, whole 128-value blocks (the rotation's too)
+    const bool tq = cpu::tq_supported(gu_type) || cpu::tq_supported(d_type);
+    if (tq) mix = mix && cpu::tq_supported(gu_type) && cpu::tq_supported(d_type) && n_embd % 128 == 0 && n_ff % 128 == 0;
+    return mix && qg > 0 && qd > 0 && (tq || (is_iq(gu_type) && is_iq(d_type))) && n_embd % qg == 0 && n_ff % qd == 0 &&
            n_embd % 256 == 0 && (n_ff * n_embd) % 256 == 0;
 }
 
@@ -489,6 +524,10 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
                   int64_t grid_groups, [[maybe_unused]] float limit) {
     constexpr bool CLAMP = ACT == Act::Clamp;
     if (cap_groups <= 0 || cap_entries <= 0) return;
+    if (ACT != Act::Plain && cpu::tq_supported(L.gu_type)) {
+        basalt::log::error("basalt", "native_expert_grouped: trellis type %d has the plain SwiGLU only", L.gu_type);
+        std::exit(1);
+    }
     if (exl3_family(L.gu_type)) {   // the EXL3 types have their own kernels and no clamp or softcap
         basalt::log::error("basalt", "native_expert_grouped: EXL3 type %d has no clamped or softcap variant", L.gu_type);
         std::exit(1);
@@ -628,6 +667,10 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         else
             swiglu_clamp_q8_1_entries_kernel<false><<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(
                 gate, up, grp_start, n_groups, (int) L.n_ff, limit, hq);
+    } else if (cpu::tq_supported(L.d_type) && cpu::hadamard_spec().any()) {   // folded down rows read H (s h)
+        const int bpr = (int) (L.n_ff / 128);
+        tq_swiglu_had_q8_1_kernel<<<(unsigned) ((cap_entries * bpr + 7) / 8), 256, 0, s>>>(gate, up, grp_start, n_groups,
+                                                                               (int) L.n_ff, tq_signs((int) L.n_ff), hq);
     } else if (sw_v1) {
         swiglu_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, nh);
         quantize_q8_1_kernel<false><<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(h, hq, nh);

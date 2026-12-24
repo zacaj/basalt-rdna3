@@ -285,6 +285,8 @@ bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, i
 
 bool dec_moe_layer_ok(const cpu::NativeFmt& f, bool has_peer) {
     if (dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type, has_peer)) return true;
+    // trellis layers (Gyro): the grouped kernels, their q8_1 rows rotated by native_expert_act_rows (record_layer)
+    if (cpu::tq_supported(f.gu_type)) return !has_peer && f.n_embd % kDmThreads == 0;
     // float-row layers: engine_run's start check (exl3_expert_supported) has already required the grouped kernels to cover them
     return !has_peer && f.gu_act == cpu::kNativeActF32 && f.up_type == f.gu_type && f.n_embd % kDmThreads == 0;
 }
