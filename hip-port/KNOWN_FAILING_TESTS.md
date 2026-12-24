@@ -185,6 +185,12 @@ Note that gating `window_gemm_parity` and the gqa tests drops coverage of kernel
 smaller-window variant would be a real test).  Not gated because the message does not say it is an RDNA3 limit, to be looked at with B/C:
 `qsa_prompt_attn_parity`, `batch_graph_memory_test`, `exl3_gpu_parity`, `prefill_fused_iq_test`.
 
+`gqa_attn_parity` run by hand: its int8 query-staging and frozen decode-hash checks fail, and since 2026-12-24 so do the
+"first N prompt rows differ in a longer call" checks: `prompt_wmma_kernel` (gfx11) rows move by 1-2 ulp with the chunk
+length, because an fp16 WMMA is not exact when a zero operand meets a nonzero one (measured: a row of one probability
+and fifteen zeros is off by an ulp when the zeros' partners are nonzero), so masked keys' V leak into the last bit.  Its
+FP64 checks pass, closer than the emulated kernel's (int8 rows 6.9e-4 vs 1.05e-2 against the int8-rounded queries).
+
 `q80_vhead_parity` is registered on HIP again since 2026-12-24 (its only >64 KiB kernel was the two-tile wide pass, which
 HIP no longer takes); while gated it had hidden a corrupted Q8_0 head (DONE.md).
 

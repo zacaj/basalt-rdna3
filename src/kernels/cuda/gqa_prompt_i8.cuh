@@ -21,6 +21,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <type_traits>
 
 namespace basalt::kernels {
@@ -563,9 +565,30 @@ int opt_in_device() {
     return dev;
 }
 
+#include "gqa_prompt_wmma.cuh"
+
+#if defined(BASALT_HIP)
+// gfx11 runs prompt_wmma_kernel (BASALT_GQA_EMU=1: the emulated prompt_i8_kernel)
+inline bool prompt_wmma() {
+    static const bool on = [] {
+        if (const char* e = std::getenv("BASALT_GQA_EMU"); e && e[0] == '1') return false;
+        hipDeviceProp_t p;
+        return hipGetDeviceProperties(&p, opt_in_device()) == hipSuccess && std::strncmp(p.gcnArchName, "gfx11", 5) == 0;
+    }();
+    return on;
+}
+#endif
+
 template <int W, bool Split, class IO = float>
 void launch_prompt_i8(const IO* q, int n_head, int n_kv, int pos0, int T, IO* out, KvInt8 q8, int splits,
                       float* scratch, cudaStream_t st, KvFar far_kv) {
+#if defined(BASALT_HIP)
+    if (prompt_wmma()) {
+        const dim3 grid((unsigned) ((T + kWpRows - 1) / kWpRows), (unsigned) n_head);
+        prompt_wmma_kernel<IO><<<grid, kWpRows / 16 * 32, 0, st>>>(q, n_head, n_kv, pos0, T, out, q8, far_kv);
+        return;
+    }
+#endif
     static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
     const int dev = opt_in_device();
     if (!raised[dev].load(std::memory_order_acquire)) {
