@@ -668,16 +668,17 @@ __global__ void __launch_bounds__(AD * AKG) gdn_chunk_kernel_amd(float* __restri
     for (int k = 0; k < AKN; ++k) state[(size_t) (kg * AKN + k) * rs + vcol] = st[k];
 }
 
-// The same recurrence on RDNA3's WMMA: a block is one wave over one value head's 16-column tile (the whole 128-key state is 64
-// registers a lane), every product that was an FMA loop over keys or tokens (K S, Q S, K^T Delta) on 16 x 16 x 16 BF16 WMMA with FP32
-// accumulate, the 16 x 16 solve and mqk products (FP32 in both kernels) on FMAs.  A D-layout lane l holds column l & 15 and rows
+// The same recurrence on RDNA3's WMMA: a block is NW waves over one value head's NW x 16 columns, a wave per 16-column tile (the
+// whole 128-key state is 64 registers a lane) with the head's staging shared and loaded once between them (one wave a block left
+// the 384 blocks of 48 heads over the card's ~290 resident ones: a second, mostly empty round).  Every product that was an FMA
+// loop over keys or tokens (K S, Q S, K^T Delta) runs on 16 x 16 x 16 BF16 WMMA with FP32 accumulate, the 16 x 16 solve and mqk products (FP32 in both kernels) on FMAs.  A D-layout lane l holds column l & 15 and rows
 // 2 i + (l >> 4): the state keys 16 kt + 2 i + h, a chunk's tokens 2 i + h.  An operand wants all 16 values of its row, so the half-waves
 // swap their parities with one shuffle; the two operands of a product use the same order of the shared index, which does not matter.
 using gdn_v16 = short __attribute__((ext_vector_type(16)));
 using gdn_f8 = float __attribute__((ext_vector_type(8)));
 constexpr int GD_LDK = S + 8, GD_LDT = CK + 8;   // a Ks / Qs row (bf16) and a transposed K row, padded off the bank period
-template <class In, int HK, int HV>
-__global__ void __launch_bounds__(32) gdn_chunk_kernel_wmma(float* __restrict__ state, const float* __restrict__ hist,
+template <class In, int HK, int HV, int NW>
+__global__ void __launch_bounds__(NW * 32) gdn_chunk_kernel_wmma(float* __restrict__ state, const float* __restrict__ hist,
                                                            const In* __restrict__ qkv, const float* __restrict__ conv_w,
                                                            const QkChunk* __restrict__ qk, const Control* __restrict__ ctl,
                                                            __nv_bfloat16* __restrict__ y, int t0, int slice_T) {   // the slice [t0, t0 + slice_T) of the prompt, y local to it
@@ -685,10 +686,12 @@ __global__ void __launch_bounds__(32) gdn_chunk_kernel_wmma(float* __restrict__ 
     BASALT_HIP_BODY_UNPORTED();
 #else
     __shared__ __attribute__((aligned(16))) uint16_t Ks[CK * GD_LDK], Qs[CK * GD_LDK], Kt[S * GD_LDT];
-    __shared__ float sv[CK * CK], mq[CK * CK], pre[CK], suf[CK], vraw[CK + 3][16];
+    __shared__ float sv[CK * CK], mq[CK * CK], pre[CK], suf[CK], vraws[NW][CK + 3][16];
     constexpr int C = conv_channels<HK, HV>();
-    const int lane = threadIdx.x, c = lane & 15, h = lane >> 4;
-    const int head = blockIdx.x / (S / 16), vstart = (blockIdx.x % (S / 16)) * 16;
+    const int tid = threadIdx.x, nt = NW * 32, wv = tid >> 5, lane = tid & 31, c = lane & 15, h = lane >> 4;
+    constexpr int NB = S / (16 * NW);   // blocks a head
+    const int head = blockIdx.x / NB, vstart = (blockIdx.x % NB) * 16 * NW + wv * 16;
+    float (&vraw)[CK + 3][16] = vraws[wv];
     const int chunks = (slice_T + CK - 1) / CK;
     const size_t rs = (size_t) HV * S;
     const float scale = rsqrtf((float) S);
@@ -724,14 +727,14 @@ __global__ void __launch_bounds__(32) gdn_chunk_kernel_wmma(float* __restrict__ 
         // per-chunk latency (step 1 of plan-gdn-chunk-amd.md).  The sv zeroing loop that used to sit here was dead:
         // the fragment loop below writes every entry.
         {
-            constexpr int NP = CK * S / 8 / 32;   // uint4 a lane, per array
+            constexpr int NP = CK * S / 8 / (NW * 32);   // uint4 a thread, per array
             const uint4* q4 = reinterpret_cast<const uint4*>(pk.q);
             const uint4* k4 = reinterpret_cast<const uint4*>(pk.k);
 #pragma unroll
             for (int m = 0; m < NP; ++m) {
-                const int p = (lane + 32 * m) * 8;             // element offset, a multiple of 8
+                const int p = (tid + nt * m) * 8;             // element offset, a multiple of 8
                 const int r = p / S, cc0 = (p % S) ^ (r * 8);  // p % S is 8-aligned; the xor keeps the 8-group together
-                const uint4 uq = q4[lane + 32 * m], uk = k4[lane + 32 * m];
+                const uint4 uq = q4[tid + nt * m], uk = k4[tid + nt * m];
                 // bf16 bit patterns pass through untouched; the 8-element group is 16 consecutive LDS bytes
                 // (rows are 272 B and cc0 a multiple of 8, so both targets stay 16B-aligned).
                 *reinterpret_cast<uint4*>(&Ks[r * GD_LDK + cc0]) = uk;
@@ -742,12 +745,11 @@ __global__ void __launch_bounds__(32) gdn_chunk_kernel_wmma(float* __restrict__ 
             }
         }
         const Control& pc = csrc[chunk];
-        for (int r = 0; r < CK; ++r)
-            for (int cc = lane; cc < CK; cc += 32) {
-                sv[r * CK + cc] = pc.solve[fragment_index(r, cc)];
-                mq[r * CK + cc] = pc.mqk[fragment_index(r, cc)];
-            }
-        if (lane < CK) { pre[lane] = pc.prefix[lane]; suf[lane] = pc.suffix[lane]; }
+        for (int e = tid; e < CK * CK; e += nt) {
+            sv[e] = pc.solve[fragment_index(e / CK, e % CK)];
+            mq[e] = pc.mqk[fragment_index(e / CK, e % CK)];
+        }
+        if (tid < CK) { pre[tid] = pc.prefix[tid]; suf[tid] = pc.suffix[tid]; }
         for (int r = h; r < CK; r += 2) {
             const int t = chunk * CK + r;
             vraw[3 + r][c] = t < slice_T ? ld1(vsrc + (int64_t) (t0 + t) * C) : 0.0f;
@@ -1036,7 +1038,8 @@ template <class In, int HK, int HV, int DV> void launch_chunk(float* state, cons
 #if defined(__HIP_PLATFORM_AMD__)
     (void) dev;
     static const bool fma_kernel = std::getenv("BASALT_GDN_FMA") != nullptr;   // the FP32 FMA kernel, for a comparison
-    if (!fma_kernel) gdn_chunk_kernel_wmma<In, HK, HV><<<HV * (S / 16), 32, 0, s>>>(state, hist, qkv, conv_w, qk, ctl, y, t0, slice_T);
+    constexpr int NW = 4;   // waves a block (64 columns): 8 measured the same, 1 left a second round of blocks
+    if (!fma_kernel) gdn_chunk_kernel_wmma<In, HK, HV, NW><<<HV * (S / (16 * NW)), NW * 32, 0, s>>>(state, hist, qkv, conv_w, qk, ctl, y, t0, slice_T);
     else gdn_chunk_kernel_amd<In, HK, HV><<<HV * (S / AD), AD * AKG, 0, s>>>(state, hist, qkv, conv_w, qk, ctl, y, t0, slice_T);
     return;
 #endif
