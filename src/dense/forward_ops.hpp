@@ -27,6 +27,7 @@
 #include <atomic>
 #include <initializer_list>
 #include <cstddef>
+#include <cstdlib>
 #include <vector>
 #include <cstdint>
 #include <string>
@@ -55,6 +56,20 @@ static inline bool on_wg(int type) { return type == kTypeF8 || type == kTypeNvfp
 // F8 and NVFP4 planes (their products apply it)
 static inline const float* post_scale(const Linear& l) { return l.type == kTypeF8 || l.type == kTypeNvfp4Planes ? nullptr : l.scale; }
 static inline int mmq_tile(const Model& m, int T) { return T <= kNarrow ? kNarrow : m.rows; }
+// Windows of up to kNarrow rows run a GGUF-quant matrix as matrix-vector products (as llama.cpp switches to them
+// below 8 rows): MMQ multiplies a whole tile of kNarrow columns for one row. Every column's bits are those of a
+// one-column call, so a row does not depend on its window up to kNarrow. BASALT_DENSE_MMVQ=0: MMQ as before.
+static inline bool mmvq_type(int type) {
+    switch (type) {
+        case 2: case 6: case 7: case 8: case 10: case 11: case 12: case 13: case 14:   // Q4_0 .. Q6_K
+        case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23: case 29: case 42: return true;
+    }
+    return false;
+}
+static inline bool on_mmvq(int type, int64_t cols, int T) {
+    static const bool on = [] { const char* e = std::getenv("BASALT_DENSE_MMVQ"); return !(e && e[0] == '0'); }();
+    return on && T <= kNarrow && cols % 256 == 0 && mmvq_type(type);
+}
 // the vocabulary rows the block drafter's head scores: the first kDraftVocab when the head is in planes or F8, else all
 static inline int64_t draft_vocab(const Model& m) {
     const Linear& hd = m.w.head;
@@ -67,7 +82,8 @@ static inline const void* wact(Model& m, const float* x, int type, int64_t cols,
         wg::pack(x, cols, cols, T, m.ws.xq, s);
         return m.ws.xq;
     }
-    prefill::mmq::quantize(x, nullptr, m.ws.x8, type, cols, cols, mmq_tile(m, T), s);
+    if (on_mmvq(type, cols, T)) kernels::native_quantize_q8_1(x, m.ws.x8, (int) cols, T, s);
+    else prefill::mmq::quantize(x, nullptr, m.ws.x8, type, cols, cols, mmq_tile(m, T), s);
     return m.ws.x8;
 }
 // the RMS norm of x's rows into xn, readied for products of `type` (one kernel on the window gemm)
@@ -97,6 +113,11 @@ static inline void embed_rows(Model& m, const int32_t* tok, int T, cudaStream_t 
     kernels::to_bf16(m.ws.tmp, m.ws.x, (int64_t) T * H, s);
 }
 static inline void mmq_run(Model& m, const Linear& l, const void* xq, float* y, int T, cudaStream_t s) {
+    if (on_mmvq(l.type, l.cols, T)) {   // xq: wact's q8_1 rows
+        if (kernels::native_mmvq_supported(l.type)) kernels::native_mmvq(l.type, l.w, xq, y, l.cols, l.rows, T, s);
+        else kernels::iq_mmvq(l.type, l.w, xq, y, l.cols, l.rows, T, s);
+        return;
+    }
     prefill::mmq::Product p;
     p.w = l.w;
     p.type = l.type;

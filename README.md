@@ -113,6 +113,7 @@ These environment variables are for diagnostics or for falling back to an older 
 | `BASALT_NO_FLASH=1` | Turns off the flash attention kernel (Glimmer, every K/V format). |
 | `BASALT_GLIMMER_MMQ=0` | Runs the Glimmer prompt read on the older GEMM. |
 | `BASALT_UNION_EMU=1` | Uses the older union prompt-attention kernel (Qwen4). |
+| `BASALT_DENSE_MMVQ=0` | Dense engine (qwen35): decode windows use the matrix-matrix kernels for GGUF quants, not the matrix-vector ones. |
 
 Profiling uses rocprofv3 on a quiet GPU:
 
