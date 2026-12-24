@@ -130,6 +130,38 @@ __device__ __forceinline__ unsigned tf32_of(float f) {
 #endif
     return r;
 }
+#if defined(BASALT_HIP)
+// HIP: no tf32 MMA.  A warp takes 8 rows x 8 outputs; lane l adds k = l, l + 32, ... in fp32 FMA, then the warp sums.  An
+// output's order of additions is its own, so its bits do not depend on the rows or outputs beside it.  Serves both of the
+// launcher's shapes (the CUDA kernel and its tiles form).
+__global__ void __launch_bounds__(32) bf16_rows_dot_hip_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
+                                                               float* __restrict__ y, int64_t T, int64_t N, int64_t K) {
+    const int lane = threadIdx.x;
+    const int64_t t0 = (int64_t) blockIdx.x * 8, n0 = (int64_t) blockIdx.y * 8;
+    float acc[8][8] = {};
+    for (int64_t k = lane; k < K; k += 32) {
+        float xv[8], wv[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) xv[i] = x[min(t0 + i, T - 1) * K + k];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) wv[j] = __uint_as_float((unsigned) w[min(n0 + j, N - 1) * K + k] << 16);
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[i][j] = fmaf(xv[i], wv[j], acc[i][j]);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float v = acc[i][j];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if (lane == 0 && t0 + i < T && n0 + j < N) y[(t0 + i) * N + n0 + j] = v;
+        }
+}
+#endif
+
 __global__ void __launch_bounds__(32) bf16_rows_dot_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
                                                            float* __restrict__ y, int64_t T, int64_t N, int64_t K) {
     const int lane = threadIdx.x, g = lane >> 2, c = lane & 3;

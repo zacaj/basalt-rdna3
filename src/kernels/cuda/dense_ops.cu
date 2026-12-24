@@ -109,6 +109,11 @@ void swiglu_clamped_q8_1(const float* g, const float* u, float limit, void* x_q8
 void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64_t N, int64_t K, void* stream, bool tiles) {
     if (T <= 0) return;
     if (K % 8 != 0) { basalt::log::error("basalt", "bf16_rows_dot: K %lld", (long long) K); std::exit(1); }
+#if defined(BASALT_HIP)
+    bf16_rows_dot_hip_kernel<<<dim3((unsigned) ((T + 7) / 8), (unsigned) ((N + 7) / 8)), 32, 0, (cudaStream_t) stream>>>(x, w, y, T, N, K);
+    check("bf16_rows_dot");
+    return;
+#endif
     if (tiles && N <= 64 && K >= 1024 && K % RT_KC == 0) {   // few outputs over a long K: a warp per 8 outputs, x staged once
         bf16_rows_dot_tiles_kernel<<<dim3((unsigned) ((T + RD_T - 1) / RD_T), (unsigned) ((N + 8 * RT_W - 1) / (8 * RT_W))), 32 * RT_W, 0,
                                      (cudaStream_t) stream>>>(x, w, y, T, N, K);

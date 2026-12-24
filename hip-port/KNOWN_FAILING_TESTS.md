@@ -276,7 +276,7 @@ nvcc's `--use_fast_math` does neither.  `BASALT_FAST_MATH_FLAG` is now the nvcc-
 reference, tolerance 1e-4 on AMD), `qsa_prompt_attn_parity` (formats the device refuses or that need NVFP4 are reported SKIPPED).
 
 **DISABLED on HIP (`basalt_gpu_test_nvidia_only`, "Not Run (Disabled)"): kernels that need NVIDIA-only PTX and trap:** `qsa_prompt_union_parity`,
-`cls_encoder_parity`, `pool_encoder_parity`, `dense_ops_parity`, `peer_tile_parity`, `qsa_two_pass_parity`, `qsa_verify_attn_parity`,
+`cls_encoder_parity`, `pool_encoder_parity`, `peer_tile_parity`, `qsa_two_pass_parity`, `qsa_verify_attn_parity`,
 `prefill_fused_refusal_test`, `prefill_hc_up_mix_q_test`, `qsa_seg_parity`.
 
 **Still failing (16), by what they look like:**
