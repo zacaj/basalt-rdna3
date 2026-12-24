@@ -32,6 +32,8 @@
 - Not tested: parallel slots, windows over 16 rows (the split recurrence's limit; needs a drafter),
   `--kv fp16` (its prompt kernel also exceeds 64 KB), `dense_ops_parity` (faults in an earlier, unrelated section).
 
+2026-12-24: phase 3 done (DONE.md): 33 tok/s decode, 660 prefill; matrix-vector decode, native gfx11 attention.
+
 ## Phases
 
 0. **HIP build of the dense engine.** Fix or stub the 13 files, only the paths a GGUF-quant pack runs.

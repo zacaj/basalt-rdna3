@@ -28,9 +28,14 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [dense][feat][qwen27] NEEDS USER: add `qwen35` to `build.sh`'s default MODELS?  Without it `llm basalt` cannot run the 27B
   (README has the separate build).  No drafter yet: `arch/qwen35.py` drops the GGUF's MTP block and packs no DFlash2 (the engine's
   window kernels now take 32 rows).
-- [ ] [dense][perf][qwen27] IQ4_XS / IQ3 speed in the qwen35 dense engine: every matrix goes through `mmq_run`; 13 tok/s decode and
-      ~300 pe (26k) against llama.cpp's 35 and 720.  Profile first; existing decode kernels: `native_mmvq` (IQ4_XS), qwen4exp
-      `dense_tc` (IQ4_XS, IQ3_S).
+- [ ] [dense][perf][qwen27] qwen35 dense speed, what is left after 2026-12-24 (see DONE: ~30 tok/s decode, ~660 pe):
+  * prefill is now ~70% MMQ (`mul_mat_q<type,96>`, IQ4_XS 16.5 s of a 43 s profiled 26k prompt): the general MMQ tuning
+    item below (`mul_mat_q`) applies.
+  * decode attention after a long prompt: `decode_wmma_kernel` is ~570 us a call at 26k cells (16 a token, ~9 ms),
+    latency bound (~15 us a 32-cell chunk).  Prefetching the next chunk into registers made it slower (837 us); unexplored:
+    more splits/less LDS a block for more blocks in flight.
+  * the drafters' attention (`gqa_window_attn`, wide launches) still runs the emulated `decode_mma_kernel`: a gfx11 form
+    needs measuring on a DFlash2 run (qwen4exp).
 - [ ] [dense][feat][fmt][qwen27] thin packs for dense models: `--thin` takes only qwen4exp with routed experts (and NemoChonk).  Needs a pack with
       no `meta.external.experts` and a qwen35 loader that reads the GGUF in place.  After the items above.
 - [ ] [dense][feat][inkling2] onboard+optimize inkling support using /var/mnt/S980-A/export/models/3TB-D/Inkling-2-Mini-UD-IQ3_XXS-unsloth.gguf

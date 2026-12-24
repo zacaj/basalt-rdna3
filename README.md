@@ -13,7 +13,7 @@ Speed against Strata (the other local engine on this card) is mixed: see [Perfor
 | DeepSeek V4.1 Flash | `deepseek41` | IQ1 128G pack | | 48 | 700+ | | |
 | Mistral 5 Nano | `mistral5` | APEX-I-Mini (K-quant trunk, IQ3 experts) + MTP | no KV streaming (same as upstream); 2 slots work | 120 | 1900 | | |
 | Muse Glimmer 1.5 (30B dense) | `museglimmer` |  meta's INT4-Q4_K GGUF + DFlash 2 | slow prefill, limited quant support | 65 | 600 | | |
-| Qwen3.8-27B (dense) | `qwen35` | unsloth IQ4_XS GGUF, no drafter | unoptimized, about a third of llama.cpp's speed (35 tg, 720 pe without drafting); no MTP; 2 slots work; not in the default build | 13 | 300 | | |
+| Qwen3.8-27B (dense) | `qwen35` | unsloth IQ4_XS GGUF, no drafter | close to llama.cpp (35 tg, 720 pe without drafting); no MTP; 2 slots work; not in the default build | 33 | 660 | | |
 
 Other architectures (`hy4flash`, `inkling2`, `ernie55`, `gemma4`, `glm5next`) are untested.
 

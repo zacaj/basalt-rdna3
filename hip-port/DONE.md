@@ -4,6 +4,31 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [dense][perf][qwen27] IQ4_XS / IQ3 speed in the qwen35 dense engine (2026-12-24; 27B UD-IQ4_XS, 7900 XT, int8 KV,
+  served, `bench.py` without drafting, tok/s; llama.cpp on the same GGUF: 35 / 720):
+
+  | | code decode | prose decode | 26k prompt read | decode after it |
+  |---|---|---|---|---|
+  | before | 13.4 | 13.4 | 305 | 9.2 |
+  | after | 33.2 | 33.1 | 660 | 25.6 |
+
+  * Decode (`cd82514f7`, `4116c149a`): every matrix ran MMQ with an 8-column tile for one row (93% of the decode).  Windows
+    of up to 8 rows now quantize to q8_1 and run matrix-vector kernels for every GGUF quant (`native_mmvq`, or `iq_mmvq`
+    for IQ4_XS, IQ3_XXS/S, IQ2, Q2_K: IQ4_XS is 58 vs 71 us a call there).  `BASALT_DENSE_MMVQ=0`: as before.  A column's
+    bits do not depend on the window up to 8 rows.  Greedy replies were text-identical to MMQ's.
+  * Prompt attention (`e2c59ab88`): the int8 kernel ran on emulated m16n8k32 int8 MMAs, 60% of a 26k prompt's time (53 s
+    profiled).  Native gfx11 WMMA (`gqa_prompt_wmma.cuh`): 7.6 s, and closer to FP64 (6.9e-4 vs 1.05e-2 against the
+    int8-rounded queries).  Cost: a row moves by 1-2 ulp with the chunk length (fp16 WMMA is not exact on zero operands;
+    KNOWN_FAILING_TESTS.md).
+  * Decode attention (`866bdaa62`): the same emulation, 2.3 ms a call at 26k cells (17 layers: ~39 ms a token).  Native
+    gfx11 form (`gqa_decode_wmma.cuh`, same splits and partials, the merge kernel unchanged) for causal rows of every K/V
+    format: 1 row x 12k cells 860 -> 264 us, 8 rows 4.2 -> 0.69 ms.  Also passes bitwise checks the old kernel failed
+    (queries at a 4-byte offset, ntl=1 device segments).  Drafter windows stay on the old kernel.  `BASALT_GQA_EMU=1`: the
+    old kernels for both.
+  Checked: greedy replies (3 short, one 3.4k prompt) and two concurrent slots match solo; `gqa_attn_parity` (only its
+  known and new prefix checks fail), `gqa_window_parity`, `gqa_far_parity`, `dense_kv_k8v5_parity`, `dense_ops_parity`
+  pass.  Not tried: k8v5 or fp16 served, qwen35moe/inkling2 (they also use these attention kernels).
+
 - [x] [dense][feat][qwen27] the four leftovers of the HIP dense engine (qwen35, 2026-12-24; IQ4_XS pack):
   * Windows over 16 rows: the split GDN recurrence (AMD's only one for a lone window) now takes up to 32.  This was not only a
     drafter matter: a served second turn ending in an assistant prefill reads a tail of 17-32 rows as the first decode window and
