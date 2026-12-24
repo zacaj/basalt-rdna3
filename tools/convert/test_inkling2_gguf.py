@@ -44,7 +44,8 @@ def _random_blocks(rng: np.random.RandomState, type_name: str, n_values: int) ->
 
 
 def _write_synthetic_inkling2_gguf(path: pathlib.Path, mode: str = "BF16", head: str = "BF16",
-                                   exp_modes: list[str] | None = None, pre: str | None = None) -> None:
+                                   exp_modes: list[str] | None = None, pre: str | None = None,
+                                   exp_pairs: list[tuple[str, str]] | None = None, gu_scaled: bool = False) -> None:
     """Create a tiny valid inkling2_loop GGUF (2 layers, 2 experts, hidden=64 (MIXED: 256), inter=64).
 
     `head` sets the embedding/head type (unsloth's UD GGUFs ship Q8_0), `exp_modes` gives a type per expert layer
@@ -130,6 +131,9 @@ def _write_synthetic_inkling2_gguf(path: pathlib.Path, mode: str = "BF16", head:
             gw.add_raw(name, shape, "Q4_K", b"\x00" * (arr.size // 256 * 144))
         else:
             gw.add_raw(name, shape, fmt, _random_blocks(rng, fmt, arr.size))
+            if gu_scaled and name.endswith("ffn_gate_up_exps.weight"):
+                gw.add_raw(name[: -len(".weight")] + ".scale", [n_expert], "F32",
+                           np.asarray([2.0 ** -(e + 1) for e in range(n_expert)], dtype="<f4").tobytes())
 
     mixed = mode == "MIXED"
     add_mat("token_embd.weight", [hidden, vocab_padded], head)
@@ -155,7 +159,7 @@ def _write_synthetic_inkling2_gguf(path: pathlib.Path, mode: str = "BF16", head:
         add_mat(f"blk.{l}.ffn_norm.weight", [hidden], "F32")
         add_mat(f"blk.{l}.ffn_gate_inp.weight", [hidden, n_expert], "F32")
         add_mat(f"blk.{l}.exp_probs_b.bias", [n_expert], "F32")
-        gu_fmt, dn_fmt = MIXED_EXPERTS[l] if mixed else (exp_fmt, exp_fmt)
+        gu_fmt, dn_fmt = exp_pairs[l] if exp_pairs else MIXED_EXPERTS[l] if mixed else (exp_fmt, exp_fmt)
         add_mat(f"blk.{l}.ffn_gate_up_exps.weight", [hidden, 2 * inter, n_expert], gu_fmt)
         add_mat(f"blk.{l}.ffn_down_exps.weight", [inter, hidden, n_expert], dn_fmt)
         if l == 1:
@@ -378,6 +382,39 @@ class Inkling2GgufTest(unittest.TestCase):
             m = ModelFile(out)
             self.assertIn("0 40 40 ", m.read("experts.layout").decode())
             self.assertTrue(m.verify("experts"))
+
+    @needs_regex
+    def test_iq_gate_up_beside_nvfp4_down(self):
+        """unsloth's UD files put a scaled i-quant gate/up beside NVFP4 down: the gate/up scale goes into each block's
+        FP16 step, the down's into the tail {1, 1, s_down, 0}."""
+        with tempfile.TemporaryDirectory() as d:
+            td = pathlib.Path(d)
+            src, out = td / "tiny-ud.gguf", td / "tiny-ud.basalt"
+            _write_synthetic_inkling2_gguf(src, "MIXED", exp_pairs=[("IQ3_XXS", "NVFP4")] * 2, gu_scaled=True)
+            r = self._run_convert(src, out)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            m = ModelFile(out)
+            layout = [ln for ln in m.read("experts.layout").decode().splitlines() if not ln.startswith("#")]
+            self.assertEqual([ln.split()[1:3] for ln in layout], [["18", "40"]] * 2)
+            g = GGUFFile(src)
+            tensors = {t.name: t for t in g.tensors}
+
+            def raw(name):
+                t = tensors[name]
+                return H.pread(str(src), g.data_start + t.offset, t.expected_bytes())
+
+            experts = m.read("experts")
+            off, blob = int(layout[0].split()[3]), int(layout[0].split()[4])
+            gu, dn = raw("blk.0.ffn_gate_up_exps.weight"), raw("blk.0.ffn_down_exps.weight")
+            sc = np.frombuffer(raw("blk.0.ffn_down_exps.scale"), dtype="<f4")
+            for e in range(2):
+                got = experts[off + e * blob:off + (e + 1) * blob]
+                blocks = np.frombuffer(gu[e * len(gu) // 2:(e + 1) * len(gu) // 2], dtype=np.uint8).copy().reshape(-1, 98)
+                step = blocks[:, :2].copy().view("<f2").astype(np.float32) * np.float32(2.0 ** -(e + 1))
+                blocks[:, :2] = step.astype("<f2").view(np.uint8)
+                want = (blocks.tobytes() + bytes(dn[e * len(dn) // 2:(e + 1) * len(dn) // 2])
+                        + np.array([1.0, 1.0, sc[e], 0.0], dtype="<f4").tobytes())
+                self.assertEqual(got, want)
 
     @needs_regex
     def test_pretokenizer_normalized_to_inkling2(self):
