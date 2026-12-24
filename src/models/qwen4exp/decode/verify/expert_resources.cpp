@@ -65,6 +65,13 @@ bool Verifier::dm_init(std::string& err) {
     const auto& lay = basalt::kernels::cpu::expert_layout();
     const char* why = nullptr;
     bool fine = false;   // the planner is off because nothing needs it
+    // The device plan sends every miss to the CPU pool; the host plan also has the GPU read a share over PCIe.
+    if (basalt::core::exp_flag("dm_tail", 1) == 0) {
+        basalt::log::info("basalt verify", "the device-planned MoE tail is off (--exp dm_tail=0)");
+        route_tail_skip_ = 0;
+        route_prior_ = 0.0f;
+        return true;
+    }
     const bool peers = peer_ != nullptr || !xpeers_.empty();
     const int64_t layer_end = le_ < 0 ? g.n_layers : le_;
     // a split stage's slot table covers its own cache, and the upload reads every layer's slot ids, so a width the

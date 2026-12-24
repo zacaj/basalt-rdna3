@@ -155,13 +155,14 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [feat][qwen4] `gdn_window` `rec_tree32`, `dec_gdnf` fused recurrences and the qsa cluster top-k (`query_active_clusters` -> `kUnsupported`): thread-block clusters, no RDNA3 form (no DSMEM); the unfused path runs.
 - [ ] [feat][mistral5] `--gpu-mode tensor` two-card TP2 (`plan_tp2`, `gdp_scan_tc`, `prefill_tp2_ops`, `tp_ops`, `tp_ar_wire`): refused with an error on HIP; every `asm` there is `BASALT_HIP_BODY_UNPORTED`.  Single-card box, so low.
 - [ ] [feat] `vmm::alloc_host` all-devices form is a stub on HIP.
-- [ ] [perf][decode][qwen4] spliced thin packs (`convert.py --splice --experts-from`, the donor's experts in its own
-  GGUF) never have the GPU read missed experts over PCIe: decode shows `pcie=0.0%`, while the base IQ3_XXS thin pack
-  streams 2-16% of the routed experts that way and so leaves fewer for the CPU (RTX 5060 Ti, CUDA, 2026-12-24; same
-  profile and expert count, VRAM hit share equal).  The spliced STQ 4.0 and EXL3 4.17 packs show 0% too.  Cause not
-  confirmed: `pcie_ok` (expert_dispatch.cpp) needs `FileExpertSource::pcie_layer`, a device alias of the experts'
-  mapping or a pinned RAM copy, which the donor shard may not get; STQ's per-expert layout is excluded by the same line.
-  Not checked on HIP.  Until then a comparison against the base pack favours the base.
+- [ ] [perf][decode][qwen4] native packs (thin, spliced, trellis) never have the GPU read missed experts over PCIe:
+  decode shows `pcie=0.0%`.  Cause: the device-planned MoE tail marks each routed expert as VRAM or CPU only, and
+  `ExpertDispatch` takes the PCIe share only in its host-planned branch.  `--exp dm_tail=0` turns the tail off:
+  a Gyro (TQ2_T) Flash-Next thin pack went 34 -> 41.5 t/s with 4-9% of routed experts over PCIe (RTX 5060 Ti + 8-core
+  Zen+, CUDA, 2026-12-24, MTP, 8 x 500 tokens).  An IQ3_XXS Flash-Next thin pack went 45.5 -> 49.3 t/s
+  (7-12% over PCIe; 32k context).  Still to do: teach the device plan the PCIe share, or pick the host
+  plan by itself where it is faster.  Not measured on HIP or on a fast CPU.  STQ's per-expert layout is excluded from
+  the PCIe share as well (`has_per_expert`).
 - [ ] [perf][decode][exl3][qwen4] the STQ packs with a rate per expert (2.0 and 3.0 bpw, spliced `-same-*` packs) miss
   far more than their slot count implies: with the same experts asked into VRAM (shipped profile) the hit rate is 77-78%
   against 89% at 5,900 and 32-38% against 55-57% at 1,024, and decode falls to about half on the short code and edit
