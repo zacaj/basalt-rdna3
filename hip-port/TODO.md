@@ -21,11 +21,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [hygiene] NEEDS USER: add `-Werror=return-type` to the HIP build (a CMake change).  Two `bool` functions without
   a `return` shipped as undefined behaviour and crashed every teardown (see DONE, "serve shutdown SIGSEGV"); clang only
   warns.  All 609 engine sources are clean of it on 2026-12-24.
-- [ ] [perf][mtp][kv][qwen4] view the draft K/V stores in place when `kv-resident` is set.  `view_stores_possible` needs window >= max-context,
-  so with a windowed K/V every draft switch between slots copies the sequence's draft K/V into the working K/V (`copy_pages`).  Since
-  `kv_copy_rows` (2026-12-23) that is cheap: two slots draft in 6-8 ms a window, ~4 ms of it GPU draft work, so expect at most ~10%.
-- [ ] [perf][mtp][qwen4] MTP draft chain is off (`cond_off_`, conditional graph nodes unavailable on HIP).  Checked 2026-12-23 (code): still true;
-  slots.cpp sets `cond_off_` when `capture_cond` fails (~line 201) and drafts then run on per-step graphs.
 - [ ] [perf][mistral5] run code -j 1+2 bench with 150k context per, see if parallel 2 gains speed
 - [ ] [dense][feat][qwen27] HIP dense engine (`hip-port/plan-qwen27-gguf.md`; runs the unsloth IQ4_XS GGUF pack).  Left: windows over
       16 rows (split recurrence, so no drafter), `--kv fp16` prompt kernel over 64 KB, `dense_ops_parity`, parallel slots untested.

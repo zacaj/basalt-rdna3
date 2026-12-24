@@ -4,6 +4,15 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [perf][mtp][kv][qwen4] view the draft K/V stores in place with `kv-resident` (2026-12-24): measured, not done, nothing to
+  gain.  Upper bound measured with `mtp-window 0` (the stores are then viewed in place, and two slots draft in one pass)
+  against the default windowed copy, served IQ3_XXS MTP `spec 4`, 2 slots, old/new/new/old: code+prose combined 150.0 / 149.0
+  -> 148.0 / 140.0 tok/s, code-25k x2 77.8 / 63.2 (stall) -> 75.9 / 76.2, acceptance unchanged.  Kernel trace: `copy_rows_kernel`
+  is 0.13% (short prompts) and 0.05% (25k) of the two-slot window.
+- [x] [perf][mtp][qwen4] MTP draft chain off on HIP (no conditional graph nodes, per-step graphs; 2026-12-24): measured, not
+  done.  GPU idle between a draft step and the next (`mtp_step_end` -> next step's first kernel: the whole host round trip)
+  is 10 ms of 4.77 s = 0.2% of a one-slot decode window (median 29 us a step), 0.18% with two slots, 0.07% on code-25k.
+  Logs: `~/tmp/llama-ab/basalt-items1617/` (`analyze.py`, `gaps.py`).
 - [x] [bug][serve][qwen4][swift] serve shutdown SIGSEGV (`basalt crash: error: SIGSEGV at 0x1 in idle`), and the same
   SIGSEGV after the two K/V errors below.  Cause: `vmm::release_range` / `vmm::release` were `bool` functions with no
   `return`; clang emitted no `ret`, so execution ran on into `vmm::map`, whose `ret` jumped to 0x1 at every VRAM range
