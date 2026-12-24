@@ -403,7 +403,12 @@ int main(int argc, char** argv) {
             ck(cudaMemcpyAsync(b.data(), y1, b.size() * 4, cudaMemcpyDeviceToHost, s), "vhead");
             ck(cudaStreamSynchronize(s), "vhead sync");
             long top_bad = 0, below = 0, above_kth = 0, n_exact = 0;
-            const bool width_bad = std::memcmp(b.data(), first.data(), b.size() * 4) != 0;
+#if defined(__HIP_PLATFORM_AMD__)
+            const bool screens = nc <= 4;   // past 4 columns q80p_vhead runs every row exactly there
+#else
+            const bool screens = true;
+#endif
+            const bool width_bad = std::memcmp(b.data(), screens ? first.data() : one.data(), b.size() * 4) != 0;
             for (int c = 0; c < nc; ++c) {
                 const float* e = &one[(size_t) c * rows];
                 const float* v = &b[(size_t) c * rows];
@@ -421,7 +426,7 @@ int main(int argc, char** argv) {
                 }
             }
             rescored[(size_t) ki * (kMaxT + 1) + nc] = (double) n_exact / nc;
-            const bool no_prune = K > 0 && rows >= 4096 && (double) n_exact / nc >= 0.5 * rows;
+            const bool no_prune = screens && K > 0 && rows >= 4096 && (double) n_exact / nc >= 0.5 * rows;
             const bool bad = top_bad || below || above_kth || width_bad || no_prune;
             if (K == 0)
                 std::printf("q80p_vhead K 0 ncols %d: %s (columns not the exact head %ld, column differs from one column %d)\n",

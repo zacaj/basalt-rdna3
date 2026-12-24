@@ -366,16 +366,10 @@ void launch_wide_tiles(const void* w, const void* x, float* y, int n_out, int nc
 
 // A single column group uses one compute warp. Give it one row tile so another block can load while
 // that warp reduces. With more column groups, share the activation fragments across two tiles.
-// HIP always takes one tile: gfx11 has 64 KiB of LDS, two tiles of the 2048-wide head are 73 KiB (the tiles are
-// independent: the same bits).
 template <int NB>
 void launch_wide(const void* w, const void* x, float* y, int n_out, int ncols, cudaStream_t s) {
-#if defined(__HIP_PLATFORM_AMD__)
-    launch_wide_tiles<NB, 1>(w, x, y, n_out, ncols, s);
-#else
     if (ncols <= 8) launch_wide_tiles<NB, 1>(w, x, y, n_out, ncols, s);
     else launch_wide_tiles<NB, 2>(w, x, y, n_out, ncols, s);
-#endif
 }
 
 // ---- the screen
@@ -834,6 +828,13 @@ void q80p_unpack(void* rows, int n_in, int64_t n, void* stream) {
 }
 
 void q80p_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // gfx11: the rows kernel at any width, 8 columns a launch (the wide pass's bits).  The wide pass's int8 MMA is
+    // emulated there: 36 GB/s of head against the rows kernel's 500 (19 ms against 1.3 a pass).
+    for (int c = 0; c == 0 || c < ncols; c += 8)   // a bad shape reaches dispatch's error
+        dispatch(weights, (const uint8_t*) x_q8_1 + (size_t) c * (n_in / 32) * sizeof(Q81Block), y + (size_t) c * n_out, n_in,
+                 n_out, std::min(8, ncols - c), nullptr, nullptr, stream, "q80p_mmvq", n_out);
+#else
     if (ncols <= kWideFrom - 1) {
         dispatch(weights, x_q8_1, y, n_in, n_out, ncols, nullptr, nullptr, stream, "q80p_mmvq", n_out);
         return;
@@ -847,6 +848,7 @@ void q80p_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int 
     if (n_in == 2048) launch_wide<64>(weights, x_q8_1, y, n_out, ncols, s);
     else launch_wide<80>(weights, x_q8_1, y, n_out, ncols, s);
     check("q80p_mmvq");
+#endif
 }
 
 size_t q80p_vhead_scratch_bytes() { return sizeof(VScratch); }
@@ -857,6 +859,11 @@ void q80p_vhead(const void* weights, const void* x_q8_1, float* y, int n_in, int
         basalt::log::error("basalt", "q80p_vhead: no list length");
         std::exit(1);
     }
+#if defined(__HIP_PLATFORM_AMD__)
+    // gfx11: past 4 columns the screen takes 2-3x the exact pass (3.1 ms against 1.7 at 5, a 248k x 2048 head), so
+    // every row is exact.  A split's screen stays: its two sides work from the thresholds.
+    if (ncols > 4 && ncols <= 8 && n_screen < 0 && link_pub == nullptr && link_sub == nullptr) k = nullptr;
+#endif
     dispatch(weights, x_q8_1, y, n_in, n_out, ncols, k, scratch, stream, "q80p_vhead", n_screen < 0 ? n_out : n_screen,
              link_pub, link_sub);
 }

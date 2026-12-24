@@ -30,6 +30,7 @@ void q80p_mmvq_rows(const void* weights, const int32_t* rows, const void* x_q8_1
                     void* stream);
 
 /// The two-stage head over 1..8 columns.  `k` (device): the exact list's length, 1..64; 0 runs every row exactly.
+/// On AMD, 5..8 columns without a split run every row exactly whatever `k` says (faster there).
 /// `scratch`: q80p_vhead_scratch_bytes(), zeroed once before first use (each call leaves it zeroed).
 /// `n_screen` (two-stage only): the rows [0, n_screen) are screened and scored as above; the entries of rows
 /// [n_screen, n_out) are set to -inf, for another card's share of the head.  `link_pub` / `link_sub`: the split's link
