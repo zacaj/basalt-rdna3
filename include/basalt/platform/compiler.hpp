@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 
 #if defined(__x86_64__) || defined(_M_X64)
 #define BASALT_ARCH_X86 1
@@ -155,6 +156,20 @@ inline float f16_round(float x) {
     return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtps_ph(_mm_set_ss(x), _MM_FROUND_TO_NEAREST_INT)));
 #else
     return (float) (_Float16) x;
+#endif
+}
+
+/// The half nearest to `x` (ties to even), as its 16 bits; f16_round's conversion without the way back.
+inline uint16_t f16_bits(float x) {
+#if defined(BASALT_ARCH_ARM64) && defined(_MSC_VER)
+    return vget_lane_u16(vreinterpret_u16_f16(vcvt_f16_f32(vdupq_n_f32(x))), 0);
+#elif defined(_MSC_VER)
+    return (uint16_t) _mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(x), _MM_FROUND_TO_NEAREST_INT));
+#else
+    const _Float16 h = (_Float16) x;
+    uint16_t b;
+    std::memcpy(&b, &h, 2);
+    return b;
 #endif
 }
 

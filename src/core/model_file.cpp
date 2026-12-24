@@ -3,6 +3,7 @@
 #include "basalt/core/model_file.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
@@ -978,9 +979,8 @@ bool quantize_hc8(const std::string& name, uint32_t rows, uint32_t cols, Value v
                 x[i] = value((size_t) r * cols + g * 32 + i);
                 amax = std::max(amax, std::fabs(x[i]));
             }
-            const _Float16 h = (_Float16) (amax / 127.0f);
-            std::memcpy(&sc[(size_t) r * c.srow + g], &h, 2);
-            const float s = (float) h;
+            sc[(size_t) r * c.srow + g] = platform::f16_bits(amax / 127.0f);
+            const float s = platform::f16_round(amax / 127.0f);
             for (int i = 0; i < 32; ++i)
                 q[(size_t) r * cols + g * 32 + i] =
                     s > 0 ? (int8_t) std::clamp(std::nearbyint(x[i] / s), -127.0f, 127.0f) : (int8_t) 0;
