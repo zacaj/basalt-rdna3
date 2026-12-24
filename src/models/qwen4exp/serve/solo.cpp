@@ -250,7 +250,7 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
 Result Engine::solo_kept(int keep) {
     std::string e;
     solo_kept_ = keep;
-    if (solo_T_ > 1 && solo_own_) solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
+    if (solo_T_ > 1 && solo_own_) solo_cum(solo_b_).observe(solo_conf_, solo_T_ - 1, keep - 1);
     if (solo_rule_on_) solo_rule_.observe(solo_own_ ? solo_T_ - 1 : 0, solo_own_ ? keep - 1 : 0);
     if (solo_rule_on_ && solo_rule_.use_top1 && solo_T_ == 1) {   // a window without drafts: the target's confidence
         float lp[basalt::kernels::kLogprobStride];
@@ -276,8 +276,8 @@ Result Engine::solo_draft(int32_t anchor, int64_t pos, int n) {
     const int a = solo_kept_ - 1;
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
     solo_out[a] = anchor;
-    mtp.set_cum_th(solo_cum_.th());
-    mtp.set_host_th(solo_cum_.th());
+    mtp.set_cum_th(solo_cum(solo_b_).th());
+    mtp.set_host_th(solo_cum(solo_b_).th());
     if (solo_rule_on_) {
         // a round runs from one draft's start to the next's: its chain and the window it drew, priced by that
         // window's rows (timed from window start to window start, a window's drafts would price the one before it)

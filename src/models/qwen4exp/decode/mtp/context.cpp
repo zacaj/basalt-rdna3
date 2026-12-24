@@ -23,6 +23,7 @@ void MtpDrafter::note_candidates(const int32_t* ids, int n) {
 }
 
 void MtpDrafter::begin_request(const int64_t* prompt, int64_t n) {
+    tier2_recent_ = 0;   // the head's second tier starts off again, as for the first request
     if (dead_ || n_xcap_ == 0) return;
     const OnDevice on_device(device_);
     for (int32_t t : xlist_) in_sub_[(size_t) t] = 0;

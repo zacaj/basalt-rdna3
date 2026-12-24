@@ -733,7 +733,17 @@ private:
         solo_drawn_slot_ = solo_drawn_anchor_ = -1;
         solo_drawn_pos_ = -1;
     }
-    basalt::core::DraftCumAdapt solo_cum_{draft_table()};
+    std::vector<basalt::core::DraftCumAdapt> solo_cums_;   // each slot's solo windows' draft threshold
+    basalt::core::DraftCumAdapt& solo_cum(int slot) {
+        const size_t b = slot > 0 ? (size_t) slot : 0;
+        while (solo_cums_.size() <= b) solo_cums_.emplace_back(draft_table());
+        return solo_cums_[b];
+    }
+    // a new request in the slot: nothing its drafting learned from the earlier ones stays
+    void reset_solo_draft(int slot) {
+        solo_cum(slot) = basalt::core::DraftCumAdapt(draft_table());
+        if (solo_rule_slot_ == slot) reset_solo_rule(-1);
+    }
     // --exp mtp_rule=1: the cost-aware draft rule (DraftRule) for the solo windows' chains and windows
     bool solo_rule_on_ = false;
     bool solo_skip_on_ = false;   // mtp_skip: a round makes no drafts when the rule expects none to pay

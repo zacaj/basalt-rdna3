@@ -58,6 +58,7 @@ void Session::reset() {
     since_draft_ = 0;
     n_dr_ = 0;
     clear_drawn();
+    e_.reset_solo_draft(b_);
 }
 
 // a start without slots (a KV format whose windows cannot batch) runs the verifier's solo windows: no batch rows
@@ -607,7 +608,7 @@ int Session::own_window(const float* chance, int n) const {
     const int cap = (e_.df_on || e_.dm_on) ? e_.S : e_.S_mtp;
     if (solo_now() && e_.solo_rule_on_ && !e_.df_on && !e_.dm_on) return basalt::core::DraftRuleAdapt::window(e_.solo_rule_now_, chance, n, cap);
     int T = 1;
-    const basalt::core::DraftCumAdapt& cum = solo_now() ? e_.solo_cum_ : cum_;
+    const basalt::core::DraftCumAdapt& cum = solo_now() ? e_.solo_cum(e_.solo_b_) : cum_;
     // DMTP has already paid for both T1 and the parallel block. Keep more of that block when the extra verification
     // rows cost less than another round. The 0.7 on every block drafter is the factor a sweep of 0.5-1.4 on a RTX 5090
     // put at the best conversation and prose rates (+2% and +3.5%) with structured output level.
@@ -900,6 +901,7 @@ int64_t Session::prompt_checkpoint_rows() const {
 // Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are
 // lent from the expert cache for the part and stay lent until end_prompt, while the read goes on in more parts.
 Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
+    if (!reading_) reset();   // the request's first part
     clear_drawn();
     std::string err;
     // any read that is not beside a round settles the last window's commit first: on a layer split the later stages commit at
