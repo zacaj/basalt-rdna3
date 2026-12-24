@@ -155,6 +155,9 @@ if(BASALT_BACKEND STREQUAL "HIP")
   include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/hip_shim)
   include_directories(${BASALT_ROCM_ROOT}/include)
   add_compile_definitions(BASALT_HIP=1 __HIP_PLATFORM_AMD__=1)
+  # clang only warns on a value-returning function that falls off its end, and it then runs into whatever follows: two
+  # such functions once crashed every teardown
+  add_compile_options($<$<COMPILE_LANGUAGE:C,CXX,HIP>:-Werror=return-type>)
   string(APPEND CMAKE_HIP_FLAGS " -DOCML_BASIC_ROUNDED_OPERATIONS -include \"${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/hip_shim/cuda_runtime.h\"")
   set(_gpu_runtime_target basalt_hip_runtime)
   set(_gpu_include_directories ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/hip_shim ${BASALT_ROCM_ROOT}/include)
