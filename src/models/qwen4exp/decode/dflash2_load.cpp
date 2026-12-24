@@ -300,6 +300,11 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         m.w = w;
         if (type == "BF16") return m;
         if (type == "NVFP4_PLANES") {
+#if defined(__HIP_PLATFORM_AMD__)
+            err = "dflash2: " + name + " is NVFP4 planes, which the AMD build cannot run: attach the drafter with "
+                  "convert.py --drafter-q8";
+            return m;
+#endif
             const Json* sc = tens->get(name)->get("scale");
             if (sc == nullptr || !sc->is_number() || !kernels::nvfp4p::fits(rows, K)) {
                 err = "dflash2: NVFP4 tensor " + name + " lacks its scale or has a shape the engine does not run";

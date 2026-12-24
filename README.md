@@ -9,7 +9,7 @@ Speed against Strata (the other local engine on this card) is mixed: see [Perfor
 | Model | Architecture  | Tested On | Issues | tg/s @600 | pe/s @ 25k | Strata tg | pe |
 |---|---|---|---|---|---|---|---|
 | Qwen3.8 Flash-Next | `qwen4exp` | IQ3_XXS + MTP | | 105 | 2400 | 105 | 2000 | 
-| Qwen4-35B-A3B | `qwen4exp` | IQ3_XXS, IQ4_XS, EXL3 and Q5_K_M + MTP.  | slow performance with max-running>1 & spec>1, DFlash2 broken | 180 | 4000 | 140 | 3300 |
+| Qwen4-35B-A3B | `qwen4exp` | IQ3_XXS, IQ4_XS, EXL3 and Q5_K_M + MTP.  | DFlash2 runs but is mostly slower than MTP | 180 | 4000 | 140 | 3300 |
 | DeepSeek V4.1 Flash | `deepseek41` | IQ1 128G pack | | 48 | 700+ | | |
 | Mistral 5 Nano | `mistral5` | APEX-I-Mini (K-quant trunk, IQ3 experts) + MTP | no parallel slots or KV streaming (same as upstream) | 120 | 1800 | | |
 | Muse Glimmer 1.5 (30B dense) | `museglimmer` |  meta's INT4-Q4_K GGUF + DFlash 2 | slow prefill, limited quant support | 60 | 600 | | |

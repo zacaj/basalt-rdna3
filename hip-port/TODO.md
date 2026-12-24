@@ -6,6 +6,7 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Todos (higher priority first)
 
+- [ ] [feat][stq][qwen4] test /mnt/3TB-D/models/Qwen4-35B-A3B-STQ-4.000bpw-24GB-florian862-art.basalt
 - [ ] [correctness][perf][qwen4] `q80_vhead.cu`: upstream dropped `kWideMt`; the fork's HIP `kWideMt=1` (keeps the q80p wide pass within 64 KiB LDS) was not re-applied in the rebase.  Check the
       wide pass's shared memory on gfx11 (may fail to launch or lose occupancy), re-apply if needed.
 - [ ] [feat][perf][mistral5] vocab-proxy head (`mx_vhead`: `mx_vscore_kernel`, `mx_packed32`): `mx_vhead_supported` returns false on HIP, so decode scores the full head.  A gfx11 port
@@ -14,24 +15,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
       attend (`wmma_i32_16x16x16_iu8`), and less precise on extreme data: upstream's new `test_attend_stress` fails (max_rel ~8e-2, see KNOWN_FAILING_TESTS.md).
 - [ ] [perf][kv][glimmer][qwen4] FP4 KV decode (`kv4_decode8`) is a software E2M1->fp16 decode on HIP (the PTX `cvt.f16x2.e2m1x2` has no gfx11 form): perf unmeasured, check against INT8 KV.
 - [ ] [perf][glimmer] `attn_prompt` on HIP runs `attn_decode` per row (no flash-style tile sharing), and upstream's new staged-KV prompt path is bypassed (15 `prompt staged` checks in `museglimmer_kv_nvfp4_parity` fail by design): long prompt chunks cost more than needed.
-- [ ] [bug][dflash2][serve][qwen4][swift] Fix DFlash2 support- the engine's `--serve` mode aborts on the first prompt read with speculation on, dflash2 packs:
-      `tools/greedy_identity.py` (its BASE is `--spec 7`) - both Qwen4-35B-A3B-IQ3_XXS-mtp-dflash2 and
-      Swift-Qwen3.8-Flash-Next-IQ3_XXS-mtp-dflash2: "warning: a CUDA error was pending before slot 0's read:
-      invalid argument" then "error: dequant launch: invalid argument" (dequant_bf16.cu - likely a pending async
-      error surfacing at the next sync check).  `--spec 0` runs (bisected 2026-12-17).  Not prompt size (400-token
-      and 8189-token fixtures both crash), not max-context (8192 and 32768 both crash), not QSA prompt attention
-      (reproduces with BASALT_QSA_NATIVE=0, and Q4's union path accepts before attention runs).  The CLI generate
-      mode DOES run the same packs with the default spec (8-round windows) - so the trigger is the serve-mode +
-      spec interaction, or spec 7 itself.  Suspect: the DFlash-2 drafter's AMD path (3-stage BF16 window gemm,
-      commit e207ed04a); dequant_bf16 is that family.  Found while testing the native prompt-attention kernel (W);
-      W's code is not on the crashing path.
-      UPDATE: likely ONE bug, two surfacing points.  With --spec 0 the same engine latches "invalid argument"
-      during the serve-only warmup reads ("prompt path warmed by two internal prompts of 8190 and 4353 tokens",
-      sized off --max-context) - reproduced on the A/B's native-off ref side (pre-W kernel sequence), on FN only
-      (Q4's identical warmup did not latch); VRAM is tight there (a 3.39 GiB buffer ask with 0.90 GiB free).  The
-      spec-7 run latched the same error and surfaced it at dequant's check; spec 0 limped until the window-end
-      drain reported it ("verify: an error latched at the window's end").  The user's serve configs (ctx 200000,
-      kv-resident) don't hit it.
 - [ ] [bug][mtp][serve][qwen4] crash after running prose x5 and code-25k x5 on qwen4-iq3:
       [server] error: engine reported mtp: spilling the working K/V failed
       [server] s1 done  pp=55/0c  tg=0  end=error

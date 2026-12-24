@@ -92,13 +92,13 @@ def nvfp4_fits(shape: list[int]) -> bool:
     return len(shape) == 2 and min(shape) > 0 and shape[0] % 128 == 0 and shape[1] % 64 == 0
 
 
-def section_types(tensors: dict) -> dict[str, str]:
+def section_types(tensors: dict, planes: bool = True) -> dict[str, str]:
     """Each tensor's stored type: the NVFP4 planes where a projection fits, else stored_type's Q8_0 or BF16.  A group
     ({q, k, v} and {gate, up}) takes the planes only when every member fits and falls back as a whole otherwise; fc, o
     and down are decided on their own."""
     def one(name: str, shape: list[int]) -> str:
         kind = stored_type(name, shape)
-        return "NVFP4_PLANES" if kind == "Q8_0" and nvfp4_fits(shape) else kind
+        return "NVFP4_PLANES" if planes and kind == "Q8_0" and nvfp4_fits(shape) else kind
 
     types = {name: one(name, t["shape"]) for name, t in tensors.items()}
     groups = {}
@@ -132,11 +132,11 @@ def round_tensor(name: str, raw: np.ndarray, shape: list[int], kind: str | None 
     return S.q8_0(S._bf16_to_f32(raw).reshape(shape)), kind, None
 
 
-def write_section(path: Path, tensors: dict, out) -> None:
+def write_section(path: Path, tensors: dict, out, planes: bool = True) -> None:
     """The section's bytes into `out` (a binary file), each tensor rounded (round_tensor, at the type section_types
     decided) at a 256-byte boundary; fills in each record's type, offset, bytes and scale."""
     data = np.memmap(path, dtype=np.uint8, mode="r")
-    types = section_types(tensors)
+    types = section_types(tensors, planes)
     at = 0
     for name, t in tensors.items():
         raw = np.asarray(data[t["offset"]:t["offset"] + t["bytes"]]).view(np.uint16)
@@ -230,7 +230,7 @@ def add_dflash2(a, source_record=None) -> None:
     if source_record is not None:
         meta.setdefault("sources", []).append(source_record(src))
     with staged_file(pack.parent, ".dflash2-") as tmp:
-        write_section(src, rec["tensors"], tmp)
+        write_section(src, rec["tensors"], tmp, not a.drafter_q8)
         rec["bytes"] = tmp.tell()
         tmp.close()
         meta["dflash2"] = rec

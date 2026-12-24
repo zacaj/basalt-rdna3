@@ -4,6 +4,22 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [bug][dflash2][serve][qwen4][swift] DFlash2 serve abort, fixed 2026-12-23.  `hipMemset2DAsync` refuses a pitched fill over
+  several VMM mappings (as the 2D copy does), so `qsa_state_zero` cleared nothing and the latched "invalid argument" surfaced
+  later (dequant launch, window end, or a hung verify window); the shim now redoes a refused fill row by row.  Separately, the
+  converter since a42fba1c9 packs the drafter's projections as NVFP4 planes, which AMD has no window GEMM for (segfault in
+  `warm_dflash2_commit`): attach with `convert.py --drafter DIR --drafter-q8`; the AMD loader now refuses NVFP4 planes.
+  Served `bench.py`, 3 runs, 2 slots, MTP vs DFlash2 (spec 8), tok/s (j2 = combined):
+
+  | model | code j1 | prose j1 | code-25k j1 | code j2 | code-25k j2 |
+  |---|---|---|---|---|---|
+  | IQ3_XXS | 172 / 143 | 113 / 90 | 115 / 141 | 202 / 184 | 168 / 170 |
+  | UD-IQ4_XS | 145 / 123 | 100 / 81 | 132 / 129 | 186 / 177 | 180 / 143 |
+  | Heretic Q5_K_M | 136 / 141 | 100 / 92 | 127 / 127 | 163 / 164 | 151 / 137 |
+  | EXL3-4.17 | 119 / 92 | 86 / 47 | 104 / 60 | 131 / 84 | 120 / 87 |
+  | Swift IQ3_XXS | 99 / 75 | 79 / 56 | 83 / 61 | 113 / 90 | 104 / 73 |
+
+  DFlash2 accepts 38-68% of drafts against MTP's 52-83%: keep MTP.  Not looked into: why EXL3's DFlash2 loses so much more.
 - [x] [perf][mtp][serve][qwen4] batch window + 2 slots + speculation at ~30 t/s combined on long prompts, fixed 2026-12-23.
   With `kv-resident` (window < max-context) the draft stores are not viewed in place, so each slot switch copies the sequence's
   draft K/V from its store to the working K/V (`copy_pages`), a strided copy the HIP runtime ran one 2 KB row a dispatch
