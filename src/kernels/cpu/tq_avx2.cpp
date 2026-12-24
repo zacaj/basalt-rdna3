@@ -1,8 +1,8 @@
 // src/kernels/cpu/tq_avx2.cpp - the trellis expert rows on AVX2 + FMA (tq_cpu.hpp), from Strata.  Compiled for AVX2
 // and reached behind cpu_avx2_ok().
 //
-// Per 128-weight block: the states in scalar code (tq_states.hpp), the state-table rows gathered into YMM registers as
-// scalar loads, then per token VPMADDWD against the unpacked int16 activations and a VPHADDD tree that leaves the four
+// Per 128-weight block: the states in scalar code (tq_states.hpp; TQP's by byte shuffles, states_tqp), the state-table
+// rows gathered into YMM registers as scalar loads, then per token VPMADDWD against the unpacked int16 activations and a VPHADDD tree that leaves the four
 // exact sub-block sums, so the float part is the scalar kernel's, lane for lane.  The weights are decoded once per block
 // for all the tokens of the group.
 #include "basalt/kernels/cpu/tq_cpu.hpp"
@@ -10,6 +10,8 @@
 #include "tq_states.hpp"
 
 #include <immintrin.h>
+
+#include <cstring>
 
 namespace basalt::kernels::cpu::tq_detail {
 namespace {
@@ -87,6 +89,33 @@ inline __m256i pairs8(const int16_t* tab, uint32_t s0, uint32_t s1, uint32_t s2,
     return _mm256_set_m128i(_mm_unpacklo_epi64(a2, a3), _mm_unpacklo_epi64(a0, a1));
 }
 
+// The 64 TQP states eight at a time, so no compiler has to unroll the scalar form to make its bit offsets and its
+// modulo constants (MSVC does not: TQP rows took 6x TQ2_T's time there).  States 8 g .. 8 g + 7 start at byte
+// (7 - g) KB, state j of them at bit (7 - j) KB from there: one 16-byte load, one byte shuffle and one variable shift,
+// the same for every group.
+template <int KB>
+inline void states_tqp(const uint8_t* qs, uint16_t* st) {
+    constexpr int NB = 8 * KB, GROUPS = 8;
+    alignas(16) uint8_t buf[NB + 16];
+    std::memcpy(buf, qs, NB);
+    std::memcpy(buf + NB, qs, 16);   // the stream is circular
+    constexpr auto byte = [](int j, int k) { return (char) (((7 - j) * KB >> 3) + k); };
+    const __m256i pick = _mm256_setr_epi8(
+        byte(0, 0), byte(0, 1), byte(0, 2), -1, byte(1, 0), byte(1, 1), byte(1, 2), -1,
+        byte(2, 0), byte(2, 1), byte(2, 2), -1, byte(3, 0), byte(3, 1), byte(3, 2), -1,
+        byte(4, 0), byte(4, 1), byte(4, 2), -1, byte(5, 0), byte(5, 1), byte(5, 2), -1,
+        byte(6, 0), byte(6, 1), byte(6, 2), -1, byte(7, 0), byte(7, 1), byte(7, 2), -1);
+    const __m256i shift = _mm256_setr_epi32((7 * KB) & 7, (6 * KB) & 7, (5 * KB) & 7, (4 * KB) & 7,
+                                            (3 * KB) & 7, (2 * KB) & 7, KB & 7, 0);
+    const __m256i mask = _mm256_set1_epi32((int) kTqStateMask);
+    for (int g = 0; g < GROUPS; ++g) {
+        const __m256i v = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) (buf + (GROUPS - 1 - g) * KB)));
+        const __m256i w = _mm256_and_si256(_mm256_srlv_epi32(_mm256_shuffle_epi8(v, pick), shift), mask);
+        _mm_store_si128((__m128i*) (st + 8 * g),
+                        _mm_packus_epi32(_mm256_castsi256_si128(w), _mm256_extracti128_si256(w, 1)));
+    }
+}
+
 template <int KB>
 void rows_tqp_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt, float* const* out, int r0,
                 int r1) {
@@ -99,12 +128,11 @@ void rows_tqp_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a
         for (int t = 0; t < nt; ++t) acc[t] = _mm_setzero_ps();
         for (int i = 0; i < nb; ++i) {
             const uint8_t* blk = x + (size_t) i * bsz;
-            uint32_t st[64];
-            tq_states_tqp<KB>(blk + 2, st);
+            alignas(16) uint16_t st[64];
+            states_tqp<KB>(blk + 2, st);
             __m256i wv[8];   // wv[2g], wv[2g+1]: the weights of the 32-value group g
-#pragma GCC unroll 4
             for (int g = 0; g < 4; ++g) {
-                const uint32_t* s = st + 16 * g;
+                const uint16_t* s = st + 16 * g;
                 wv[2 * g] = pairs8(tab, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]);
                 wv[2 * g + 1] = pairs8(tab, s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15]);
             }
@@ -112,7 +140,6 @@ void rows_tqp_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a
             for (int t = 0; t < nt; ++t) {
                 const __m256i* q = (const __m256i*) (a[t]->q + 128 * i);
                 int32_t sum[4];
-#pragma GCC unroll 4
                 for (int g = 0; g < 4; ++g) {
                     const __m256i p = _mm256_add_epi32(_mm256_madd_epi16(wv[2 * g], _mm256_load_si256(q + 2 * g)),
                                                        _mm256_madd_epi16(wv[2 * g + 1], _mm256_load_si256(q + 2 * g + 1)));
