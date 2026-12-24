@@ -4,6 +4,25 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [dense][perf][inkling2] first optimization pass (2026-12-24; `bench.py`, 3 runs, tok/s, before -> after):
+
+  | | code | prose | code-25k decode | 25k read |
+  |---|---|---|---|---|
+  | no drafter | 73.3 -> 78.6 | 73.6 -> (not re-run) | 57.2 -> 64.6 | 800 -> 2100 |
+  | DSpark | 98.4 -> 102.0 | 74.2 -> 79.6 | 66.1 -> 73.7 | 800 -> 2110 |
+
+  * Prompt attention (`2a3c6b1ed`, `attn_prompt_wmma.cuh`): the flash kernel ran on emulated m16n8k16 MMAs; native 16x16
+    WMMA: 2.5 -> 25 TFLOP/s in `inkling2_prompt_parity`'s own timing, all four K/V formats, same errors against the CPU
+    reference and `attention_decode`.
+  * INT8 decode attention (`c22e1d5a2`): `v_dot2` for Q K^T and P V, V transposed in LDS, P through LDS instead of a
+    shuffle per key: 108 -> 69 us a launch at 30k cells.  Not bit-identical to before (fp16 query and P); INT8 error
+    against the CPU reference 1.8e-4 -> 2.6e-4; greedy replies the same on 5 of 6 prompts, the sixth parts late.
+  * Tried and dropped: the Q8_0 projections' GEMV (`native_q8p_chain_gemv`) with 16-byte loads a lane in the same chain
+    order: bit-identical, but 72 tok/s before and after (37.6 vs 39.4 us a launch).
+  * The `code-25k` token-count difference (basalt 30827, llama-server 38131) is not a tokenizer fault: the request says
+    `tool_choice: none`, for which basalt renders no tool definitions (`forced_call`); with `auto` it counts 38061.
+  Scripts, traces and logs: `~/tmp/llama-ab/basalt-item22/`.
+
 - [x] [hygiene] `-Werror=return-type` on the HIP build (2026-12-24): clean over the whole build.
 - [x] [dense][feat][inkling2] `inkling2` is in `build.sh`'s default MODELS (2026-12-24, 73 tok/s on `code`; the rule: 40).
 

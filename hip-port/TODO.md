@@ -34,19 +34,17 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
     more splits/less LDS a block for more blocks in flight.
   * the drafters' attention (`gqa_window_attn`, wide launches) still runs the emulated `decode_mma_kernel`: a gfx11 form
     needs measuring on a DFlash2 run (qwen4exp).
-- [ ] [dense][perf][inkling2] next steps (2026-12-24; numbers in DONE):
-  * not profiled yet, neither decode (`code`) nor prefill (`code-25k`: 800 tok/s).  Recipe in CLAUDE.md "Profiling a served
-    model"; scripts `~/tmp/llama-ab/basalt-item22/{rocprof-basalt.sh,profrun.sh,req-code.py}` (written, not run).
-    Candidates: attention is emulated MMA (`attn_split`, int8 caches; the fused cluster kernel is off on HIP, a native
-    gfx11 WMMA form like `gqa_prompt_wmma.cuh` / `decode_wmma_kernel` may apply), the prompt path's TF32 MMA is emulated
-    on fp32 shuffles (`prompt_ops.cu`), the drafter's Q8_0 window products.
-  * `code-25k` prompt counts differ: basalt served 30827 tokens, llama-server refused the same request as 38131 (> 32768).
-    Chat template or tokenizer: compare the two token id lists (raw `/v1/completions` greedy text already matches).
+- [ ] [dense][perf][inkling2] what is left after the 2026-12-24 pass (see DONE):
+  * prefill (~2100 tok/s): `mul_mat_q` is now ~45% of it (the general `mul_mat_q` tuning item below), then the new
+    attention ~16%, the Q8 GEMM ~11%, `ctrl_down_prompt_kernel` ~5%.
+  * decode: `native_q8p_chain_gemv` (the Q8_0 projections) is the largest kernel, ~3.8 ms/token; 16-byte loads a lane in
+    the same chain order gave no speed (bit-identical, reverted), so it is not the load pattern.  Then the expert kernels
+    (IQ3 gate/up and down).  With DSpark, wider windows run that GEMV 3 columns a launch.
   * the pack's DSpark drafter came from a Q8_0 GGUF rounded to BF16; the checkpoint's `mtp.safetensors` may accept more.
     DFlash2 (`convert.py --dflash2`, incoai/Inkling-2-Mini-DFlash2) is untried on AMD: `inkling2_dflash2_parity` stops on
     "fp4 dense: smem: invalid argument".
-  * not covered on HIP: nvfp4 / fp8 KV caches, vision (mmproj), two slots, the NVFP4 pack the NAS runs, `experts.cu`'s
-    tile kernels (fault; only all-NVFP4 / all-MXFP8 packs would use them).
+  * not covered on HIP: nvfp4 / fp8 KV caches served, vision (mmproj), two slots, the NVFP4 pack the NAS runs,
+    `experts.cu`'s tile kernels (fault; only all-NVFP4 / all-MXFP8 packs would use them).
 - [ ] [perf][kv][qwen4][nas] `--max-context` costs decode speed even with `--kv-resident` (found 2026-12-16, MTP pack, `--spec 3`, sampled, 3 seeds): code on the NAS 5060 Ti
   135 tok/s with no context flags, ~125 at max-context 300000, ~108-113 at 400000 (kv-resident 20480 or 32768 makes no difference in that range);
   prose is unaffected.  `--max-context 400000` alone (no kv-resident) is worse: NAS 80 code, 7900 XT 110 code (-23%), 95 prose (-13%).  On the 7900 XT
