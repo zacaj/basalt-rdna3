@@ -25,7 +25,12 @@ __device__ __forceinline__ void mma16816(float (&c)[4], unsigned a0, unsigned a1
 __device__ __forceinline__ void mma16816_h(unsigned (&c)[2], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                            unsigned b1) {
 #if defined(__HIP_PLATFORM_AMD__)
-        BASALT_HIP_BODY_UNPORTED();   // unported PTX: mma.sync.aligned.m16n8k16.row.col.f16.f1
+    // gfx11 has no fp16 accumulator: the fp32-accumulate product from the two fp16 halves, rounded back once
+    float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&c[0]));
+    float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&c[1]));
+    ::basalt::kernels::mma_m16n8k16_f16_acc(lo.x, lo.y, hi.x, hi.y, a0, a1, a2, a3, b0, b1);
+    *reinterpret_cast<__half2*>(&c[0]) = __floats2half2_rn(lo.x, lo.y);
+    *reinterpret_cast<__half2*>(&c[1]) = __floats2half2_rn(hi.x, hi.y);
 #else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
                  : "+r"(c[0]), "+r"(c[1])

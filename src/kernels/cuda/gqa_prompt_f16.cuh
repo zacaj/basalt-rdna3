@@ -21,7 +21,12 @@ namespace {
 // a K/V tile is read once for every head of the group.  Warp w owns rows 16 w .. 16 w + 15.  Cells stream in tiles of
 // 32.  QK^T on fp16 tensor cores with fp32 accumulation; P V on fp16 tensor cores accumulating each 32-cell tile in
 // fp16, added to the fp32 output.  Online softmax in fp32.
-constexpr int PNW = 6, PROWS = 16 * PNW, PBN = 32;
+#if defined(BASALT_HIP)
+constexpr int PNW = 3;   // PromptSmem16 under 64 KiB; 48 query rows still divide by the models' queries per KV head
+#else
+constexpr int PNW = 6;
+#endif
+constexpr int PROWS = 16 * PNW, PBN = 32;
 constexpr int LDH = HD + 8;    // padded fp16 row (halves)
 
 struct PromptSmem16 {
