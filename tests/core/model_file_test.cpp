@@ -553,7 +553,7 @@ int main() {
                   "a missing shard is refused, not searched for: " + e3);
             ModelFile r4;
             const std::string e4 = try_open(good_meta, "r4.basalt", r4, true);
-            check(e4.find("also a gguf or experts section") != std::string::npos, "meta.external with a gguf section is refused: " + e4);
+            check(e4.find("also a gguf section") != std::string::npos, "meta.external with a gguf section is refused: " + e4);
             // an absolute path is taken as given
             ModelFile r5;
             const std::string e5 = try_open(meta_for((td / "s0.gguf").string(), 4096, fnv(s0, 64)), "r5.basalt", r5);
