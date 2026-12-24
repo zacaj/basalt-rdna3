@@ -282,8 +282,12 @@ nvcc's `--use_fast_math` does neither.  `BASALT_FAST_MATH_FLAG` is now the nvcc-
 reference, tolerance 1e-4 on AMD), `qsa_prompt_attn_parity` (formats the device refuses or that need NVFP4 are reported SKIPPED).
 
 **DISABLED on HIP (`basalt_gpu_test_nvidia_only`, "Not Run (Disabled)"): kernels that need NVIDIA-only PTX and trap:** `qsa_prompt_union_parity`,
-`cls_encoder_parity`, `pool_encoder_parity`, `peer_tile_parity`, `qsa_two_pass_parity`, `qsa_verify_attn_parity`,
+`cls_encoder_parity`, `pool_encoder_parity`, `peer_tile_parity`, `qsa_two_pass_parity`,
 `prefill_fused_refusal_test`, `prefill_hc_up_mix_q_test`, `qsa_seg_parity`.
+
+`qsa_verify_attn_parity` is registered on HIP again since 2026-12-24 and passes all 20 cases: its INT8 two-row packets
+differed from the rows alone because an fp16 WMMA is off by 1 ulp when a zero operand meets a nonzero one, and past a
+shorter row's end P = 0 met the longer row's V.  V is now zeroed per lane past each row's own entries.
 
 **Still failing (16), by what they look like:**
 - NVFP4, no RDNA3 path (gate): `qsa_dec_fused_fp4_parity`, `qsa_dec_fused_fp4_split_parity`.

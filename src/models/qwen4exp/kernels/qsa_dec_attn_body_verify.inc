@@ -402,11 +402,19 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
                     const int4 pb2[2] = {make_int4((int) pbw[0], (int) pbw[1], (int) pbw[2], (int) pbw[3]),
                                          make_int4((int) pbw[4], (int) pbw[5], (int) pbw[6], (int) pbw[7])};
                     const uint16_t* vt = reinterpret_cast<const uint16_t*>(&sm.tile[0][0]);
+                    // An fp16 WMMA is not exact when a zero operand meets a nonzero one.  Past this row's last entry P is zero while
+                    // the shared V tile still holds a longer packet row's values: zero those halves too, as they are for a row alone.
+                    const int nv = n_ids - (e0 + i * VT + w * 16);   // this warp's entries that are the row's own
+                    int keep[8];
+#pragma unroll
+                    for (int h = 0; h < 8; ++h) keep[h] = (2 * h < nv ? 0x0000ffff : 0) | (2 * h + 1 < nv ? (int) 0xffff0000u : 0);
 #pragma unroll
                     for (int n = 0; n < HD / 16; ++n) {
                         const int r = n * 16 + (lane & 15), f = (r >> 1) & 3;
-                        const int4 va[2] = {*reinterpret_cast<const int4*>(vt + r * VT + (((2 * w) ^ f) << 3)),
-                                            *reinterpret_cast<const int4*>(vt + r * VT + (((2 * w + 1) ^ f) << 3))};
+                        int4 va[2] = {*reinterpret_cast<const int4*>(vt + r * VT + (((2 * w) ^ f) << 3)),
+                                      *reinterpret_cast<const int4*>(vt + r * VT + (((2 * w + 1) ^ f) << 3))};
+                        va[0].x &= keep[0], va[0].y &= keep[1], va[0].z &= keep[2], va[0].w &= keep[3];
+                        va[1].x &= keep[4], va[1].y &= keep[5], va[1].z &= keep[6], va[1].w &= keep[7];
 #pragma unroll
                         for (int q2 = 0; q2 < 8; ++q2) accn[n][q2] *= aln;
                         accn[n] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(__builtin_bit_cast(vw_v16, va), __builtin_bit_cast(vw_v16, pb2), accn[n]);
