@@ -92,8 +92,29 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
     float ks[2], vs[2];
     uint2 ks4 = make_uint2(0, 0), vs4 = make_uint2(0, 0);
     if (t_first < s_hi) load_k_and_v(t_first, kr, vr, ks, vs, ks4, vs4);
-    for (int i = threadIdx.x; i < kGroup * kHeadDim; i += blockDim.x)
-        sm.q[i / kHeadDim][i % kHeadDim] = a.q[((size_t) r * kHeads + g * kGroup) * kHeadDim + i];
+    // gfx11, INT8: each lane sums its key with v_dot2 (the query and P as fp16 pairs, K and V codes as exact halves), V
+    // transposed in shared memory so that P V needs no shuffle per key; about half the instructions of the form below.
+#if defined(__GFX11__)
+    constexpr bool kDot2 = INT8;
+#else
+    constexpr bool kDot2 = false;
+#endif
+    constexpr int kVtLd = kTile + 2;          // halves a transposed value row (a dim), pairs aligned
+    constexpr float kPUp = 256.0f;            // P as fp16, scaled up: small ones would be subnormals
+    uint32_t* const q2 = reinterpret_cast<uint32_t*>(&sm.q[0][0]);            // [head][kHeadDim / 2] pairs (kDot2)
+    uint16_t* const vt = reinterpret_cast<uint16_t*>(&sm.v[w][0][0]);         // [dim][kVtLd] (kDot2)
+    uint16_t* const pl = reinterpret_cast<uint16_t*>(&sm.acc[w][0][0]);       // [head][kTile], free until the merge (kDot2)
+    static_assert(kHeadDim * kVtLd <= 2 * kTile * kVStride && kGroup * kTile <= 2 * kGroup * kHeadDim, "dot2 scratch");
+    if constexpr (kDot2) {
+        for (int i = threadIdx.x; i < kGroup * kHeadDim / 2; i += blockDim.x) {
+            const float2 x = *reinterpret_cast<const float2*>(a.q + ((size_t) r * kHeads + g * kGroup) * kHeadDim + 2 * i);
+            const __half2 h = __floats2half2_rn(x.x, x.y);
+            q2[i] = *reinterpret_cast<const uint32_t*>(&h);
+        }
+    } else {
+        for (int i = threadIdx.x; i < kGroup * kHeadDim; i += blockDim.x)
+            sm.q[i / kHeadDim][i % kHeadDim] = a.q[((size_t) r * kHeads + g * kGroup) * kHeadDim + i];
+    }
     for (int i = threadIdx.x; i < kGroup * kRel; i += blockDim.x)
         sm.rs[i / kRel][i % kRel] = a.r[((size_t) r * kHeads + g * kGroup) * kRel + i];
     __syncthreads();
@@ -110,6 +131,31 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
         const bool valid = key < s_hi;
         if (t0 != t_first) load_k_and_v(t0, kr, vr, ks, vs, ks4, vs4);
         float sc[kGroup] = {0.f, 0.f, 0.f};
+#if defined(__GFX11__)
+        if constexpr (kDot2) {
+            uint32_t kh[8 * kLoads];
+#pragma unroll
+            for (int i = 0; i < kLoads; ++i) {
+                uint32_t h8[8];
+                unpack16_int8_h2<false>(kr[i], __float2half2_rn(1.0f), h8);
+#pragma unroll
+                for (int d = 0; d < 8; ++d) kh[8 * i + d] = h8[d];
+            }
+#pragma unroll
+            for (int h = 0; h < kGroup; ++h) {
+#pragma unroll
+                for (int gr = 0; gr < 2; ++gr) {   // a scale covers 64 dims
+                    float part = 0.f;
+#pragma unroll
+                    for (int d = 32 * gr; d < 32 * gr + 32; ++d)
+                        part = __builtin_amdgcn_fdot2(__builtin_bit_cast(short __attribute__((ext_vector_type(2))), kh[d]),
+                                                      __builtin_bit_cast(short __attribute__((ext_vector_type(2))), q2[h * (kHeadDim / 2) + d]),
+                                                      part, false);
+                    sc[h] = fmaf(part, ks[gr], sc[h]);
+                }
+            }
+        } else
+#endif
 #pragma unroll
         for (int i = 0; i < kLoads; ++i) {
             if constexpr (NVFP4) {
@@ -165,8 +211,13 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
             for (int i = 0; i < kLoads; ++i) {
                 uint32_t h[8];
                 unpack16_int8_h2(vr[i], __float2half2_rn(vs[i / 4]), h);
+                if constexpr (kDot2) {
 #pragma unroll
-                for (int d = 0; d < 8; ++d) vrow[8 * i + d] = h[d];
+                    for (int d = 0; d < 16; ++d) vt[(16 * i + d) * kVtLd + lane] = (uint16_t) (h[d >> 1] >> (16 * (d & 1)));
+                } else {
+#pragma unroll
+                    for (int d = 0; d < 8; ++d) vrow[8 * i + d] = h[d];
+                }
             }
         } else if constexpr (FP8) {
 #pragma unroll
@@ -196,6 +247,28 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
             m[h] = mn;
         }
         if constexpr (!FP8 && !INT8 && !NVFP4) bk_ptx::cp_async_wait<0>();
+        if constexpr (kDot2) {
+#if defined(__GFX11__)
+#pragma unroll
+            for (int h = 0; h < kGroup; ++h) pl[h * kTile + lane] = __half_as_ushort(__float2half_rn(pr[h] * kPUp));
+            __syncwarp();
+            for (int j = 0; j < kTile; j += 2) {   // this lane's dims 4 lane .. 4 lane + 3 over the tile's keys, two a step
+#pragma unroll
+                for (int h = 0; h < kGroup; ++h) {
+                    const uint32_t p2 = *reinterpret_cast<const uint32_t*>(&pl[h * kTile + j]);
+#pragma unroll
+                    for (int u = 0; u < 4; ++u)
+                        acc[h][u] = __builtin_amdgcn_fdot2(
+                            __builtin_bit_cast(short __attribute__((ext_vector_type(2))), p2),
+                            __builtin_bit_cast(short __attribute__((ext_vector_type(2))),
+                                               *reinterpret_cast<const uint32_t*>(&vt[(4 * lane + u) * kVtLd + j])),
+                            acc[h][u], false);
+                }
+            }
+            __syncwarp();
+#endif
+            continue;
+        }
         __syncwarp();
         for (int j = 0; j < kTile; ++j) {
             const uint2 u = *reinterpret_cast<const uint2*>(&sm.v[w][j][lane * 2]);
@@ -220,7 +293,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
             sm.l[w][h] = l[h];
         }
 #pragma unroll
-        for (int u = 0; u < 4; ++u) sm.acc[w][h][lane * 4 + u] = acc[h][u];
+        for (int u = 0; u < 4; ++u) sm.acc[w][h][lane * 4 + u] = kDot2 ? acc[h][u] * (1.0f / kPUp) : acc[h][u];
     }
     __syncthreads();
     for (int i = threadIdx.x; i < kGroup * kHeadDim; i += blockDim.x) {
