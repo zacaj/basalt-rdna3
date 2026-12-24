@@ -36,8 +36,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
     more splits/less LDS a block for more blocks in flight.
   * the drafters' attention (`gqa_window_attn`, wide launches) still runs the emulated `decode_mma_kernel`: a gfx11 form
     needs measuring on a DFlash2 run (qwen4exp).
-- [ ] [dense][feat][fmt][qwen27] thin packs for dense models: `--thin` takes only qwen4exp with routed experts (and NemoChonk).  Needs a pack with
-      no `meta.external.experts` and a qwen35 loader that reads the GGUF in place.  After the items above.
 - [ ] [dense][feat][inkling2] onboard+optimize inkling support using /var/mnt/S980-A/export/models/3TB-D/Inkling-2-Mini-UD-IQ3_XXS-unsloth.gguf
 - [ ] [perf][kv][qwen4][nas] `--max-context` costs decode speed even with `--kv-resident` (found 2026-12-16, MTP pack, `--spec 3`, sampled, 3 seeds): code on the NAS 5060 Ti
   135 tok/s with no context flags, ~125 at max-context 300000, ~108-113 at 400000 (kv-resident 20480 or 32768 makes no difference in that range);

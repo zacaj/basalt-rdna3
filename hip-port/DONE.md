@@ -4,6 +4,15 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [dense][feat][fmt][qwen27] thin packs for dense models (2026-12-24): `convert.py --thin` takes qwen35.  The pack is
+  `meta.external` format 3: its `gguf` section holds only the BF16 roundings (token embedding, GDN a/b), every other
+  tensor names its shard and offset, and the engine reads both through one view of the pack (`TensorInfo::source`,
+  `GgufFile::file_of`; qwen35's loader queues each tensor from the file that holds it).
+  27B UD-IQ4_XS: 2.4 GiB pack instead of 15 GiB (`Qwen3.8-27B-UD-IQ4_XS-thin.basalt` on S980, beside the GGUF).
+  Verified against the full pack on the 7900 XT: `--verify` OK (754 tensors read in place), every logit of a 256-token
+  serial prompt + 24 generated tokens bit-identical, served greedy replies and logprobs identical, same VRAM placement.
+  Load 1.5 s vs 0.9 s (one sample).  qwen35moe (routed experts) is not covered.  `model_file_test` also had a stale
+  message from `aeb29eaf7` (fixed).
 - [x] [dense][perf][qwen27] IQ4_XS / IQ3 speed in the qwen35 dense engine (2026-12-24; 27B UD-IQ4_XS, 7900 XT, int8 KV,
   served, `bench.py` without drafting, tok/s; llama.cpp on the same GGUF: 35 / 720):
 

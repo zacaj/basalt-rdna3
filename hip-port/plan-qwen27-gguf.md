@@ -1,5 +1,7 @@
 # Qwen3.8-27B from GGUF, then as a thin pack (7900 XT)
 
+The thin pack is done (2026-12-24, see DONE.md and docs/model-file.md).
+
 ## Findings (2026-12-23, before the port)
 
 - **The dense engine does not build on HIP.** `BUILD_DIR=$PWD/build-qwen35 MODELS=qwen35 ./build.sh -j 12 -- -k 0`
