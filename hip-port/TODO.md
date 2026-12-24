@@ -21,9 +21,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [hygiene] NEEDS USER: add `-Werror=return-type` to the HIP build (a CMake change).  Two `bool` functions without
   a `return` shipped as undefined behaviour and crashed every teardown (see DONE, "serve shutdown SIGSEGV"); clang only
   warns.  All 609 engine sources are clean of it on 2026-12-24.
-- [ ] [perf][decode][qwen4] MoE gate/up (still ~32 us a launch, Strata's fused ~20 us; not started, no `native_gu_fused` kernel in the tree, 2026-12-23): port Strata's `native_gu_fused_kernel` (EXP_MODE 8 on gfx11: gate/up + SwiGLU + q8_1
-  requantization in ONE launch, the group's activations and codebook grid in LDS; iq_kernels.cu in Strata/engine/src/kernels/cuda, comment "dflash2-kern")
-  and stage the IQ3_S / IQ3_XXS codebooks for the down kernel too.  That also removes 2 of the 4 small launches around each MoE layer.
 - [ ] [perf][glimmer][decode] Decode-side: the unfused forward (separate quantize + product per layer, ~800 launches a token); 2-column verify still on the dp4a kernel.
 - [ ] [perf][mtp][kv][qwen4] view the draft K/V stores in place when `kv-resident` is set.  `view_stores_possible` needs window >= max-context,
   so with a windowed K/V every draft switch between slots copies the sequence's draft K/V into the working K/V (`copy_pages`).  Since

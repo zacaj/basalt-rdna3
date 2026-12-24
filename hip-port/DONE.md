@@ -224,6 +224,22 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Decode
 
+- [x] [perf][decode][qwen4] Fusing MoE gate/up + SwiGLU + q8_1 into one launch (Strata's `native_gu_fused_kernel`):
+  not ported, under 1% (checked 2026-12-24).  The "~32 us a launch" premise was stale (an MTP-window average).
+  Profiles from 2026-12-24 (IQ3_XXS pack, 7900 XT), one token a launch, against Strata's trace of the same model:
+
+  | us a launch | basalt | Strata |
+  |---|---|---|
+  | gate/up IQ3_XXS + SwiGLU | 18.3 + 1.8 | 20.0 (fused) |
+  | gate/up IQ3_S + SwiGLU | 21.4 + 1.8 | 22.1 (fused) |
+  | down IQ3_S | 13.2 (`native_down_sub16`) | 14.4 (`native_down_lds`, staged codebook) |
+
+  What fusing would remove is the `swiglu_q8_1_entries` launch (SwiGLU and q8_1 already share it): 40 a token, 48 ms of
+  5.71 s kernel busy without drafting (0.85%), 0.5% with MTP.  The gate/up kernel already stages the codebook grid, and
+  the down kernel is ahead of Strata's staged one, so staging codebooks there has nothing to close.  Staging activations
+  (`native_gu_multi_sx_kernel`, off by `g_gu_stage`) was not tried: a group is one entry without drafting, and with it
+  `gu_multi` already decodes each weight part once per `GRP_NC` entries.
+
 - [x] hc8_down (AMD form) ran the four streams one after another in one 256-thread block; now one 1024-thread block, a 256-thread group a stream
   (bit-identical row hashes): 13.5 -> 10.5 us, plain decode 78.6 -> 80.2 tok/s.  Still latency bound (bandwidth floor ~3 us).
 
