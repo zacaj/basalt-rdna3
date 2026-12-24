@@ -18,29 +18,9 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   2026-12-24: one such place found: the INT8 `verify_attn` two-row packets (the native WMMA path, any window of 2+ rows) are
   not bitwise the rows alone: `build-hip/qsa_verify_attn_parity 0` fails 4 of its 10 INT8 cases with "MISMATCH vs one-row
   calls" (NVFP4, a row a block on the same kernel, passes all 10; ctest has the test disabled on AMD, which hid it).
-- [ ] [bug][mtp][serve][qwen4] crash after running prose x5 and code-25k x5 on qwen4-iq3:
-      [server] error: engine reported mtp: spilling the working K/V failed
-      [server] s1 done  pp=55/0c  tg=0  end=error
-      12-18 17:27:26 basalt serve: error: mtp: spilling the working K/V failed
-      12-18 17:27:26 basalt crash: error: SIGSEGV at 0x1 in idle
-- [ ] [bug][mtp][serve][qwen4][swift] crash after running code-25k and then p50 back to back on swift:
-      [server] error: engine reported mtp: swapping the K/V failed
-      [server] s1 done  pp=26277/0c  tg=0  end=error
-      12-17 00:51:38 basalt serve: warning: conversation cache: restoring a parked conversation failed (mtp: swapping the K/V failed); reading the prompt from the start
-      12-17 00:51:38 basalt serve: error: mtp: swapping the K/V failed
-      12-17 00:51:40 basalt crash: error: SIGSEGV at 0x1 in idle
-- [ ] [bug][serve][qwen4][swift] serve shutdown SIGSEGV: `basalt serve --config` on both packs (W build, 2026-12-17) - request completes
-      cleanly (end=stop / end=length, DRAFTS line printed), then on the server's stop the engine dies with
-      "basalt crash: error: SIGSEGV at 0x1 in idle" before "[server] stopped".  Same signature as the 00:51
-      code-25k/p50 crash above (that one had a K/V-swap failure first) AND the user's 12-16 23:36 run
-      (cache dir 940fc712322ce9b4) - so it predates this session's changes.  A teardown race?  W's kernels are
-      not on the shutdown path.
-- [ ] [bug][cli][decode][qwen4] intermittent CLI decode crash (2026-12-17, J sweep): fn-w4096 at J=96 died with "basalt: error: verify:
-      timed out at layer 26; device plan: ring 26 published (entries: VRAM 15, peer 0, CPU 65), host flag 26;
-      its GPU waits were released and the GPU finished" (exit 1) after prefill completed (2418.8 ms).  A rerun
-      of the same cell was clean (no recurrence), and mul_mat_q is prefill-only, so this is unrelated to the J
-      knob - a device-plan ring timeout under the CLI's spec-8 windows.  Distinct from the serve warmup's
-      invalid-argument latch and the shutdown SIGSEGV above.
+- [ ] [hygiene] NEEDS USER: add `-Werror=return-type` to the HIP build (a CMake change).  Two `bool` functions without
+  a `return` shipped as undefined behaviour and crashed every teardown (see DONE, "serve shutdown SIGSEGV"); clang only
+  warns.  All 609 engine sources are clean of it on 2026-12-24.
 - [ ] [perf][decode][qwen4] MoE gate/up (still ~32 us a launch, Strata's fused ~20 us; not started, no `native_gu_fused` kernel in the tree, 2026-12-23): port Strata's `native_gu_fused_kernel` (EXP_MODE 8 on gfx11: gate/up + SwiGLU + q8_1
   requantization in ONE launch, the group's activations and codebook grid in LDS; iq_kernels.cu in Strata/engine/src/kernels/cuda, comment "dflash2-kern")
   and stage the IQ3_S / IQ3_XXS codebooks for the down kernel too.  That also removes 2 of the 4 small launches around each MoE layer.

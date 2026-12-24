@@ -4,6 +4,31 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [bug][serve][qwen4][swift] serve shutdown SIGSEGV (`basalt crash: error: SIGSEGV at 0x1 in idle`), and the same
+  SIGSEGV after the two K/V errors below.  Cause: `vmm::release_range` / `vmm::release` were `bool` functions with no
+  `return`; clang emitted no `ret`, so execution ran on into `vmm::map`, whose `ret` jumped to 0x1 at every VRAM range
+  release of a teardown (after `QUIT`, and after `return 1` on an engine error).  Fixed by 7a94cb44f (2026-12-18); the last
+  served crash was minutes before it.  Confirmed 2026-12-24: the 12-17 binary `bin/basalt-d3`, run on the Qwen4 IQ3_XXS
+  pack and sent `QUIT` under gdb, faults in `~ElasticArray` below `release_range` (its code has no `ret`); the current
+  build exits normally under gdb after `QUIT` (swift twice, Qwen4) and after an injected K/V swap failure.
+- [x] [bug][mtp][serve][qwen4] `mtp: spilling the working K/V failed` after prose x5 + code-25k x5 (Qwen4 IQ3_XXS).  Cause:
+  HIP refuses a pitched 2D copy over several VMM mappings; the shim's row-by-row fallback (a6e66cf2e, 2026-12-18) and
+  `kv_copy_rows` (c990c63ec) came after the crash.  Re-run 2026-12-24, 400k context, 2 slots: prose -n 5, code-25k -n 5,
+  then both with -j 2: 34 requests, no errors, clean exit.  No other direct `hipMemcpy2D` / `hipMemset2D` calls bypass the
+  shim.
+- [x] [bug][mtp][serve][qwen4][swift] `mtp: swapping the K/V failed` after code-25k then p50.  Same cause as above.  Re-run
+  2026-12-24 on swift: code-25k, p50, code-25k x2, p50 x2: no errors, clean exit.
+- [x] [bug][serve] an engine that ended on a batch window's error showed the engine log's last line as the reason: the
+  engine prints a scheduler `INFO` line after `ERR`, and the server only kept an `ERR` that was the very last line
+  (found while injecting the failure above; test in `serve/tests/test_process_run.py`).
+- [x] [bug][cli][decode][qwen4] intermittent `verify: timed out at layer 26` (fn-w4096, J sweep), fixed 2026-12-24.  Not a
+  ring bug: the CLI counted nothing it allocates after sizing the expert cache (`late_bytes` returned early without
+  serve), so the verify arena, graphs and runtime came out of the 700 MiB reserve.  On the 20 GiB card driving a display
+  the kernel then evicted buffers to GTT: the same cell decoded at 0.4-15 tok/s, 2 of 5 runs failed with `the device
+  arena (152 MiB) does not fit`, and `dmesg` showed `Not enough memory for command submission` (it took down the squint
+  mirror service).  A stall past the ring watchdog is the original timeout (inferred; the timeout itself did not recur in
+  these runs).  After: 14 runs at 8 tokens and 6 at 64, 15-16 and 20-21 tok/s (one 10), no kernel errors.  The CLI still
+  ends about 200 MiB short of the reserve (~500 MiB free in decode); where that goes was not found.
 - [x] [perf][kv][glimmer][qwen4] FP4 KV decode on HIP, measured and fixed (2026-12-24).  Served `bench.py`, tok/s code / prose /
   code-25k (decode), 25-26k prompt read in brackets; `~/tmp/llama-ab/basalt-items89/`:
 
