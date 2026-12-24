@@ -6,21 +6,14 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Todos (higher priority first)
 
-- [ ] [correctness][mtp][dflash2][swift] greedy replies depend on the drafter (2026-12-24): one prompt, temp 0, the Swift pack's
-  own MTP vs its own DFlash2 differ from character 328; its DFlash2 vs the GGUF DFlash2 from 661.  Qwen4-35B-A3B IQ3_XXS
-  gave identical replies with MTP, borrowed MTP and DFlash2.  docs/models say greedy output is bitwise the same with
-  drafting on or off: on HIP a window's width or composition seems to reach the values (EXL3 MTP vs no-spec diverged too).
-  2026-12-24: the EXL3/STQ rows kernels are width-independent (`exl3_rows_parity`), and MTP vs no-spec still differs
-  (EXL3 on 3 of 4 short prompts, STQ on 2 of 4): the dependence is elsewhere.
-  2026-12-24: one such place found: the INT8 `verify_attn` two-row packets (the native WMMA path, any window of 2+ rows) are
-  not bitwise the rows alone: `build-hip/qsa_verify_attn_parity 0` fails 4 of its 10 INT8 cases with "MISMATCH vs one-row
-  calls" (NVFP4, a row a block on the same kernel, passes all 10; ctest has the test disabled on AMD, which hid it).
-  2026-12-24: a short reproducer on Qwen4 IQ3_XXS: the French translation prompt in
-  `~/tmp/llama-ab/basalt-mtphead/greedy.py` (temp 0) gives different text at no-spec, spec 2, spec 4 and spec 8.
-- [ ] [correctness][kv][serve][qwen27] a turn read from a restored conversation is not bit-identical to the same turn continued in
-  its slot (2026-12-24, max-running 1 or 2; `prompt-cache 0` is deterministic): first-token logprob -0.027550 in the slot, -0.027695
-  after evicting with a 24-token request, -0.027550 again after evicting with a 953-token one; -0.025725 in slot 2.  Text stays
-  coherent.  Stale cells or a restore that leaves something behind; scripts `~/tmp/llama-ab/basalt-item19/two_turn_evict*.py`.
+- [ ] [correctness][mtp][swift] Swift greedy replies still depend on the drafting width (2026-12-24, after the fixes in DONE):
+  `serve`, temp 0, `spec 0` against `spec 4` differ on 4 of 4 short prompts (from character 100-950), also with `adapt-swaps 0`
+  and a 16K context; a repeat at the same spec is identical.  Qwen4-35B-A3B is now identical across spec 0/2/4/8, so it is
+  something Swift runs and Qwen4 does not (48 value heads, other expert quants, most experts off the card).  Next: the CLI with
+  `BASALT_ROW_HASH=1` at two `--spec` values (scripts `~/tmp/llama-ab/basalt-determinism/{rh,greedy}.sh`, `greedy.py`).
+- [ ] [correctness][mtp][qwen4] drafts depend on earlier requests (2026-12-24): the same prompt in one server session drafts at
+  74% or 69% accepted (`max-running 2`), so the draft layer reads state a previous request left.  The text no longer depends on
+  it (DONE), only the acceptance.
 - [ ] [dense][perf][qwen27] qwen35 dense speed, what is left after 2026-12-24 (see DONE: ~30 tok/s decode, ~660 pe):
   * prefill is now ~70% MMQ (`mul_mat_q<type,96>`, IQ4_XS 16.5 s of a 43 s profiled 26k prompt): the general MMQ tuning
     item below (`mul_mat_q`) applies.
@@ -29,9 +22,11 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
     more splits/less LDS a block for more blocks in flight.
   * the drafters' attention (`gqa_window_attn`, wide launches) still runs the emulated `decode_mma_kernel`: a gfx11 form
     is unmeasured (DFlash2 runs: qwen35 27B, qwen4exp).
-  * drafting changes greedy replies late (2026-12-24, 27B UD-IQ4_XS, temp 0: 2 of 3 short prompts differ from `spec 0`
-    after 300-800 characters, logprobs off by up to 0.04 from token 5-8, also with `spec 8`; texts stay coherent).  Some
-    kernel's rows depend on the window (the same class as the qwen4exp `verify_attn` item).
+  * drafting changes greedy replies (2026-12-24, after the DONE fixes: `spec 0` against `spec 8` differ on 4 of 4 short
+    prompts, from character 15-720; texts stay coherent).  Some kernel's rows depend on the window.  Suspect, not
+    confirmed: `gqa_decode_wmma.cuh`, where the rows of a window share the V tile, so a row's masked keys have P = 0 against
+    later rows' nonzero V, and an fp16 WMMA is 1 ulp off on zero x nonzero (the `verify_attn` fix, DONE).  V cannot be
+    zeroed per row there.  `gqa_prompt_wmma.cuh` has the same pattern across chunk lengths.
   * drafted prose is ~40 tok/s (accepted 0.43) against code 65 (0.72); the drafter pass itself was ~22 ms a window in one
     CLI run, unprofiled.
 - [ ] [dense][perf][inkling2] what is left after the 2026-12-24 pass (see DONE):
@@ -126,12 +121,14 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
       Kernels round by column count (block 0 already differs by 1e-7), and the q8_1 rounding of the second sparse attention's output
       and of the MoE latents grows that.  Fix = row-count-invariant products; only worth it if exact replay matters (see DONE,
       2026-12-24, for the method).
+      Its sparse attention is not the zero-operand case (masked keys load zero V).  Not tried: the whole engine with
+      `-ffp-contract=on` (the parity test under it: see the frozen-hash item).
 - [ ] [feat][mistral5] kv streaming (`--kv-resident`).  Checked 2026-12-23 (code only): not in basalt's mistral5 (flag not accepted; `--kv fp8|int8` only).  Low need:
       the pool is ~6.4 KB a position (docs/models/mistral5.md), ~0.8 GiB at 128K, ~6.4 GiB at 1M.  If wanted it is the same work as the Glimmer note above (a far-cells view
       in the sparse attention, a pinned alloc beside the pool, `kv_back`/`kv_trim` learning the far range).  Strata's NemoChonk has none either (KV quant bf16/q8_0/q4_0,
       a KV split across two GPUs, elastic VRAM); its `--kv-resident` for Inkling (docs/BATCHING.md: a 32K window in VRAM, each slot's whole K/V pinned in RAM) is the design reference.
 - [ ] [feat][mistral5][mxfp8] check https://github.com/android-imdad/Carnelian/releases/tag/v2026.12.6, see if any of their mistral optimizations are useful to adapt to basalt
-- [ ] [correctness][mistral5] `mistral5_kernels_parity` passes on HIP after the Dec 20 rebase, but three NVIDIA-frozen hash checks are skipped there: the second `stream_step` read (`a1`) and its q8_1 codes (a0 and the stream write match after explicit `__fmaf_rn` in `step`/`step_rows` and the `t`/`ss` chains), and the taps==4 hashes of `gdp_conv`/`gdp_prep` (`conv_prompt_parity.hpp`). Their FP64 and GPU-vs-GPU checks hold; find the contraction/expf pattern that reproduces them. `gdp_scan_prompt` now bit-matches all frozen hashes (explicit fma chains), and `q8_1_put` uses `x * rcp(d)` like the fast-math `native_quantize_q8_1`. The two-GPU tensor-parallel (`tp_sync.cuh`, `tp_allreduce`, `tp_head`) and Mistral 5 peer-exchange code compiles on HIP now (atomics at system/agent scope, `wall_clock64` timers) but is untested: this machine has one card. `NVFP4` window GEMM, `fp4_dense` TMA kernels and the `__grid_constant__` tensor-map kernels stay unported (stubs / empty qualifier).
+- [ ] [correctness][mistral5] `mistral5_kernels_parity` passes on HIP after the Dec 20 rebase, but three NVIDIA-frozen hash checks are skipped there: the second `stream_step` read (`a1`) and its q8_1 codes (a0 and the stream write match after explicit `__fmaf_rn` in `step`/`step_rows` and the `t`/`ss` chains), and the taps==4 hashes of `gdp_conv`/`gdp_prep` (`conv_prompt_parity.hpp`). Their FP64 and GPU-vs-GPU checks hold; find the contraction/expf pattern that reproduces them. `gdp_scan_prompt` now bit-matches all frozen hashes (explicit fma chains), and `q8_1_put` uses `x * rcp(d)` like the fast-math `native_quantize_q8_1`. The two-GPU tensor-parallel (`tp_sync.cuh`, `tp_allreduce`, `tp_head`) and Mistral 5 peer-exchange code compiles on HIP now (atomics at system/agent scope, `wall_clock64` timers) but is untested: this machine has one card. `NVFP4` window GEMM, `fp4_dense` TMA kernels and the `__grid_constant__` tensor-map kernels stay unported (stubs / empty qualifier).  Compile flags do not reproduce the three (2026-12-24): `-ffp-contract=off` on `ops/streams/gdp_scan_tc` fails 8 checks; `=on` keeps `stream_step`, `latent_combine` and `gdp_commit` passing but the taps==4 hashes still differ and `gdp_gate_norm` / `gdp_scan_prompt` break.
 - [ ] [feat][fmt][qwen4] IQ3_XXS's own tail is also formats-off (down IQ3_S/21 is not in DM_D_FMTS) but silent: every expert is resident there, so it does not matter.
 - [ ] [perf][prefill][qwen4] `mul_mat_q` (src/prefill/mmq) - ~440 ms, ~43% of prefill GPU; tuning so far: J=112 now runs two x-tiles a warp (-16..20% on that
   tile, bit-identical; J=80 measured slower with it).  Findings: the products, not the weight-tile loads, are ~2/3 of a call (ablation

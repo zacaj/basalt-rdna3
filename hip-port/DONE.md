@@ -4,6 +4,19 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [correctness][mtp][serve][qwen4] greedy replies depended on the draft width (2026-12-24).  Two causes, neither a compile
+  flag: (1) an fp16 WMMA is 1 ulp off when a zero operand meets a nonzero one, so a 2-row INT8 `verify_attn` packet differed
+  from the rows alone (the shorter row's P = 0 against the longer row's V): V is zeroed past each row's end, and
+  `qsa_verify_attn_parity` passes (4 of 10 INT8 cases failed) and is registered again.  (2) `serve`: a chat prompt learned its
+  cap only from the engine's PT line, so the thinking budget ended the pass with a soft stop, one token late in some 2-row
+  windows, and everything after the wrap-up text differed.  A prompt that cannot be clipped now caps the pass up front (a
+  clipped one, near the context's end, still soft stops).  Qwen4-35B-A3B IQ3_XXS: 4 of 4 prompts identical at `spec 0/2/4/8`
+  (before: 3 differed); CLI row hashes identical at `--spec 2/3/4/8`.  EXL3 and STQ (`same-*` packs) are identical between
+  `spec 0` and `4` when every expert is in VRAM; with 283 of them in RAM they differ, as CPU and GPU experts round differently.
+- [x] [correctness][kv][serve][qwen27] a turn read from a restored conversation differed from the same turn continued in its
+  slot: does not reproduce on this build (item 19's two-turn script: identical logprobs in the slot and after eviction by a
+  24- and an 1100-token request).  Which change since removed it was not traced.
+
 - [x] [ci] HIP build and release workflow (2026-12-24): `.github/workflows/hip.yml`, plan in `plan-release-ci.md`.
   AMD's ROCm 10.2 apt repo has no rocWMMA, rocPRIM or hipCUB package; `tools/hip_rocm_apt.sh` takes the headers from
   `rocm-libraries` tag therock-10.2. Checked in containers: clean build (471 s on 4 cores), the archive on a runtime-only
