@@ -70,6 +70,10 @@ __device__ __forceinline__ float v_ex2(float x) {
     y = ::basalt::kernels::ex2_approx_ftz(x);
     return y;
 }
+__device__ __forceinline__ unsigned hmul2_u32_d(uint32_t a, __half2 b) {
+    const __half2 r = __hmul2(*reinterpret_cast<const __half2*>(&a), b);
+    return *reinterpret_cast<const unsigned*>(&r);
+}
 // eight INT8 codes times their fp16 group scale, as eight fp16 (NInfer's sparse_gqa_expand): offset-binary bytes become
 // the exact halves 1024 + (code + 128), minus 1152 the code, then one rounding of the product
 __device__ __forceinline__ uint4 v_expand8(uint2 packed, __half scale) {
@@ -93,8 +97,10 @@ template <int RP> struct VCombine {
     float m[RP][G], l[RP][G];
 };
 
-// RP rows a block, NW warps (two a row, the rest only stage and expand), STG tiles staged ahead
-template <int RP, int NW, int STG, bool SEG>
+// RP rows a block, NW warps (two a row, the rest only stage and expand), STG tiles staged ahead.
+// FP4 (HIP): the pools are NVFP4 blocks, a row's 144 bytes staged in place of its INT8 codes and expanded to the same
+// fp16 tile (a block's two E4M3 scales, for its elements 0..15 in the low nibbles and 16..31 in the high ones).
+template <int RP, int NW, int STG, bool SEG, bool FP4 = false>
 __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
     if constexpr (G == 8) {
         using Sm = VSmem<STG>;
@@ -182,6 +188,18 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
         auto stage = [&](int i, bool key) {
             const int* rr = sm.row + i * VT;
             int8_t(*dst)[HD] = key ? sm.kc[i % STG] : sm.vc[i % STG];
+            if constexpr (FP4) {
+                static_assert(NV4_ROWB % 16 == 0 && NV4_ROWB <= HD, "verify_attn: an NVFP4 row in an INT8 row's place");
+                const uint8_t* src4 = key ? pools.k_q4 : pools.v_q4;
+                constexpr int PC = NV4_ROWB / 16;
+                for (int j = t; j < VT * PC; j += NT) {
+                    const int c = j / PC, o = j % PC;
+                    const long long r = rr[c];
+                    if (r >= 0) cp_async16(&dst[c][o * 16], src4 + r * NV4_ROWB + o * 16);
+                    else *reinterpret_cast<uint4*>(&dst[c][o * 16]) = make_uint4(0, 0, 0, 0);
+                }
+                return;
+            }
             uint16_t(*dsc)[NSC] = key ? sm.ks[i % STG] : sm.vs[i % STG];
             const int8_t* src = key ? pools.k_q : pools.v_q;
             const uint16_t* ssc = key ? pools.k_scale : pools.v_scale;
@@ -202,8 +220,31 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
             const uint16_t(*sc)[NSC] = key ? sm.ks[i % STG] : sm.vs[i % STG];
             for (int j = t; j < VT * (HD / 8); j += NT) {
                 const int c = j / (HD / 8), o = j % (HD / 8);
-                const uint2 packed = *reinterpret_cast<const uint2*>(&src[c][o * 8]);
-                const uint4 ex = v_expand8(packed, __ushort_as_half(sc[c][o * 8 / KV_Q8_GROUP]));
+                uint4 ex;
+                if constexpr (FP4) {
+#if defined(__HIP_PLATFORM_AMD__)
+                    // elements 8 o .. 8 o + 7: of block o / 4, half `up` (which nibble and scale), code bytes 8 (o % 2) ..
+                    const uint8_t* blk = reinterpret_cast<const uint8_t*>(&src[c][0]) + (o / 4) * (int) sizeof(block_q4_0);
+                    const int up = (o >> 1) & 1;
+                    const uint16_t* code = reinterpret_cast<const uint16_t*>(blk + 2) + (o & 1) * 4;
+                    const unsigned sh = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) blk[up], __NV_E4M3).x;
+                    const unsigned s2 = sh | (sh << 16);
+                    unsigned v[4];
+#pragma unroll
+                    for (int q2 = 0; q2 < 2; ++q2) {
+                        const uint32_t w = code[2 * q2] | ((uint32_t) code[2 * q2 + 1] << 16);
+                        ::basalt::kernels::kv4_e2m1x4_f16((w >> (4 * up)) & 0x0F0F0F0Fu, v[2 * q2], v[2 * q2 + 1]);
+                    }
+#pragma unroll
+                    for (int q2 = 0; q2 < 4; ++q2) v[q2] = hmul2_u32_d(v[q2], *reinterpret_cast<const __half2*>(&s2));
+                    ex = make_uint4(v[0], v[1], v[2], v[3]);
+#else
+                    ex = make_uint4(0, 0, 0, 0);
+#endif
+                } else {
+                    const uint2 packed = *reinterpret_cast<const uint2*>(&src[c][o * 8]);
+                    ex = v_expand8(packed, __ushort_as_half(sc[c][o * 8 / KV_Q8_GROUP]));
+                }
                 if constexpr (NATIVE) {
                     if (!key) {   // V transposed: [dim][entry]
 #if defined(__HIP_PLATFORM_AMD__)
@@ -604,10 +645,6 @@ struct VSmem4Direct {
 __device__ __forceinline__ void cp_async16_ca_zfill(void* dst, const void* src, bool valid) {
     ::basalt::kernels::cp_async<16, false>((unsigned) __cvta_generic_to_shared(dst), src, valid ? 16 : 0);
 }
-__device__ __forceinline__ unsigned hmul2_u32_d(uint32_t a, __half2 b) {
-    const __half2 r = __hmul2(*reinterpret_cast<const __half2*>(&a), b);
-    return *reinterpret_cast<const unsigned*>(&r);
-}
 
 // Each warp decodes its 16 entries directly into MMA fragments. Keep the same two-way
 // span split, tile order and four dot-product accumulators as verify_attn.
@@ -867,11 +904,18 @@ constexpr int VRP_WIDE = 2, VNW_WIDE = 2 * VRP_WIDE, VSTG_WIDE = 1;
 template <bool SEG, bool FP4 = false> void verify_attn_launch(AttnArgs a, int n_rows, cudaStream_t st, void* merge_after) {
     a.n_chunks = v_spans(a.cap);
     const dim3 grid((unsigned) v_spans(a.cap), (unsigned) a.n_kv_heads, (unsigned) n_rows);
-    if constexpr (FP4) {
+    if constexpr (FP4 && !kVNative) {
         constexpr auto k = verify_attn_nvfp4<SEG>;
         constexpr size_t bytes = sizeof(VSmem4Direct);
         opt_in_merge<8 + SEG>(k, bytes);
         launch_pdl(k, grid, dim3(64), bytes, st, a);
+    } else if constexpr (FP4) {
+        // HIP: the native WMMA kernel on NVFP4 rows, a row a block at any width (the emulated MMA above is 6x slower;
+        // two-row packets are not bitwise the rows alone, see hip-port/TODO.md)
+        constexpr auto k = verify_attn<1, VNW_ONE, VSTG_ONE, SEG, true>;
+        constexpr size_t bytes = sizeof(VSmem<VSTG_ONE>);
+        opt_in_merge<8 + SEG>(k, bytes);
+        launch_pdl(k, grid, dim3(32 * VNW_ONE), bytes, st, a);
     } else if (n_rows == 1) {
         constexpr auto k = verify_attn<1, VNW_ONE, VSTG_ONE, SEG>;
         constexpr size_t bytes = sizeof(VSmem<VSTG_ONE>);
