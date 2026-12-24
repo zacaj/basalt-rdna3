@@ -4,6 +4,23 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [perf][kv][glimmer][qwen4] FP4 KV decode on HIP, measured and fixed (2026-12-24).  Served `bench.py`, tok/s code / prose /
+  code-25k (decode), 25-26k prompt read in brackets; `~/tmp/llama-ab/basalt-items89/`:
+
+  | KV | Glimmer Q4_K, spec 0: before -> after | Qwen4 IQ3_XXS, spec 0 | Qwen4, MTP spec 4 |
+  |---|---|---|---|
+  | int8 (unchanged) | 31.6 / 31.6 / 30.6 (587) | 100 / 100 / 97 (3500) | 160 / 112 / 149 |
+  | nvfp4 | 30.6 / 30.6 / 23.6 (419) -> 31.5 / 31.5 / 30.5 (600) | 87 / 87 / 84 (2300) -> 101 / 101 / 98 (2300) | 145 / 98 / 135 -> 160 / 111 / 145 |
+  | fp8 | 28.1 / 28.0 / 20.6 (354) -> 31.0 / 31.0 / 29.5 (570) | | |
+
+  The software E2M1 decode was not the main cost (on Glimmer's old kernel nvfp4 was faster than int8 on the same kernel):
+  the formats fell onto emulated-MMA kernels.  (1) `kv4_decode8` now goes through one `v_perm_b32` per four codes
+  (checked on the GPU for all 65536 code words in both halves).  (2) Qwen4: `verify_attn` (native gfx11 WMMA) takes NVFP4
+  rows (`verify_attn_nvfp4` was 193 us a launch against int8's 31), a row a block at any window width;
+  `qsa_verify_attn_parity` passes all NVFP4 cases, bitwise the rows alone.  (3) Glimmer: `attn_flash_kernel` takes every
+  cache format (it took F16 and I8 only); `museglimmer_attn_parity` has flash cases for all four against the FP64 reference.
+  Left: Qwen4's nvfp4 prompt read (TODO).  Flash-Next has 12 query heads a KV head and runs neither verify kernel: unchanged.
+
 - [x] [perf][correctness][mistral5] sparse attention on native gfx11 WMMA (`sdsa_attend_wmma.cuh`, 2026-12-24); replaces the emulated
   bf16 m16n8 that stood in for `sdsa_attend_tc`.  NemoChonk-thin-mtp, int8 KV, served, arms alternated old/new/new/old:
   cold 25k prefill code-25k 1832 -> 1922, prose-25k 1814 -> 1903 tok/s (+4.9%).  Kernel time: whole-row (prefill) 1416 -> 797 ms

@@ -101,6 +101,8 @@ The server speaks OpenAI- and Anthropic-compatible APIs ([docs/api.md](docs/api.
 
 Settings verified on this card: `kv: int8`, and `spec` for the MTP drafter and for Glimmer's DFlash 2 drafter (`spec: 0` turns drafting off). The DFlash 2 drafter aborts under `--serve` with other models, see Limitations. `kv: fp8` and `nvfp4` are not verified on most models.
 
+Which K/V format: `int8` (recommended: the better quality of the two quantized formats). `nvfp4` is the smaller one (about 55% of int8's bytes on Glimmer, 60% on Qwen4) at slightly lower quality, and on Qwen4-35B-A3B and Glimmer it decodes as fast as `int8` (on Qwen4 it reads prompts about 35% slower). `fp8` on Glimmer is within 4% of `int8`.
+
 ## Diagnostics and switches
 
 These environment variables are for diagnostics or for falling back to an older kernel:
@@ -109,7 +111,7 @@ These environment variables are for diagnostics or for falling back to an older 
 |---|---|
 | `BASALT_ROW_HASH=1` | Prints per-row logit hashes, for bit-identity checks of kernel rewrites. |
 | `BASALT_DRAFT_TRACE=1` | Prints one line per MTP draft round. |
-| `BASALT_NO_FLASH=1` | Turns off the flash decode attention kernel (Glimmer). |
+| `BASALT_NO_FLASH=1` | Turns off the flash attention kernel (Glimmer, every K/V format). |
 | `BASALT_GLIMMER_MMQ=0` | Runs the Glimmer prompt read on the older GEMM. |
 | `BASALT_UNION_EMU=1` | Uses the older union prompt-attention kernel (Qwen4). |
 

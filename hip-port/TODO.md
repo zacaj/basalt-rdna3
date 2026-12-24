@@ -9,14 +9,15 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [perf][mtp][qwen4] the MTP draft head is an exact pass over the whole vocabulary per draft step: on Gyro-M
   (Q8_0 head) `q80p_rows_kernel<64,1>` is 514 ms of a 4.1 s decode (12%, ~0.9 ms a step, 2026-12-24 profile).  A proxy or
   screened draft head would cut most of it (the q80 screen exists for the DFlash 2 drafter).
-- [ ] [perf][kv][glimmer][qwen4] FP4 KV decode (`kv4_decode8`) is a software E2M1->fp16 decode on HIP (the PTX `cvt.f16x2.e2m1x2` has no gfx11 form): perf unmeasured, check against INT8 KV.
-- [ ] [perf][glimmer] `attn_prompt` on HIP runs `attn_decode` per row (no flash-style tile sharing), and upstream's new staged-KV prompt path is bypassed (15 `prompt staged` checks in `museglimmer_kv_nvfp4_parity` fail by design): long prompt chunks cost more than needed.
 - [ ] [correctness][mtp][dflash2][swift] greedy replies depend on the drafter (2026-12-24): one prompt, temp 0, the Swift pack's
   own MTP vs its own DFlash2 differ from character 328; its DFlash2 vs the GGUF DFlash2 from 661.  Qwen4-35B-A3B IQ3_XXS
   gave identical replies with MTP, borrowed MTP and DFlash2.  docs/models say greedy output is bitwise the same with
   drafting on or off: on HIP a window's width or composition seems to reach the values (EXL3 MTP vs no-spec diverged too).
   2026-12-24: the EXL3/STQ rows kernels are width-independent (`exl3_rows_parity`), and MTP vs no-spec still differs
   (EXL3 on 3 of 4 short prompts, STQ on 2 of 4): the dependence is elsewhere.
+  2026-12-24: one such place found: the INT8 `verify_attn` two-row packets (the native WMMA path, any window of 2+ rows) are
+  not bitwise the rows alone: `build-hip/qsa_verify_attn_parity 0` fails 4 of its 10 INT8 cases with "MISMATCH vs one-row
+  calls" (NVFP4, a row a block on the same kernel, passes all 10; ctest has the test disabled on AMD, which hid it).
 - [ ] [bug][mtp][serve][qwen4] crash after running prose x5 and code-25k x5 on qwen4-iq3:
       [server] error: engine reported mtp: spilling the working K/V failed
       [server] s1 done  pp=55/0c  tg=0  end=error
@@ -102,7 +103,11 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
         only if long context on one 12 GB card matters.  Mistral5 is the separate question (line below), on hold.
 - [ ] [trap][correctness][qwen4][mistral5][dsv4] trapped Blackwell kernels not yet reached: `gqa_mma` f16-accumulate MMA, qsa_prompt_union_tile (non-gfx11 only).  Audit 2026-12-23: `gdn_gating_proj` (cluster) was a silently EMPTY kernel on HIP; now the host launchers exit with a message and the kernel has the fault marker.  The two raw `__trap()` sites compiled on HIP (`sampler_split.cuh` k>kSelMax, `mmq.cuh` unused specialization) now use the marker there.
 - [ ] [bug][kv][swift][serve] kv=fp8 fails to load swift (int8 works): [server] error: Swift-Flash-Next-IQ3_XXS did not load: qsa_dec_attn: shared-memory opt-in failed: invalid argument; SIGABRT in idle
-- [ ] [perf][decode][glimmer][kv] Flash attention: no kernel unit test vs `attn_decode` on random caches; fp8/nvfp4 caches, tree windows and batched segments fall back to the decode kernels; the decode kernels still run on ptx_compat's emulated m16n8k16.
+- [ ] [perf][decode][glimmer][kv] Flash attention: tree windows and batched segments fall back to the decode kernels
+  (`attn_mma_kernel`, on ptx_compat's emulated m16n8k16).  (The kernel test and the fp8/nvfp4 caches were done 2026-12-24.)
+  Tree windows matter: drafted decode on a 25k prompt (spec 12, rocprofv3, 2026-12-24) spends ~6 s of its attention time there
+  on an int8 KV and ~13 s on nvfp4 (`attn_mma_kernel<1,3,16>` 5.6 ms a launch), against ~10-13 s in the flash kernel; served
+  code-25k is 41 / 37 tok/s on int8, 31 / 25 on nvfp4 (two runs).  Next step: tree masks in `attn_flash_kernel`.
 - [ ] [correctness][exl3][qwen4] EXL3 4.17: run a KLD comparison against IQ4_XS.  (The speed half is done: profiled and
   tuned 2026-12-24, level with IQ4_XS, see DONE, trellis packs.)
 - [ ] [perf][decode][qwen4] sm_80 mma "wide" GEMV kernels for multi-row windows (`native_mmvq_wide_*`, `native_gu_mma`, `iq4xs_mma`, `q80_mma`): AMD runs the multi-column dp4a fallbacks. NOT deferred: being measured via the served spec-3 profile (see below).
@@ -155,8 +160,15 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   WMMA.  RDNA3 has an int8 WMMA (`wmma_i32_16x16x16_iu8`): QK^T could run on the codes directly (scale per 64-dim group applied to the partial sums,
   Q quantized to int8) and skip the expand pass and its LDS traffic; PV needs P quantized (or stay f16 for V).  Costs accuracy - compare logits.
 - [ ] [feat][kv][qwen4][swift] look into other KV formats for AMD: Q8_0 (32-value groups, inline fp16 scale; basalt's INT8 KV is 64-value groups with separate scales and
-  offset-binary bytes), Q4 / int4, and an AMD form of NVFP4 KV (the `FP4` template path of `verify_attn`, the union/split-D kernels and `kv_stream`
-  are still emulated or trapped here).  Smaller KV matters at long context; check quality and the 64 KiB LDS limit for each.
+  offset-binary bytes), Q4 / int4, and an AMD form of NVFP4 KV (the union/split-D kernels and `kv_stream` are still emulated or trapped
+  here; decode attention is native since 2026-12-24).  Smaller KV matters at long context; check quality and the 64 KiB LDS limit for each.
+- [ ] [perf][prefill][kv][qwen4] `--kv nvfp4` reads prompts ~35% slower than int8 (26k prompt: ~2300 vs ~3500 tok/s, 2026-12-24):
+  `prompt_attn_warp_kernel<2, true>` (emulated MMA) takes 3.5x the INT8 `union_attn_kernel_wmma`'s time.  Give the union kernel
+  an NVFP4 decode stage, as `verify_attn` got.  Only matters if nvfp4 is used (opt-in; int8 is the recommended format).
+- [ ] [bug][serve] a thinking-budget wrap-up stalls long requests (seen 2026-12-24 on glimmer, `prompt-cache: 0`, 25k-token prompt,
+  600-token reply + 512 budget): at "thinking budget reached (512 tokens), wrapping up" no token appears for ~90 s (twice a prompt read),
+  then generation resumes at full speed.  Not reproduced with the prompt cache on; not looked into.  It drags down `bench.py` gen speed
+  when a model reasons with thinking off (use `--allow-reasoning`).
 - [ ] [perf][prefill][mxfp8] `prefill::mxfp8` (gfx1100, `src/prefill/moe_mxfp8.cu`) is correct but slow (~1 TOP/s on the MXFP4 products, measured before c7f946a39; `kNS = 1` still at moe_mxfp8.cu:25 on 2026-12-23, re-measure first): double-buffer the W8 weights (kNS=1 now) and drop the per-MMA scale shuffles (hoist them out of the k32 loop).
 - [ ] [feat][perf][mxfp8][mistral5][glimmer] `mx8_dense` (TMA + block-scaled MXFP8 MMA dense product): stubs on HIP (`*_fits` false, callers fall back to `native_mxfp8_mmvq`).  Potential: fp16 WMMA over the
       MXFP8 blocks like `moe_mxfp8.cu` (e4m3 codes -> fp16 exactly, scale per 32 block).
@@ -169,6 +181,11 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Deferred (parked on purpose)
 
+- [ ] [deferred][perf][glimmer] `attn_prompt` on HIP runs `attn_decode` per row and upstream's staged-KV prompt path is bypassed (15
+  `prompt staged` checks in `museglimmer_kv_nvfp4_parity` fail by design).  Parked 2026-12-24: no pack that runs on this card reaches it.
+  `attn_prompt` serves only non-Q4_K packs; the STQ pack here loads and fails on the first prompt ("STQ-Trellis packs are not supported
+  on HIP"), NVFP4 packs are unsupported on RDNA3, and Q4_K packs read prompts in decode windows on the native-WMMA flash kernel
+  (`session_q4k.cpp`).  An MXFP8 pack (none on disk, not checked) would be the only other way in: set `Attn::flash` there first.
 - [ ] [deferred][mistral5] vocab-proxy head (`mx_vhead`, HIP: `mx_vhead_supported` returns false).  Parked 2026-12-24 after profiling: it
   applies only to an MXFP8 head, and the only mistral5 pack here (NemoChonk-thin-mtp, GGUF quants) has a Q6_K head.  That full head
   (262144 rows, ~1.0 ms a pass at ~650 GB/s) is 4.5-5% of decode kernel span with MTP and 8-8.6% with `spec 0` (served, rocprofv3,
