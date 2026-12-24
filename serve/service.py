@@ -225,7 +225,12 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         # If the explicit reserve already leaves only one token, clipping cannot lower that
                         # budget further. Cap the first window before the engine can draft past the boundary.
                         fixed = max_new > 1 and self.answer_room != "auto" and self.answer_room >= max_new - 1
-                        if thinking and not budget_ready and (fixed or not (isinstance(ids, PromptText) and ids.clip)):
+                        # A clipping prompt that cannot be clipped (a token is at least a byte) knows its cap already.  Without
+                        # a capped pass the budget ends it with a soft stop, whose token depends on the draft window.
+                        ctx_max = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
+                        roomy = (isinstance(ids, PromptText) and ids.clip and not emb and ctx_max > 0
+                                 and len(ids.text.encode()) + max_new + CTX_SLACK + 16 <= ctx_max)
+                        if thinking and not budget_ready and (fixed or roomy or not (isinstance(ids, PromptText) and ids.clip)):
                             budget = self.answer_budget(budget_req, max_new, budget)
                             budget_ready = True
                         budget_armed = budget or budget_armed

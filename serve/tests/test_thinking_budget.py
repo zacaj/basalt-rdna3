@@ -470,6 +470,15 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(code, 200, b)
         self.assertEqual(self.engine.caps[0], 1200)
 
+    def test_a_text_prompt_that_cannot_be_clipped_caps_its_first_pass_at_the_budget(self):
+        # an uncapped pass is stopped softly at the budget, on a token that depends on the draft window
+        self._pt_engine()
+        self.svc.fit_max_tokens = True
+        self.engine.max_context = 16384
+        code, b = self.openai(max_tokens=1200, reasoning_budget_tokens=100)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(self.engine.caps[0], 100)
+
     def test_thinking_budget_caps_the_thinking_not_the_reply_on_the_text_path(self):
         # the engine answers PT with the pass's cap (the budget); that must not become the total cap
         self.engine.max_context = 16384
