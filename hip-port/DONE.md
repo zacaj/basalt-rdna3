@@ -4,6 +4,29 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [perf][gyro] The two Qwen4 Gyro GGUFs (M: TQ2_T; L: TQP6 gate/up, TQP7 down) run on the 7900 XT (2026-12-24).
+  CPU rows (scalar, AVX2), GPU grouped decode through the int8 codebook, fp16 dequantizer for the prompt, and the
+  files' Hadamard folding (decode rotates the activations, the prompt dequantizer turns the weights back). Packs are
+  thin, converted with `--ple-gguf` (the files are `-noPLE`) and `--sections-from` the IQ3_XXS pack (MTP, vision);
+  local configs `configs/basalt-qwen4-35b-a3b-gyro-{m,l}.json`.
+  Verified: `tq_parity` (all six types, folded and plain: AVX2 == scalar bits, GPU against CPU rows and experts);
+  coherent greedy replies on both. No reference engine for token-level comparison (stock llama.cpp lacks the types,
+  Strata has no Qwen4 Gyro config) and no quality eval.
+  With `expert-cache 2048` (80% of gyro-M's experts on the CPU) the replies stay coherent, 87-118 t/s on those prompts.
+  Served `bench.py`, 3 runs, MTP, t/s (code-25k: decode / prompt):
+
+  | pack | code | prose | code-25k |
+  |---|---|---|---|
+  | Gyro-M | 168 | 107 | 162 / 3317 |
+  | Gyro-L | 160 | 108 | 142 / 3189 |
+  | IQ3 (2026-12-23) | 170 | - | 156 / 3632 |
+
+  Profile (26k prompt): the trellis experts are not behind IQ3's (about 0.86 vs 1.05 s of GPU time). The prompt gap is
+  the GGUFs' all-Q8_0 dense weights (q8 GEMM 1.0 vs 0.47 s). Left alone, each under 5%: the prompt dequantizer
+  (0.31 of 4.65 s busy) and the grouped down kernel reading the codebook from global memory (33 vs 24 us a launch
+  against IQ3's, about 2% of decode).
+  Not done: AVX-512 rows; peer / split / tensor modes are refused; the files' own blk.40 MTP layer is unused.
+
 - [x] [perf][decode][stq] `band_rows_pair_dyn` (STQ-PAIR1 experts) takes `rows_mma`'s native gfx11 C layout, as
   `band_rows` does (2026-12-23). The pair kernel: 3.51 -> 2.58 ms/token no-spec (64 -> 69.5 t/s, level with EXL3), 2.58
   -> 1.92 with MTP (101 -> 105). `exl3_gpu_parity` passes; the greedy no-spec reply is unchanged.

@@ -6,9 +6,10 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Todos (higher priority first)
 
-- [ ] [correctness][stq][qwen4] STQ-4.000bpw pack follow-ups (runs since 2026-12-23, see DONE): check what the FP8 ->
-  8-bit HC requantize costs in quality.  (MTP vs no-spec greedy replies diverge after ~230 characters on EXL3 too, so
-  that is not STQ's.)
+- [ ] [feat][mtp][dflash2] option to override drafter pack contents with external files 
+- [ ] [perf][gyro][stq][exl3] generate a set of qwen4 packs where everything is identical except for which of the trellis types you use, so that we can evaluate the performance without any side effects (liek different mtp, or different dense weights or up/down, etc if any of those aren't trellis).  do an optimization pass over each of these.
+  Note (2026-12-24, after Gyro, see DONE): the Gyro GGUFs' dense weights are all Q8_0 (1.88 GB; the IQ3 pack's are
+  Q8_0 + Q6_K), so "identical" packs must take dense, MTP and PLE from one source and swap only the experts.
 - [ ] [perf][decode][stq][qwen4] STQ vs EXL3, what is left (2026-12-23; MTP 9.5 vs 8.7 ms/token, no-spec equal): int8
   GEMVs of 4+ columns run 3 columns a launch (0.77 ms/token in MTP); a wide kernel would read the weights once.  The
   pack's own drafter is not the lever: with the EXL3 pack's grafted on, drafts lengthen (2.3 -> 3.5 a window on code)
