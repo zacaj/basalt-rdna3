@@ -45,6 +45,14 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
     block products on AMD (no NVFP4 window GEMM) plus a Q8 SwiGLU pair.  Greedy output unchanged by drafting on the
     5 test prompts.  llama.cpp refuses this drafter GGUF (its `markov_w1` has the padded vocabulary).
 
+- [x] [dense][perf][qwen27] qwen35 reaches the 40 t/s bar with a DFlash2 drafter and joins `build.sh`'s default MODELS
+  (user rule 2026-12-24, drafted speed counts).  Two things were missing: `convert.py --gguf` had no way to pack a drafter
+  (`--drafter` now takes llama.cpp's `dflash` GGUF or z-lab's directory, thin or full; `dflash.*` tensors in the `gguf`
+  section), and the loader rounded the drafter's Q8_0 matrices to NVFP4 planes, which AMD has no window GEMM for (SIGSEGV in
+  the first window; they stay Q8 planes on HIP, `decode_drafter`).  Served `bench.py`, 3 runs, int8 KV, UD-IQ4_XS +
+  Q8_0 DFlash2, t/s (accepted): code 65 (58-72, 0.58-0.76), prose 40 (0.41-0.46), code-25k decode 43 (0.56-0.63), 26k
+  prompt 655.  Without drafting 33.  Pack `Qwen3.8-27B-UD-IQ4_XS-dflash2-thin.basalt` (4.5 GiB) on S980, config
+  `configs/basalt-qwen38-27b.json`.  Logs: `~/tmp/llama-ab/basalt-q27draft/`.
 - [x] [dense][feat][fmt][qwen27] thin packs for dense models (2026-12-24): `convert.py --thin` takes qwen35.  The pack is
   `meta.external` format 3: its `gguf` section holds only the BF16 roundings (token embedding, GDN a/b), every other
   tensor names its shard and offset, and the engine reads both through one view of the pack (`TensorInfo::source`,

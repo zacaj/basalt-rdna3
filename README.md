@@ -14,7 +14,7 @@ Speed against Strata (the other local engine on this card) is mixed: see [Perfor
 | Mistral 5 Nano | `mistral5` | APEX-I-Mini (K-quant trunk, IQ3 experts) + MTP | no KV streaming (same as upstream); 2 slots work | 120 | 1900 | | |
 | Muse Glimmer 1.5 (30B dense) | `museglimmer` |  meta's INT4-Q4_K GGUF + DFlash 2 | slow prefill, limited quant support | 65 | 600 | | |
 | Inkling 2 Mini | `inkling2` | unsloth UD-IQ3_XXS GGUF + DSpark drafter | DFlash2, vision, two slots and NVFP4 / FP8 K/V untested | 100 | 2100 | | |
-| Qwen3.8-27B (dense) | `qwen35` | unsloth IQ4_XS GGUF, no drafter | close to llama.cpp (35 tg, 720 pe without drafting); no MTP; 2 slots work; not in the default build | 33 | 660 | | |
+| Qwen3.8-27B (dense) | `qwen35` | unsloth IQ4_XS GGUF + DFlash2 (`llm basalt qwen38-27b`) | 33 tg without drafting (llama.cpp 35); no MTP; 2 slots work; greedy replies differ late between drafted and plain | 65 | 660 | | |
 
 Other architectures (`hy4flash`, `ernie55`, `gemma4`, `glm5next`) are untested.
 
@@ -42,13 +42,7 @@ Open bugs and missing pieces are tracked at the top of [hip-port/TODO.md](hip-po
 ./build.sh --clean-first
 ```
 
-`build.sh` configures with `BASALT_BACKEND=HIP` and compiles the models named in `MODELS` (default `qwen4exp;deepseek41;mistral5;museglimmer;inkling2`; a model engine joins the default once it reaches 40 tok/s on the `code` bench prompt). Other environment variables: `BUILD_DIR`, `ROCM_PATH`, `HIP_ARCH`. The build also runs `uv sync` to create `.venv/`, which the server uses.
-
-The dense Qwen3.8-27B engine (`qwen35`) is not in the default list. `MODELS` replaces the list and the output is always `bin/basalt`, so this build takes the place of the one above (name the other models too if you want them all in one binary):
-
-```bash
-BUILD_DIR=$PWD/build-qwen35 MODELS=qwen35 ./build.sh -j 8   # bin/basalt then runs only qwen35
-```
+`build.sh` configures with `BASALT_BACKEND=HIP` and compiles the models named in `MODELS` (default `qwen4exp;deepseek41;mistral5;museglimmer;inkling2;qwen35`; a model engine joins the default once it reaches 40 tok/s on the `code` bench prompt). Other environment variables: `BUILD_DIR`, `ROCM_PATH`, `HIP_ARCH`. The build also runs `uv sync` to create `.venv/`, which the server uses.
 
 C++ changes need a rebuild. Changes under `serve/` only need a server restart.
 
@@ -64,11 +58,12 @@ python3 tools/convert/convert.py --verify MODEL.basalt --gguf MODEL-00001-of-000
 Qwen3.8-27B is converted from the GGUF alone, keeping its quantized weights (verified with unsloth's IQ4_XS):
 
 ```bash
-python3 tools/convert/convert.py --gguf Qwen3.8-27B-UD-IQ4_XS.gguf --compat-bf16 --no-vision --out Qwen3.8-27B.basalt
-bin/basalt serve --model Qwen3.8-27B.basalt --kv int8 --max-context 90000 --port 3008
+python3 tools/convert/convert.py --gguf Qwen3.8-27B-UD-IQ4_XS.gguf --compat-bf16 --no-vision \
+    --drafter Qwen3.8-27B-DFlash2-Q8_0-z-lab.gguf --out Qwen3.8-27B.basalt     # --drafter: llama.cpp dflash GGUF or z-lab's directory
+bin/basalt serve --model Qwen3.8-27B.basalt --kv int8 --max-context 40000 --port 3008   # what fits on 20 GB with the drafter
 ```
 
-It runs with `--kv int8` (`fp16` and `k8v5` work too) and without a drafter; `--max-running 2` works. With `--thin` added to the converter command the pack reads the GGUF in place (2.4 GiB instead of 15 GiB, same output; [thin packs](docs/model-file.md#thin-packs-read-the-gguf-in-place)).
+It runs with `--kv int8` (`fp16` and `k8v5` work too), drafting with the pack's DFlash2 drafter when it has one (33 tok/s without, 65 with, on the `code` prompt); `--max-running 2` works. With `--thin` added to the converter command the pack reads the GGUF in place (2.4 GiB instead of 15 GiB, same output; [thin packs](docs/model-file.md#thin-packs-read-the-gguf-in-place)).
 
 Agention's Gyro GGUFs of Qwen4-35B-A3B (trellis-quantized experts, TQ2_T to TQP7, folded by a block Hadamard transform that the engine undoes) run from thin packs. Their `-noPLE` files leave out the per-layer embedding table, so `--ple-gguf` takes it from another GGUF of the model; the MTP drafter comes from an existing Qwen4 MTP pack:
 

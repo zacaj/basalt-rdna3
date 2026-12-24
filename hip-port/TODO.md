@@ -22,10 +22,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   its slot (2026-12-24, max-running 1 or 2; `prompt-cache 0` is deterministic): first-token logprob -0.027550 in the slot, -0.027695
   after evicting with a 24-token request, -0.027550 again after evicting with a 953-token one; -0.025725 in slot 2.  Text stays
   coherent.  Stale cells or a restore that leaves something behind; scripts `~/tmp/llama-ab/basalt-item19/two_turn_evict*.py`.
-- [ ] [dense][perf][qwen27] qwen35 joins `build.sh`'s default MODELS once it reaches 40 t/s on the `code` bench prompt
-  (user rule, 2026-12-24: that is the bar for any engine, drafted speed included).  Now 33 without a drafter; not measured
-  with a DFlash2 one.  `arch/qwen35.py` drops the GGUF's MTP block and packs no DFlash2 (the window kernels take 32 rows).
-  Until then `llm basalt` cannot run the 27B without the separate build (README).
 - [ ] [dense][perf][qwen27] qwen35 dense speed, what is left after 2026-12-24 (see DONE: ~30 tok/s decode, ~660 pe):
   * prefill is now ~70% MMQ (`mul_mat_q<type,96>`, IQ4_XS 16.5 s of a 43 s profiled 26k prompt): the general MMQ tuning
     item below (`mul_mat_q`) applies.
@@ -33,7 +29,12 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
     latency bound (~15 us a 32-cell chunk).  Prefetching the next chunk into registers made it slower (837 us); unexplored:
     more splits/less LDS a block for more blocks in flight.
   * the drafters' attention (`gqa_window_attn`, wide launches) still runs the emulated `decode_mma_kernel`: a gfx11 form
-    needs measuring on a DFlash2 run (qwen4exp).
+    is unmeasured (DFlash2 runs: qwen35 27B, qwen4exp).
+  * drafting changes greedy replies late (2026-12-24, 27B UD-IQ4_XS, temp 0: 2 of 3 short prompts differ from `spec 0`
+    after 300-800 characters, logprobs off by up to 0.04 from token 5-8, also with `spec 8`; texts stay coherent).  Some
+    kernel's rows depend on the window (the same class as the qwen4exp `verify_attn` item).
+  * drafted prose is ~40 tok/s (accepted 0.43) against code 65 (0.72); the drafter pass itself was ~22 ms a window in one
+    CLI run, unprofiled.
 - [ ] [dense][perf][inkling2] what is left after the 2026-12-24 pass (see DONE):
   * prefill (~2100 tok/s): `mul_mat_q` is now ~45% of it (the general `mul_mat_q` tuning item below), then the new
     attention ~16%, the Q8 GEMM ~11%, `ctrl_down_prompt_kernel` ~5%.
