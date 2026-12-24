@@ -102,7 +102,7 @@ private:
     core::LoadPlan plan_;                // the model's reads, for the start's one pass
     core::LoadPlan stage_plan_;          // the prompt split's, joined once its stage's memory is held
     core::LoadPlan* queue_to_ = &plan_;
-    int plan_file_ = 0, stage_file_ = 0;
+    int plan_file_ = 0;
     int split_at_ = 0;                   // the first layer on the second card (0: no split)
     std::vector<uint64_t> split_need_;   // the split's bytes on each card, as the cut counted them
     std::vector<int> bounds_;            // 0 .. n_layers when three or more cards run layers (empty: one card, or two)

@@ -559,6 +559,39 @@ int main() {
             const std::string e5 = try_open(meta_for((td / "s0.gguf").string(), 4096, fnv(s0, 64)), "r5.basalt", r5);
             check(e5.empty() && r5.gguf_paths()[0] == (td / "s0.gguf").string(), "an absolute shard path is used as given: " + e5);
         }
+
+        // a dense model's thin pack (format 3): one view under the pack's path, a tensor with a shard read from the source
+        {
+            const std::string mixed =
+                R"({"format":"basalt","gguf_kv":{"general.architecture":"qwen35"},"tensors":{)"
+                R"("a.weight":{"type":"F32","type_id":0,"shape":[25],"bytes":100,"offset":128,"shard":1},)"
+                R"("b.weight":{"type":"F32","type_id":0,"shape":[5,2],"bytes":40,"offset":0}},)"
+                R"("external":{"kind":"gguf","format":3,"shards":[{"path":"s0.gguf","bytes":4096,"header_bytes":64,"header_fnv1a64":)" +
+                std::to_string(fnv(s0, 64)) + R"(},{"path":"s1.gguf","bytes":8192,"header_bytes":64,"header_fnv1a64":)" +
+                std::to_string(fnv(s1, 64)) + "}]}}";
+            const std::string own(40, 'o');
+            const std::string p = write_model(td / "mixed.basalt", {{"meta", mixed}, {"gguf", own}});
+            ModelFile mm;
+            std::string e;
+            const bool ok = mm.open(p, e) && mm.load_meta(e) && mm.register_gguf_view(e);
+            check(ok, "a dense thin pack registers: " + e);
+            if (ok) {
+                check(mm.is_thin() && mm.gguf_paths() == std::vector<std::string>{p}, "its one view is under the pack's path");
+                const basalt::GgufFile g(p);
+                const basalt::TensorInfo *a = g.find("a.weight"), *b = g.find("b.weight");
+                check(a && g.file_of(*a) == (td / "s1.gguf").string() && g.data_start() + a->offset == 128 &&
+                          g.tensor_data(*a)[0] == (uint8_t) s1[128],
+                      "a tensor with a shard is read from the source GGUF");
+                check(b && g.file_of(*b) == p && g.tensor_data(*b)[0] == (uint8_t) 'o', "one without is read from the pack");
+            }
+            std::string past = mixed;
+            past.replace(past.find("\"offset\":128,"), 13, "\"offset\":8100,");
+            const std::string pp = write_model(td / "mixed_past.basalt", {{"meta", past}, {"gguf", own}});
+            ModelFile pm3;
+            std::string pe;
+            check(pm3.open(pp, pe) && pm3.load_meta(pe) && !pm3.register_gguf_view(pe) && pe.find("a.weight") != std::string::npos,
+                  "a tensor past the end of its source is refused: " + pe);
+        }
     }
 
     std::printf("%s\n", g_fail ? "FAILED" : "all passed");

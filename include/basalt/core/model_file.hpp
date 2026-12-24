@@ -123,6 +123,8 @@ public:
     /// view of the GGUF the converter made, without the draft blocks and with merged tensors split), not the file's own.
     /// The expert tensors' places (meta.external.experts) are read into expert_gather().  A thin pack may instead hold an
     /// `experts` section of its own and no meta.external.experts (convert.py --experts-from): the rest is read as above.
+    /// A dense model's thin pack (meta.external format 3) gets ONE view under the pack's own path: a tensor that names a
+    /// `shard` is read from that source GGUF (TensorInfo::source), the rest from the pack's `gguf` section.
     bool register_gguf_view(std::string& err) const;
 
     /// Whether the pack reads its source GGUF in place (meta.external) instead of holding the tensors.

@@ -676,13 +676,24 @@ bool ModelFile::external_experts(std::vector<std::string>& paths, std::vector<ui
 }
 
 bool ModelFile::register_gguf_view(std::string& err) const {
+    auto view = std::make_shared<VirtualGguf>();
+    std::vector<uint64_t> shard_bytes;   // a format-3 thin pack's source files
     if (const Json* ext = meta_.get("external")) {
         gguf_paths_.clear();
         const Json* fmt = ext->get("format");
         // format 2 (the thin pack): the pack holds some tensors itself (its gguf section) and names the rest in the source GGUF by parts,
         // which the model reads; its view is the pack's own tensors
         const bool own = fmt != nullptr && fmt->type == Json::Type::Int && !fmt->neg && fmt->u64() == 2;
-        if (!own) {
+        // format 3 (a dense model's thin pack): one view under the pack's path; a tensor with a `shard` lies in that source
+        // GGUF, the rest in the pack's gguf section
+        const bool mixed = fmt != nullptr && fmt->type == Json::Type::Int && !fmt->neg && fmt->u64() == 3;
+        if (mixed) {
+            if (find("experts") != nullptr || ext->get("experts") != nullptr) {
+                err = path_ + ": meta.external format 3 is a dense model's thin pack, and this one has experts";
+                return false;
+            }
+            if (!check_external_shards(path_, *ext, view->sources, shard_bytes, err)) return false;
+        } else if (!own) {
             // its experts are either places in the source GGUF or (spliced from another pack) its own experts section
             if (find("gguf") != nullptr || (find("experts") != nullptr && ext->get("experts") != nullptr)) {
                 err = path_ + ": has meta.external and also a gguf section, or experts both in the source GGUF and in an experts section";
@@ -698,7 +709,6 @@ bool ModelFile::register_gguf_view(std::string& err) const {
         err = path_ + ": meta has no gguf_kv / tensors";
         return false;
     }
-    auto view = std::make_shared<VirtualGguf>();
     for (const auto& [k, v] : kv->members) view->meta.emplace(k, meta_value(v));
     auto is_nonneg_int = [](const Json* j) { return j != nullptr && j->type == Json::Type::Int && !j->neg; };
     for (const auto& [name, t] : tensors->members) {
@@ -706,7 +716,8 @@ bool ModelFile::register_gguf_view(std::string& err) const {
         const Json* type_id = t.get("type_id");
         const Json* shape = t.get("shape");
         const Json* off = t.get("offset");
-        if (gg == nullptr || !is_nonneg_int(type_id) || type_id->u64() > std::numeric_limits<uint32_t>::max() ||
+        const Json* shard = view->sources.empty() ? nullptr : t.get("shard");
+        if ((shard == nullptr && gg == nullptr) || !is_nonneg_int(type_id) || type_id->u64() > std::numeric_limits<uint32_t>::max() ||
             shape == nullptr || !shape->is_array() || !is_nonneg_int(off) ||
             shape->items.empty() || shape->items.size() > 4 || shape->count != shape->items.size()) {
             err = path_ + ": meta.tensors['" + name + "'] is malformed (or there is no gguf section)";
@@ -722,6 +733,19 @@ bool ModelFile::register_gguf_view(std::string& err) const {
             ti.shape.push_back(d.u64());
         }
         ti.type = (uint32_t) type_id->u64();
+        if (shard != nullptr) {   // in the source GGUF, at an absolute offset
+            const Json* nb = t.get("bytes");
+            if (!is_nonneg_int(shard) || shard->u64() >= view->sources.size() || !is_nonneg_int(nb) ||
+                off->u64() > shard_bytes[shard->u64()] || nb->u64() > shard_bytes[shard->u64()] - off->u64() ||
+                nb->u64() != tensor_payload_bytes(ti)) {
+                err = path_ + ": meta.tensors['" + name + "'] is not a whole tensor inside its source GGUF";
+                return false;
+            }
+            ti.source = (int32_t) shard->u64();
+            ti.offset = off->u64();
+            view->tensors.push_back(std::move(ti));
+            continue;
+        }
         // a tensor may name another section (the Engram table); its offset is relative to that section
         const Section* sec = gg;
         if (const Json* sn = t.get("section"); sn != nullptr && sn->is_string()) {

@@ -331,6 +331,7 @@ struct TensorInfo {
     std::vector<uint64_t> shape; // GGUF order: dim 0 varies fastest
     uint32_t type = 0;
     uint64_t offset = 0;
+    int32_t source = -1;         // a virtual view's tensor in another file: its index in VirtualGguf::sources
     uint64_t elements() const {
         uint64_t n = 1;
         for (auto d : shape) n *= d;
@@ -512,6 +513,7 @@ struct VirtualGguf {
     std::map<std::string, MetaValue> meta;
     std::vector<TensorInfo> tensors;   // offset: absolute, from the start of the data file
     std::string data_path;             // the file the offsets index; empty: the path it is registered under
+    std::vector<std::string> sources;  // other files a tensor may lie in (TensorInfo::source): a thin pack's source GGUF
 };
 
 inline std::map<std::string, std::shared_ptr<const VirtualGguf>>& gguf_virtual_registry() {
@@ -563,7 +565,14 @@ public:
         auto it = meta_.find(key);
         return it == meta_.end() ? nullptr : &it->second;
     }
-    const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
+    const uint8_t* tensor_data(const TensorInfo& t) const {
+        return (t.source < 0 ? base_ + data_start_ : source_maps_[(size_t) t.source].data()) + t.offset;
+    }
+    /// The file that holds `t`'s bytes, at offset data_start() + t.offset: what a loader that reads by path opens.
+    const std::string& file_of(const TensorInfo& t) const {
+        if (t.source >= 0) return sources_[(size_t) t.source];
+        return data_path_.empty() ? path_ : data_path_;
+    }
 
 private:
     void open() {
@@ -592,11 +601,19 @@ private:
             version_ = 3;
             data_start_ = 0;
             alignment_ = 1;
+            data_path_ = it->second->data_path;
+            sources_ = it->second->sources;
+            for (const std::string& source : sources_) {
+                auto s = platform::MappedFile::open_ro(source, &why);
+                if (!s) throw std::runtime_error(why);
+                source_maps_.push_back(std::move(*s));
+            }
             return;
         }
         parse();
     }
     void close() {
+        source_maps_.clear();
         map_.reset();
         base_ = nullptr;
     }
@@ -659,6 +676,9 @@ private:
     uint64_t range_off_ = 0, range_bytes_ = 0;
     uint32_t version_ = 0;
     platform::MappedFile map_;
+    std::string data_path_;
+    std::vector<std::string> sources_;
+    std::vector<platform::MappedFile> source_maps_;
     bool virtual_ = false;
     std::vector<TensorInfo> tensors_;
     std::map<std::string, MetaValue> meta_;

@@ -244,7 +244,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     if (!te) return false;
     const uint64_t embd_bytes = tensor_payload_bytes(*te);
     core::LoadItem embd_it;
-    embd_it.file = plan_file_;
+    embd_it.file = plan_.file(gg.file_of(*te));
     embd_it.off = gg.data_start() + te->offset;
     embd_it.bytes = embd_bytes;
     core::MappedTable embd;
@@ -267,7 +267,6 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     plan_.add(embd_it);   // (the token embedding is never the prompt stage's)
     w.embd = static_cast<const uint16_t*>(embd.dev);
     if (req.gpus.cards.size() > 1 && !plan_cards(gg, g, o, bd_meta, req, err)) return false;
-    stage_file_ = stage_plan_.file(path);
     // a layer split's later layers sit on the cards that hold them; two cards stay on the second card alone
     const bool many = bounds_.size() > 2;
     {   // each card's weights in one block
@@ -770,7 +769,7 @@ void* Loaded::upload(const GgufFile& gg, const TensorInfo& t, std::string& err) 
 // `t`'s bytes to device memory `dst` on the current device, read in the start's one pass
 void Loaded::queue(const GgufFile& gg, const TensorInfo& t, void* dst) {
     core::LoadItem it;
-    it.file = queue_to_ == &plan_ ? plan_file_ : stage_file_;
+    it.file = queue_to_->file(gg.file_of(t));   // (a thin pack's tensors lie in the source GGUF)
     it.off = gg.data_start() + t.offset;
     it.bytes = tensor_payload_bytes(t);
     it.dev = dst;
