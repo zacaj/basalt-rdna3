@@ -10,6 +10,7 @@
     python3 tools/convert/convert.py --dspark FILE --into PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --drafter DFLASH2_DIR --into QWEN4EXP_PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --dmtp DMTP_DIR --into QWEN4EXP_PACK.basalt --undo-dir DIR
+    python3 tools/convert/convert.py (--drafter DIR|FILE.gguf | --mtp-source DIR) --for-pack PACK.basalt --out DRAFTER.basalt
     python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint DIR --out MODEL.basalt [--dense-q8-0] [--mtp-dense FILE] \\
         [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint DEEPSEEK_V41_DIR --out MODEL.basalt [--stream-shards] [--name NAME] [--workers N] [--force]
@@ -689,6 +690,8 @@ def main():
     ap.add_argument("--undo-dir", metavar="DIR", help="with --into: a new directory for what --roll-back restores")
     ap.add_argument("--roll-back", action="store_true", help="with --into and --undo-dir: restore the pack as it was")
     ap.add_argument("--out", help="the .basalt file to write")
+    ap.add_argument("--for-pack", metavar="PACK.basalt", help="with --drafter DIR|FILE.gguf or --mtp-source DIR, and --out: "
+                    "a drafter-only file for the engine's --drafter-file, run beside this qwen4exp pack instead of its own drafter")
     ap.add_argument("--max-part-gb", type=float, default=480, metavar="GB",
                     help="largest file of a pack, in GB of 10^9 bytes (default 480; Hugging Face takes 500): a pack over it "
                          "is cut at section boundaries into NAME-01.basalt, NAME-02.basalt, ...; one section over it is an error")
@@ -861,6 +864,13 @@ def main():
                 or a.drafter or a.out or a.gguf or a.sections_from:
             ap.error("--dense-i8 with --into takes both, --checkpoint and --undo-dir")
         add_dense_i8(a)
+        return
+    if a.for_pack:
+        if not a.out or bool(a.drafter) == bool(a.mtp_source) or a.into or a.gguf or a.checkpoint or a.sections_from \
+                or a.splice or a.dflash2 or a.dspark or a.dfly or a.dmtp or (a.drafter and (a.mtp_dense or a.draft_vocab)):
+            ap.error("--for-pack takes --out and one of --drafter or --mtp-source (with --mtp-dense, --draft-vocab)")
+        import drafter_file
+        drafter_file.build(a, Job, source_record)
         return
     if a.into or a.roll_back or a.undo_dir:
         if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + bool(a.drafter) + bool(a.dmtp) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2:

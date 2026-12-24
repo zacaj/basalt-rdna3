@@ -218,6 +218,23 @@ listed tokens' rows on the card: the whole codebooks stay in pinned host memory,
 values, so the same drafts). It is
 much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose.
 
+### Another drafter without converting again
+
+`--drafter-file FILE` (config key `drafter-file`) runs the drafter of another `.basalt` in place of the model pack's:
+its `mtp/*`, `dflash2` and `dmtp` sections and their metadata replace all of the pack's, its draft vocabulary (if any)
+included, and `--drafter` picks among what FILE holds. FILE is another pack of the same model, or a drafter-only file:
+
+```sh
+# z-lab's DFlash 2 drafter directory, or the same drafter as llama.cpp's `dflash` GGUF (--drafter-q8: AMD)
+python3 tools/convert/convert.py --drafter DIR-or-FILE.gguf [--drafter-q8] --for-pack Qwen4-35B-A3B.basalt --out drafter.basalt
+# an MTP layer from `mtp_fetch.py fetch --out MTP_DIR`
+python3 tools/convert/convert.py --mtp-source MTP_DIR [--mtp-dense FILE] --for-pack Qwen4-35B-A3B.basalt --out drafter.basalt
+```
+
+A FILE that cannot be used is an error at start: missing, holding no drafter, made for a model of another width, depth
+or vocabulary, lacking the `--drafter` asked for, or given with `--spec 0`. Greedy output does not depend on it. An MTP
+layer in llama.cpp's own GGUF form (`mtp-*.gguf`, or a GGUF's next-n block) is not read.
+
 ## Speed
 
 Decode windows run the experts on the card with 16-bit activations on the tensor-core tiles, with or without experts spilled,
