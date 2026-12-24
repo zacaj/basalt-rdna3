@@ -13,6 +13,10 @@ const Kernel& bf16(int nt);
 const Kernel& q8(int nt);
 /// A Q8 gate / up pair into its SwiGLU (the DSpark drafter's blocks on AMD, which has no NVFP4 window GEMM).
 const Kernel& q8_swiglu(int nt);
+#if defined(BASALT_HIP)
+/// gfx11's native WMMA form of q8(), q8_swiglu() (nm 2) and bf16() at every width (window_gemm_gfx11.cuh).
+const Kernel& gfx11(Format f, int nm, int nt);
+#endif
 /// NVFP4's planning kernels, alone and as a SwiGLU pair: their rows and residency set a call's slices.
 const Kernel& nvfp4();
 const Kernel& nvfp4_swiglu();

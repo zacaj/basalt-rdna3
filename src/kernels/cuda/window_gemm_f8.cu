@@ -4,6 +4,7 @@
 #include "basalt/kernels/ptx_compat.cuh"
 #include "window_gemm_kernels.hpp"
 #include "window_gemm_sliced.cuh"
+#include "window_gemm_gfx11.cuh"
 
 namespace basalt::kernels::wgemm::detail {
 namespace {
@@ -58,5 +59,16 @@ const Kernel& q8_swiglu(int nt) {
                         k4 = make_kernel<Q, RS, 2, CH, ST2, 2, MW, 2>(), k8 = make_kernel<Q, RS, 2, CH, ST2, 2, MW, 4>();
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
+
+#if defined(BASALT_HIP)
+const Kernel& gfx11(Format f, int nm, int nt) {
+    constexpr int Q = (int) Format::Q8, B = (int) Format::Bf16;
+    static const Kernel q[3] = {make_gfx11<Q, 1, 1>(), make_gfx11<Q, 1, 2>(), make_gfx11<Q, 1, 4>()};
+    static const Kernel g[3] = {make_gfx11<Q, 2, 1>(), make_gfx11<Q, 2, 2>(), make_gfx11<Q, 2, 4>()};
+    static const Kernel b[3] = {make_gfx11<B, 1, 1>(), make_gfx11<B, 1, 2>(), make_gfx11<B, 1, 4>()};
+    const int i = nt > 4 ? 2 : nt > 2 ? 1 : 0;   // nt: 8-column tiles
+    return f == Format::Bf16 ? b[i] : nm == 2 ? g[i] : q[i];
+}
+#endif
 
 }  // namespace basalt::kernels::wgemm::detail

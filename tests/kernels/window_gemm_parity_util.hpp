@@ -75,6 +75,11 @@ struct Mat {
     std::vector<uint8_t> bytes;
     float value(int64_t r, int64_t k) const {
         if (fmt == wg::Format::F8) return e4m3(bytes[(size_t) r * K + k]);
+        if (fmt == wg::Format::Q8) {   // planes: int8 codes [rows][K], then fp16 scales [rows][K / 32]
+            __half d;
+            std::memcpy(&d, &bytes[(size_t) rows * K + ((size_t) r * (K / 32) + k / 32) * 2], 2);
+            return (float) (int8_t) bytes[(size_t) r * K + k] * __half2float(d);
+        }
         if (fmt == wg::Format::Bf16) return bf16f((uint16_t) (bytes[((size_t) r * K + k) * 2] | (bytes[((size_t) r * K + k) * 2 + 1] << 8)));
         const uint8_t code = bytes[(size_t) r * (K / 2) + k / 2];
         const uint8_t sc = bytes[np::scale_offset(rows, K) + (size_t) np::scale_index(r, k / 16, K)];
@@ -90,6 +95,14 @@ Mat make_mat(wg::Format fmt, int64_t rows, int64_t K) {
             const uint16_t b = bf16_of(0.05f * nd(rng));
             m.bytes[2 * i] = (uint8_t) b;
             m.bytes[2 * i + 1] = (uint8_t) (b >> 8);
+        }
+    } else if (fmt == wg::Format::Q8) {
+        std::normal_distribution<float> nd;
+        m.bytes.resize((size_t) rows * K + (size_t) rows * (K / 32) * 2);
+        for (size_t i = 0; i < (size_t) rows * K; ++i) m.bytes[i] = (uint8_t) (int8_t) ((int) (rng() % 255) - 127);
+        for (size_t i = (size_t) rows * K; i < m.bytes.size(); i += 2) {
+            const __half d = __float2half(0.001f * (1.0f + 0.5f * nd(rng)));
+            std::memcpy(&m.bytes[i], &d, 2);
         }
     } else if (fmt == wg::Format::F8) {
         m.bytes.resize((size_t) rows * K);

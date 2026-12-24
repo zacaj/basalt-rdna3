@@ -26,7 +26,16 @@
 
 namespace {
 
+#if defined(BASALT_HIP)
+constexpr bool kNvfp4 = false;   // the NVFP4 window GEMM is not ported to AMD
+#else
+constexpr bool kNvfp4 = true;
+#endif
+
 void parity(const Shape& sh) {
+    if (!kNvfp4 && sh.fmt == wg::Format::Nvfp4) return;
+    // AMD: an F8 matrix under 512 row tiles takes the 8-warp sliced kernel, whose 72 KiB of LDS gfx11 does not have
+    if (!kNvfp4 && sh.fmt == wg::Format::F8 && sh.rows / 16 < 512 && sh.K % 512 == 0) return;
     const Mat m = make_mat(sh.fmt, sh.rows, sh.K);
     const auto x = make_x(sh.K);
     uint8_t* d_w = up(m.bytes);
@@ -98,9 +107,11 @@ void parity(const Shape& sh) {
 }
 
 // gate and up as one SwiGLU call against the two products and the formula; rows bitwise across T
-void parity_swiglu(int64_t rows, int64_t K) {
+void parity_swiglu(int64_t rows, int64_t K, wg::Format fmt = wg::Format::Nvfp4) {
+    if (!kNvfp4 && fmt == wg::Format::Nvfp4) return;
+    const char* label = fmt == wg::Format::Q8 ? "Q8 gate+up" : label;
     std::printf("SwiGLU %lld x %lld\n", (long long) rows, (long long) K);
-    const Mat g = make_mat(wg::Format::Nvfp4, rows, K), u = make_mat(wg::Format::Nvfp4, rows, K);
+    const Mat g = make_mat(fmt, rows, K), u = make_mat(fmt, rows, K);
     const auto x = make_x(K);
     uint8_t *d_g = up(g.bytes), *d_u = up(u.bytes);
     float* d_x = up(x);
@@ -114,7 +125,7 @@ void parity_swiglu(int64_t rows, int64_t K) {
     d_su = up(std::vector<float>{0.05f});
     wg::pack(d_x, K, K, R, act, nullptr);
     wg::Call c;
-    c.fmt = wg::Format::Nvfp4;
+    c.fmt = fmt;
     c.K = K;
     c.n = 2;
     c.epi = wg::Epilogue::SwiGLU;
@@ -130,7 +141,7 @@ void parity_swiglu(int64_t rows, int64_t K) {
         const auto hb = down((const uint16_t*) d_h16, (size_t) R * rows);
         int bad = 0;
         for (size_t i = 0; i < hb.size(); ++i) bad += hb[i] != bf16_of(h16[i]);
-        std::printf("%-24s SwiGLU bf16 rows == bf16(h): %s\n", "FP4 gate+up", bad ? "NO  FAIL" : "yes");
+        std::printf("%-24s SwiGLU bf16 rows == bf16(h): %s\n", label, bad ? "NO  FAIL" : "yes");
         if (bad) ++fails;
     }
     const auto hx = bf16_rows(act, (size_t) R * K);
@@ -154,9 +165,9 @@ void parity_swiglu(int64_t rows, int64_t K) {
             if (ref != 0) max_rel = std::max(max_rel, error / std::fabs(ref));
             worst = std::max(worst, error / tol);
         }
-    const bool ok = worst < 5e-5;
+    const bool ok = worst < (fmt == wg::Format::Q8 ? 1e-2 : 5e-5);   // CUDA: Q8 weights round to bf16
     std::printf("%-24s SwiGLU vs double: max abs %.3g, rel %.3g, scaled %.3g%s\n",
-                "FP4 gate+up", max_abs, max_rel, worst, ok ? "" : "  FAIL");
+                label, max_abs, max_rel, worst, ok ? "" : "  FAIL");
     if (!ok) ++fails;
     int diff = 0;
     for (int T : {1, 3, 6, 7, 8, 9, 15, 16, 17, 32, 33, 40, 48, 56, 63}) {
@@ -178,7 +189,7 @@ void parity_swiglu(int64_t rows, int64_t K) {
             c.m[0].y = d_h;
         }
     }
-    std::printf("%-24s SwiGLU rows bitwise across T: %s\n", "FP4 gate+up", diff ? "DIFFER  FAIL" : "yes");
+    std::printf("%-24s SwiGLU rows bitwise across T: %s\n", label, diff ? "DIFFER  FAIL" : "yes");
     if (diff) ++fails;
     cudaFree(d_g); cudaFree(d_u); cudaFree(d_x); cudaFree(act); cudaFree(d_yg); cudaFree(d_yu); cudaFree(d_h);
     cudaFree(d_sg); cudaFree(d_su); cudaFree(d_h16);
@@ -234,6 +245,29 @@ void parity_q8(int64_t rows, int64_t K) {
         c.m[0].y = d_y2;
         wg::gemm(c, act, T, ws, nullptr);
         diff += std::memcmp(down(d_y2, (size_t) T * rows).data(), y.data(), (size_t) T * rows * 4) != 0;
+    }
+    {   // Add and AddBf16 against the Store product
+        std::vector<float> base((size_t) R * rows, 0.5f);
+        cudaMemcpy(d_y2, base.data(), base.size() * 4, cudaMemcpyHostToDevice);
+        c.m[0].y = d_y2;
+        c.epi = wg::Epilogue::Add;
+        wg::gemm(c, act, R, ws, nullptr);
+        const auto ya = down(d_y2, (size_t) R * rows);
+        int bad = 0;
+        for (size_t i = 0; i < ya.size(); ++i) bad += std::fabs(ya[i] - (0.5 + (double) y[i])) > 1e-6 * (1.0 + std::fabs((double) y[i]));
+        std::vector<uint16_t> b16((size_t) R * rows);
+        for (auto& v : b16) v = bf16_of(0.25f * nd(rng));
+        uint16_t* d_b16 = up(b16);
+        c.epi = wg::Epilogue::AddBf16;
+        c.m[0].y = nullptr;
+        c.m[0].y16 = d_b16;
+        wg::gemm(c, act, R, ws, nullptr);
+        const auto yb = down(d_b16, b16.size());
+        int bad16 = 0;
+        for (size_t i = 0; i < yb.size(); ++i) bad16 += yb[i] != bf16_of(bf16f(b16[i]) + y[i]);
+        std::printf("%-24s Add %s, AddBf16 %s\n", "Q8 5120x5120", bad ? "WRONG  FAIL" : "ok", bad16 ? "WRONG  FAIL" : "ok");
+        fails += (bad != 0) + (bad16 != 0);
+        cudaFree(d_b16);
     }
     const bool ok = worst < 1e-2 && diff == 0;   // each weight rounds to bf16 (code x bf16 scale)
     std::printf("%-24s vs double (bf16 weights): %.3g; rows bitwise across T: %s%s\n", "Q8 5120x5120", worst, diff ? "NO" : "yes",
@@ -402,13 +436,15 @@ void parity_row_scales(int64_t rows, int64_t K) {
     std::printf("%-24s rows bitwise at T = 1..32: %s\n", "F8 row scales", diff ? "DIFFER  FAIL" : "yes");
     if (diff) ++fails;
     wg::pack(d_x, K, K, R, act, nullptr);
-    const int64_t lead = rows / 2;   // the leading rows alone, written at their own stride
-    c.m[0] = {d_w, lead, nullptr, d_y2, lead};
-    c.m[0].row_scales = d_rs;
-    wg::gemm(c, act, R, ws, nullptr);
-    const double wl = ref_worst(down(d_y2, (size_t) R * lead), lead);
-    std::printf("%-24s leading rows alone vs double: %.3g%s\n", "F8 row scales", wl, wl < 5e-5 ? "" : "  FAIL");
-    if (wl >= 5e-5) ++fails;
+    if (kNvfp4) {   // (the leading rows alone take the 8-warp kernel, past gfx11's LDS)
+        const int64_t lead = rows / 2;   // the leading rows alone, written at their own stride
+        c.m[0] = {d_w, lead, nullptr, d_y2, lead};
+        c.m[0].row_scales = d_rs;
+        wg::gemm(c, act, R, ws, nullptr);
+        const double wl = ref_worst(down(d_y2, (size_t) R * lead), lead);
+        std::printf("%-24s leading rows alone vs double: %.3g%s\n", "F8 row scales", wl, wl < 5e-5 ? "" : "  FAIL");
+        if (wl >= 5e-5) ++fails;
+    }
     c.m[0] = {d_w, rows, d_sc, d_y, rows};
     wg::gemm(c, act, R, ws, nullptr);
     const auto ys = down(d_y, (size_t) R * rows);
@@ -474,6 +510,7 @@ void parity_drafter_rounding(int64_t rows, int64_t K, const char* name) {
         return (double) (int8_t) blk[b * 34 + 2 + k % 32] * (double) __half2float(d);
     };
     for (wg::Format f : {wg::Format::Q8, wg::Format::Nvfp4}) {
+        if (!kNvfp4 && f == wg::Format::Nvfp4) continue;
         wg::Call c;
         c.fmt = f;
         c.K = K;
@@ -861,6 +898,15 @@ int main(int argc, char** argv) {
         bench_call("FP4 down 5120x17408", wg::Format::Nvfp4, 5120, 17408, false);
         return 0;
     }
+    if (argc > 1 && std::strcmp(argv[1], "--bench27-q8") == 0) {   // Qwen3.8-27B's Q8_0 DFlash 2 products
+        for (int i = 0; i < 2; ++i) {
+            bench_call("Q8 qkv 6144x5120", wg::Format::Q8, 6144, 5120, false, false, {8, 16});
+            bench_call("Q8 o 5120x4096", wg::Format::Q8, 5120, 4096, false, false, {8, 16});
+            bench_call("Q8 gate+up 17408x5120", wg::Format::Q8, 17408, 5120, true, false, {8, 16});
+            bench_call("Q8 down 5120x17408", wg::Format::Q8, 5120, 17408, false, false, {8, 16});
+        }
+        return 0;
+    }
     if (argc > 1 && std::strcmp(argv[1], "--hashes") == 0) {
         hashes();
         return 0;
@@ -909,9 +955,12 @@ int main(int argc, char** argv) {
     parity_q8(5120, 5120);
     parity_drafter_rounding(6144, 2048, "drafter gate 6144x2048");
     parity_drafter_rounding(2048, 6144, "drafter down 2048x6144");
-    parity_drafter_ffn(2048, 6144);
+    if (kNvfp4) parity_drafter_ffn(2048, 6144);
     parity_packs();
-    parity_multi(wg::Format::Nvfp4);
+    if (kNvfp4) parity_multi(wg::Format::Nvfp4);
+    parity_swiglu(17408, 5120, wg::Format::Q8);   // Qwen3.8-27B's Q8_0 DFlash 2
+    parity_swiglu(6144, 2048, wg::Format::Q8);
+    parity_swiglu(1024, 6656, wg::Format::Q8);
     parity_swiglu(1024, 6656);   // a narrow gate and up projection to split K between blocks
     std::printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;

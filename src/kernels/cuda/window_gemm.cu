@@ -8,6 +8,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <cstdlib>
 #include <cstring>
 
 #include <algorithm>
@@ -274,8 +275,26 @@ int f8_warps(const Call& c) {
     return c.K % 256 == 0 ? 4 : 2;
 }
 
+#if defined(BASALT_HIP)
+// gfx11: the Q8 and BF16 products on native WMMA; BASALT_WGEMM_EMU=1 keeps the emulated-MMA kernels
+bool gfx11_native() {
+    static const bool on = [] {
+        if (const char* e = std::getenv("BASALT_WGEMM_EMU"); e && e[0] == '1') return false;
+        int dev = 0;
+        hipDeviceProp_t p;
+        return hipGetDevice(&dev) == hipSuccess && hipGetDeviceProperties(&p, dev) == hipSuccess &&
+               std::strncmp(p.gcnArchName, "gfx11", 5) == 0;
+    }();
+    return on;
+}
+#endif
+
 const Kernel& kernel_for(const Call& c, int nt) {
     const bool swiglu = c.epi == Epilogue::SwiGLU;
+#if defined(BASALT_HIP)
+    if ((c.fmt == Format::Q8 || (c.fmt == Format::Bf16 && !swiglu)) && gfx11_native())
+        return detail::gfx11(c.fmt, swiglu ? 2 : 1, nt);
+#endif
     if (c.fmt == Format::Q8 && swiglu) return detail::q8_swiglu(nt);
     if (c.fmt != Format::Nvfp4 && swiglu) refuse("an FP8 or BF16 SwiGLU pair", c);
     if (c.fmt == Format::F8) return detail::f8(f8_warps(c), nt);

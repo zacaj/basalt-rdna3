@@ -128,6 +128,7 @@ These environment variables are for diagnostics or for falling back to an older 
 | `BASALT_UNION_EMU=1` | Uses the older union prompt-attention kernel (Qwen4). |
 | `BASALT_DENSE_MMVQ=0` | Dense engine (qwen35): decode windows use the matrix-matrix kernels for GGUF quants, not the matrix-vector ones. |
 | `BASALT_GQA_EMU=1` | int8 prompt attention and causal decode attention on the older emulated kernels (the dense engine and other users of `gqa_attn.cu`). |
+| `BASALT_WGEMM_EMU=1` | gfx11: window products against Q8_0 and BF16 matrices (mostly the block drafters') on the older emulated-MMA kernels. |
 
 Profiling uses rocprofv3 on a quiet GPU:
 
