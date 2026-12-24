@@ -25,8 +25,33 @@
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "models/qwen4exp/meta.hpp"
 #include "basalt/kernels/cpu/tq_cpu.hpp"
+#include "basalt/spec/draft_vocab.hpp"
+
+#include <algorithm>
+#include <cstring>
 
 namespace basalt::models::qwen4exp {
+
+namespace {
+// The shipped MTP draft vocabulary as the int32 ascending ids a pack's mtp/draft_vocab section holds, in `out`; `out`
+// stays empty without the file or for another vocabulary.  Returns what is wrong with the file, empty when nothing is.
+std::string shipped_draft_vocab(int64_t n_vocab, basalt::core::FileRange& out) {
+    const std::string path = basalt::platform::install_root() + "/data/draft-vocab/qwen4-mtp.txt";
+    std::vector<int32_t> ids;
+    std::string note;
+    const std::string err = basalt::spec::read_draft_vocab(path, false, (int) n_vocab, 1, 1, ids, note);
+    if (!err.empty() || ids.empty()) return err;
+    std::sort(ids.begin(), ids.end());
+    auto bytes = std::make_shared<std::vector<uint8_t>>(ids.size() * 4);
+    std::memcpy(bytes->data(), ids.data(), bytes->size());
+    out = basalt::core::FileRange(path);
+    out.bytes = bytes->size();
+    out.held = std::move(bytes);
+    basalt::log::info("basalt generate", "draft vocabulary: %llu tokens from %s (the pack has none)",
+                      (unsigned long long) ids.size(), path.c_str());
+    return {};
+}
+}  // namespace
 
 int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     using namespace basalt::models::qwen4exp::generate;
@@ -71,9 +96,16 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             }
             dense_pack = gm.dense();
             a3b_pack = shape_of(gm) == kA3bShape;
+            // an A3B pack converted without mtp/draft_vocab drafts with the shipped list, not the whole 248,320-row
+            // head (the MTP drafter only: a block drafter's head may refuse a list)
+            if (o.draft_vocab.empty() && a3b_pack && srcs.mtp_draft_vocab.empty() && srcs.dflash2.empty() &&
+                srcs.dmtp.empty() && basalt::core::exp_flag("mtp_q4head", 0) == 0) {
+                const std::string err = shipped_draft_vocab(n_vocab, srcs.mtp_draft_vocab);
+                if (!err.empty()) return fatal_start_error("data/draft-vocab/qwen4-mtp.txt: " + err);
+            }
             // --draft-vocab FILE: read and checked once, whether or not a drafter runs; the drafters read these bytes
-            // where they would read the pack's mtp/draft_vocab section
-            if (!o.draft_vocab.empty()) {
+            // where they would read the pack's mtp/draft_vocab section.  "none": no default list
+            if (!o.draft_vocab.empty() && o.draft_vocab != "none") {
                 std::string verr = n_vocab > 0 ? "" : "the pack has no token_embd.weight to size the vocabulary";
                 if (verr.empty() && !basalt::core::draft_list_read(o.draft_vocab, n_vocab, srcs.mtp_draft_vocab, verr))
                     verr = verr.empty() ? "cannot be read" : verr;

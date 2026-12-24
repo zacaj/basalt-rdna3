@@ -174,8 +174,8 @@ one (below), else with its MTP drafter. Greedy output is bitwise the same
 with drafting on or off. The converter gives the drafter a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`, the
 `mtp/draft_vocab` section): its draft steps score those tokens' head rows, plus the conversation's own tokens that the list
 lacks, instead of the whole 248,320-row head: an int8 head (`head_i8`, the published pack) or a Q6_K one is read in place
-through the list, other heads from a copy of those rows. A pack converted without it drafts over the whole head and is
-slower.
+through the list, other heads from a copy of those rows. A pack converted without it gets the shipped list at load for
+its MTP drafter (`--draft-vocab none` scores the whole head instead, which is slower).
 `--draft-vocab FILE` replaces the pack's list at load, without converting again. FILE holds int32 token ids in the
 converter's `--draft-vocab` form: a base tier in strictly ascending order, then optionally an added tier in strictly
 ascending order, no id twice, and at least 1,024 vocabulary tokens left out. It is read and checked once at start (a
