@@ -17,7 +17,7 @@ namespace basalt::dense {
 // The block drafter as decode windows run it, on the window gemm: q, o, gate, up and down rounded to NVFP4 planes in place
 // and the convolutions repacked to Q8 planes in place (prompt chunks never read them); k and v (NVFP4) and the feature
 // projection (Q8 planes), which prompt chunks read as blocks, get copies.  Then the window gemm's workspace grows to its
-// calls if they need more.
+// calls if they need more.  AMD has no NVFP4 window GEMM: every matrix stays Q8 planes there.
 bool decode_drafter(Model& m, std::string& err) {
     m.bd_dec = m.w.dflash;
     BlockDrafter& bd = m.bd_dec;
@@ -59,8 +59,13 @@ bool decode_drafter(Model& m, std::string& err) {
     };
     // The drafter's big products (gate, up, down, q, o) in NVFP4 planes, rounded from its Q8_0 at load: the drafts' precision
     // only (every draft is verified exactly, so the output does not change); about half the bytes a pass reads.
+#if defined(BASALT_HIP)
+    const auto fp4_fits = [](const Linear&) { return false; };
+#else
+    const auto fp4_fits = [](const Linear& l) { return kernels::nvfp4p::fits(l.rows, l.cols); };
+#endif
     auto to_fp4 = [&](Linear& l) -> bool {
-        if (!q8(l) || !kernels::nvfp4p::fits(l.rows, l.cols)) return in_place(l);
+        if (!q8(l) || !fp4_fits(l)) return in_place(l);
         const size_t n = bytes(l);
         tmp_bytes = std::max(tmp_bytes, n);
         void* sc = nullptr;
@@ -81,7 +86,7 @@ bool decode_drafter(Model& m, std::string& err) {
     for (BlockDrafter::Layer& D : bd.layers) {
         for (Linear* l : {&D.gate, &D.up, &D.down, &D.q, &D.o}) ok = ok && to_fp4(*l);
         for (Linear* l : {&D.conv_a, &D.conv_f}) ok = ok && in_place(*l);
-        if (kernels::nvfp4p::fits(D.k.rows, D.k.cols) && kernels::nvfp4p::fits(D.v.rows, D.v.cols)) {
+        if (fp4_fits(D.k) && fp4_fits(D.v)) {
             // k and v as NVFP4 copies (prompt chunks read their blocks), so q, k and v stay one call
             for (Linear* l : {&D.k, &D.v}) {
                 void* p = nullptr;
