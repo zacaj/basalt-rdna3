@@ -200,6 +200,9 @@ __global__ void __launch_bounds__(kWpRows / 16 * 32, 1) prompt_wmma_kernel(const
         }
         __syncthreads();
 
+        // A row's O comes from WMMA only for the 16-key groups it sees whole, and from the VALU for the group it ends in:
+        // the fp16 WMMA is 1 ulp off where a zero P meets a nonzero V, and which keys past a row are staged depends on the
+        // chunk, so a row would otherwise differ with it (as decode_wmma_kernel).
         if (active) {   // O = alpha O + P V
 #pragma unroll
             for (int d = 0; d < HD / 16; ++d)
@@ -207,14 +210,42 @@ __global__ void __launch_bounds__(kWpRows / 16 * 32, 1) prompt_wmma_kernel(const
                 for (int i = 0; i < 8; ++i) o[d][i] *= al[i];
 #pragma unroll 1
             for (int kg = 0; kg < kWpKeys / 16; ++kg) {
+                const int g0 = c0 + kg * 16;
+                int rh[8];   // one past the last key each of the lane's rows sees
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int row = warp * 16 + 2 * i + hi;
+                    rh[i] = row < rows ? pos0 + q0 + row + 1 : 0;
+                }
                 const WpF16 a = *reinterpret_cast<const WpF16*>(&sm.p[warp][hl][kg * 16]);
 #pragma unroll
                 for (int g = 0; g < G4; ++g) {
                     const uint4 sa = *reinterpret_cast<const uint4*>(&sm.vs[g][kg * 16]);
                     const uint4 sb = *reinterpret_cast<const uint4*>(&sm.vs[g][kg * 16 + 8]);
 #pragma unroll
-                    for (int d = 4 * g; d < 4 * g + 4; ++d)
-                        o[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, wp_scaled(&sm.vt[d * 16 + hl][kg * 16], sa, sb), o[d]);
+                    for (int d = 4 * g; d < 4 * g + 4; ++d) {
+                        const WpF32 r = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, wp_scaled(&sm.vt[d * 16 + hl][kg * 16], sa, sb), o[d]);
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) o[d][i] = rh[i] >= g0 + 16 ? r[i] : o[d][i];
+                    }
+                }
+                int part = 0;   // cells of this group in the rows that end inside it
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    if (rh[i] > g0 && rh[i] < g0 + 16) part = max(part, rh[i] - g0);
+                for (int x = 0; x < part; ++x) {   // element i of o[d]: row 2 i + hi, dim 16 d + hl
+                    const int key = kg * 16 + x;
+                    float v[HD / 16];
+#pragma unroll
+                    for (int d = 0; d < HD / 16; ++d)   // V as wp_scaled rounds it: code x scale in fp16
+                        v[d] = __half2float(__hmul(__float2half((float) sm.vt[d * 16 + hl][key]), __ushort_as_half(sm.vs[d / 4][key])));
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        if (x >= rh[i] - g0 || rh[i] >= g0 + 16) continue;
+                        const float pc = __half2float(__ushort_as_half(sm.p[warp][2 * i + hi][key]));
+#pragma unroll
+                        for (int d = 0; d < HD / 16; ++d) o[d][i] = fmaf(pc, v[d], o[d][i]);
+                    }
                 }
             }
         }
