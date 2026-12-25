@@ -45,12 +45,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
         only if long context on one 12 GB card matters.  Mistral5 is the separate question (line below), on hold.
 - [ ] [correctness][exl3][qwen4] EXL3 4.17: run a KLD comparison against IQ4_XS.  (The speed half is done: profiled and
   tuned 2026-12-24, level with IQ4_XS, see DONE, trellis packs.)
-- [ ] [perf][decode][qwen4] sm_80 mma "wide" GEMV kernels for multi-row windows (`native_mmvq_wide_*`, `native_gu_mma`, `iq4xs_mma`, `q80_mma`): AMD runs the multi-column dp4a fallbacks. NOT deferred: being measured via the served spec-3 profile (see below).
-- [ ] [feat][mtp][qwen4] later: build the pack's MTP section from Strata's `mtp-Qwen4-35B-A3B-Q4_0.gguf` (blk.40, 4-bit experts) instead of basalt's Q2_0-from-BF16 and
-  compare draft acceptance and decode speed.  Needs an importer to the `mtp.*` BF16 directory + manifest `tools/convert/mtp_fetch.py` writes
-  (dequantize Q4_0, map blk.40.* / nextn.* names and check the layout against the HF tensors); the experts would still be requantized to Q2_0
-  unless the converter learns a Q4_0 expert blob (the engine's `mtp/experts` layout is Q2_0 only).  Basalt's way (BF16 -> Q2_0) goes first.
-  2026-12-24: the same importer would let `convert.py --for-pack` take an MTP GGUF as a `--drafter-file` (see DONE).
 - [ ] [feat][fmt][qwen4] Never measured on this card (no Qwen4-35B-A3B GGUF in these quants here): IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M, Q2_K, Q3_K, Q4_0, Q5_0, Q5_1, IQ4_NL (basalt has `Fmt<>` for all of these; Strata's RDNA file covers Q4_K/Q5_K/Q6_K/IQ4_XS/IQ3_S/Q8_0). If one turns up: convert with `--sections-from <IQ3 -mtp pack> --compat-bf16`, run the served A/B, check the tail list (`DM_PAIRS`) covers its gate/up+down pair.
 - [ ] [perf][prefill] `mul_mat_q` (src/prefill/mmq), what is left after 2026-12-24 (see DONE).  Dense 5120x2816x4096 is ~50 TOPS
   against ~92 raw int8 WMMA and ~78 with a scale epilogue; weight-tile loads are ~0.4-0.5 ms of ~2.5.  The inner loop is 12
@@ -95,6 +89,12 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   full pack as BASE works.  Make it work or refuse at the start.
 
 ## Deferred (parked on purpose)
+
+- [ ] [deferred][feat][mtp][qwen4] build the pack's MTP section from Strata's `mtp-Qwen4-35B-A3B-Q4_0.gguf` (on S980; blk.40 with
+  llama.cpp names).  Why not now (2026-12-24): the engine's MTP experts are Q2_0 only, so a Q4_0 source would be
+  dequantized and requantized to Q2_0 (rounded twice; the current Q2_0 comes straight from BF16), and its dense layer is
+  4-bit where the pack's is BF16: acceptance can only fall.  Worth it only together with Q4_0 MTP expert kernels.  The same
+  importer would let `convert.py --for-pack` take an MTP GGUF as a `--drafter-file`.
 
 - [ ] [deferred][feat][mistral5] kv streaming (`--kv-resident`): low need (deferred 2026-12-24).  Not in basalt's mistral5
       (`--kv fp8|int8` only); the pool is ~6.4 KB a position (docs/models/mistral5.md), ~0.8 GiB at 128K, ~6.4 GiB at 1M.

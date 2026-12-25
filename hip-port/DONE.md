@@ -451,6 +451,11 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Decode
 
+- [x] [perf][decode][qwen4] sm_80 mma "wide" GEMV kernels for multi-row windows (2026-12-24): closed, not ported.  Both
+  drafted-decode profiles say the multi-column dp4a fallbacks are no visible gap: the spec-3 window profile below
+  (Q8_0 dense 1.34x and experts 1.56x for 3 columns; Strata's multi-column Q6_K is no faster) and the Strata comparison
+  earlier the same day (every family within 0.25 ms/token; a Strata-style multi-column Q6_K kernel ~3%).
+
 - [x] [perf][decode][glimmer][kv] Tree windows on the flash attention kernel (2026-12-24, 431b30f51).  Drafted decode's
   tree windows still ran `attn_mma_kernel` (one row a block); on a 25k prompt it was 43% of decode kernel time (800 us a
   call), not the 7-8% measured on short ones.  `attn_flash_kernel` now takes them: stages reaching the window's keys (or
@@ -461,6 +466,9 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
   Drafted greedy replies still differ from `spec 0` (they did before too): mostly the Q4_K WMMA matvec taken from 3
   columns; with `BASALT_Q4K_WMMA=0` two of three replies match exactly, but drafted speed falls to 14-25 tok/s, so a
   width-free product is not an option there.  The third reply's cause was not traced.
+  Also tried (2026-12-24, reverted): the WMMA kernel at every width past 512 rows, 1 column included.  Spec 0 drops
+  31.6 -> 26.0 tok/s (-18%), and two of three drafted replies still differ from spec 0, only later (character 792 and
+  1178 instead of 74 and 506).  Not worth it; drafted and undrafted Glimmer replies stay different.
 - [x] [feat][glimmer][fmt] Muse Glimmer 1.5 from the Q4_K GGUF (status item, closed 2026-12-24): logits vs llama.cpp
   (KLD 5.8e-4 / 6e-5), DFlash 2 from `dspark/gguf`, WMMA Q4_K kernels, MMQ prompt windows, flash attention; plan and
   notes in `glimmer-q4k-plan.md` / `plan-glimmer-perf.md`.  `--kv nvfp4` runs (parity and recall, items above).  Added:
