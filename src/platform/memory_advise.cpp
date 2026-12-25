@@ -407,8 +407,15 @@ Collapse collapse_hugepages(void* p, uint64_t bytes) {
     if (madvise((void*) lo, (size_t) (hi - lo), kMadvCollapse) == 0) return Collapse::Done;
     if (errno == EINVAL) {   // a kernel without MADV_COLLAPSE: khugepaged collapses a hinted range in the background
         if (madvise((void*) lo, (size_t) (hi - lo), MADV_HUGEPAGE) == 0) return Collapse::Deferred;
+        return Collapse::Unavailable;
     }
-    return Collapse::Unavailable;
+    // One huge page the kernel cannot give ends the whole call: the rest is collapsed piece by piece, each tried twice.
+    bool all = true;
+    for (uintptr_t a = lo; a < hi; a += kHugePage) {
+        if (madvise((void*) a, kHugePage, kMadvCollapse) == 0) continue;
+        all = madvise((void*) a, kHugePage, kMadvCollapse) == 0 && all;
+    }
+    return all ? Collapse::Done : Collapse::Unavailable;
 #endif
 }
 

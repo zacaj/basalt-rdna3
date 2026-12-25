@@ -682,6 +682,23 @@ std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std:
     const bool known = platform::kBoundHostRegistration ? host_pin_budget(budget, why) : platform::pin_budget(budget, why);
     std::vector<RamPin> pins(spans.size());
     uint64_t pinned = 0;
+#if defined(__HIP_PLATFORM_AMD__)
+    // amdgpu registers host memory without pinning it (userptr): every page the kernel moves stops this process's GPU
+    // queues until the range is mapped again, seconds for a whole RAM tier. Compaction moves base pages but skips 2 MiB
+    // ones, so what the budgeted hint left on base pages is collapsed first.
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        size_t asked = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (spans[i] == nullptr) continue;
+            ++asked;
+            (void) platform::collapse_hugepages(spans[i], bytes[i]);
+        }
+        if (asked > 0)
+            basalt::log::info("RAM registration", "%zu spans collapsed into huge pages where the kernel had them (%.1f s)",
+                              asked, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
+#endif
     if constexpr (platform::kBoundHostRegistration) {
         {
             std::lock_guard<std::mutex> lk(g_host_vmm_mu);
