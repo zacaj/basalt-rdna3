@@ -48,17 +48,18 @@ static inline bool cuda_ok(const char* what, std::string& err) {
 namespace wg = kernels::wgemm;
 
 // A decode window's products: F8 and NVFP4-plane matrices on window_gemm, whose rows' arithmetic never depends on the
-// window's rows (up to Model::rows) and which applies the tensor scale; others (the drafters' Q8_0) on MMQ with the tile of
-// kNarrow or Model::rows rows whatever the window's rows (activations quantized for the whole tile, the bounds {0, T} saying
-// which rows are written), the scale applied after.  The window gemm's activations go to m.ws.xq, MMQ's to m.ws.x8.
+// window's rows (up to Model::rows) and which applies the tensor scale; the other GGUF quants on the matrix-vector kernels
+// (below); what is left on MMQ with the tile of kNarrow or Model::rows rows whatever the window's rows (activations quantized
+// for the whole tile, the bounds {0, T} saying which rows are written); both with the scale applied after.  The window
+// gemm's activations go to m.ws.xq, the others' to m.ws.x8.
 static inline bool on_wg(int type) { return type == kTypeF8 || type == kTypeNvfp4Planes || type == kTypeQ8P; }
 // the scale the step after a prompt chunk product applies: an NVFP4 matrix's on MMQ (its product leaves it out), none after
 // F8 and NVFP4 planes (their products apply it)
 static inline const float* post_scale(const Linear& l) { return l.type == kTypeF8 || l.type == kTypeNvfp4Planes ? nullptr : l.scale; }
 static inline int mmq_tile(const Model& m, int T) { return T <= kNarrow ? kNarrow : m.rows; }
-// Windows of up to kNarrow rows run a GGUF-quant matrix as matrix-vector products (as llama.cpp switches to them
-// below 8 rows): MMQ multiplies a whole tile of kNarrow columns for one row. Every column's bits are those of a
-// one-column call, so a row does not depend on its window up to kNarrow. BASALT_DENSE_MMVQ=0: MMQ as before.
+// A window (T <= Model::rows) runs a GGUF-quant matrix as matrix-vector products, kNarrow columns a call: every column's
+// bits are those of a one-column call, so a row does not depend on its window.  MMQ sums in another order, and a row that
+// took it in a wide window differed in the low bits from the same row decoded alone.  BASALT_DENSE_MMVQ=0: MMQ.
 static inline bool mmvq_type(int type) {
     switch (type) {
         case 2: case 6: case 7: case 8: case 10: case 11: case 12: case 13: case 14:   // Q4_0 .. Q6_K
@@ -66,9 +67,9 @@ static inline bool mmvq_type(int type) {
     }
     return false;
 }
-static inline bool on_mmvq(int type, int64_t cols, int T) {
+static inline bool on_mmvq(const Model& m, int type, int64_t cols, int T) {
     static const bool on = [] { const char* e = std::getenv("BASALT_DENSE_MMVQ"); return !(e && e[0] == '0'); }();
-    return on && T <= kNarrow && cols % 256 == 0 && mmvq_type(type);
+    return on && T <= m.rows && cols % 256 == 0 && mmvq_type(type);
 }
 // the vocabulary rows the block drafter's head scores: the first kDraftVocab when the head is in planes or F8, else all
 static inline int64_t draft_vocab(const Model& m) {
@@ -82,7 +83,7 @@ static inline const void* wact(Model& m, const float* x, int type, int64_t cols,
         wg::pack(x, cols, cols, T, m.ws.xq, s);
         return m.ws.xq;
     }
-    if (on_mmvq(type, cols, T)) kernels::native_quantize_q8_1(x, m.ws.x8, (int) cols, T, s);
+    if (on_mmvq(m, type, cols, T)) kernels::native_quantize_q8_1(x, m.ws.x8, (int) cols, T, s);
     else prefill::mmq::quantize(x, nullptr, m.ws.x8, type, cols, cols, mmq_tile(m, T), s);
     return m.ws.x8;
 }
@@ -113,12 +114,17 @@ static inline void embed_rows(Model& m, const int32_t* tok, int T, cudaStream_t 
     kernels::to_bf16(m.ws.tmp, m.ws.x, (int64_t) T * H, s);
 }
 static inline void mmq_run(Model& m, const Linear& l, const void* xq, float* y, int T, cudaStream_t s) {
-    if (on_mmvq(l.type, l.cols, T)) {   // xq: wact's q8_1 rows
-        // IQ4_XS on iq_mmvq (58 vs 71 us a call on the 27B, gfx1100), the other native types on native_mmvq (as fast or faster)
-        // Q4_K: its kernel directly, as native_mmvq on gfx11 takes a WMMA one from 3 columns, whose sums are in another order.
-        if (l.type == 12) kernels::native_q4_k_mmvq(l.w, xq, y, l.cols, l.rows, T, s);
-        else if (kernels::native_mmvq_supported(l.type) && l.type != 23) kernels::native_mmvq(l.type, l.w, xq, y, l.cols, l.rows, T, s);
-        else kernels::iq_mmvq(l.type, l.w, xq, y, l.cols, l.rows, T, s);
+    if (on_mmvq(m, l.type, l.cols, T)) {   // xq: wact's q8_1 rows, 36 bytes a 32-value block
+        for (int t0 = 0; t0 < T; t0 += kNarrow) {
+            const int n = std::min(kNarrow, T - t0);
+            const void* x8 = static_cast<const char*>(xq) + (size_t) t0 * (l.cols / 32) * 36;
+            float* yn = y + (size_t) t0 * l.rows;
+            // IQ4_XS on iq_mmvq (58 vs 71 us a call on the 27B, gfx1100), the other native types on native_mmvq (as fast or faster)
+            // Q4_K: its kernel directly, as native_mmvq on gfx11 takes a WMMA one from 3 columns, whose sums are in another order.
+            if (l.type == 12) kernels::native_q4_k_mmvq(l.w, x8, yn, l.cols, l.rows, n, s);
+            else if (kernels::native_mmvq_supported(l.type) && l.type != 23) kernels::native_mmvq(l.type, l.w, x8, yn, l.cols, l.rows, n, s);
+            else kernels::iq_mmvq(l.type, l.w, x8, yn, l.cols, l.rows, n, s);
+        }
         return;
     }
     prefill::mmq::Product p;

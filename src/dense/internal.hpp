@@ -23,7 +23,7 @@ class CudaEncoder;
 
 namespace basalt::dense {
 
-constexpr int kNarrow = 8;        // the narrower MMQ tile for windows of up to 8 rows
+constexpr int kNarrow = 8;        // the narrower MMQ tile for windows of up to 8 rows; a matrix-vector call's columns
 constexpr int kDraftQ = 20;       // candidates a block drafter's position keeps at most (its selector's top_k)
 constexpr int64_t kDraftVocab = 262144;   // vocabulary rows the block drafter's head scores (a multiple of 128)
 constexpr int64_t kMtpVocab = 65536;      // and the MTP drafter's: its picks are proposals the full head verifies

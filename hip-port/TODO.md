@@ -6,13 +6,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Todos (higher priority first)
 
-- [ ] [correctness][dense][qwen27] drafted greedy replies can differ from `spec 0` in the low bits again (seen 2026-12-25,
-  with and without that day's two attention commits; DONE "Drafting no longer changes greedy replies" had them identical).
-  `spec 0` repeats bit for bit.  DFlash2 runs differ from it by 1e-4..3e-3 in logprob from somewhere in tokens 10-160 on some
-  of 4 prompts, now and then in text; two identical drafted runs also differ (acceptance 53% vs 50%, so the window widths
-  vary run to run, which makes the width dependence intermittent).  Not yet located.  Repro:
-  `~/tmp/llama-ab/basalt-tune/det2.sh TAG BIN` (run under `llm sh`); the DONE entry's method (per-layer, per-row hashes in
-  `window_body`) should find the kernel.
 - [ ] [decision][kv][qwen4] the default `--kv` on AMD (needs the user): `fp16` is basalt's default for Qwen4-35B-A3B and
   Flash-Next, but here `int8` reads prompts 1.4x as fast, halves the K/V memory and costs KLD 0.0076 (DONE, "K/V formats").
   The local configs already set `int8`.

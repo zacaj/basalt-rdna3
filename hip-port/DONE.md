@@ -605,6 +605,17 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
   Served speed, A/B/B/A medians of 4: code 73.5 = 73.5, prose 47.5 / 47.8, code-25k 48.0 / 47.3 (noise).
   How it was found: a temporary per-layer, per-row hash of the residual and intermediates in `window_body`, compared by
   position between `spec 0` and `spec 7` (the engine log appends across runs: truncate it first).
+- [x] [correctness][dense][qwen27] Drafted greedy replies are bit-identical to `spec 0` again (2026-12-25).  Cause: MMQ.
+  A window of up to 8 rows ran the GGUF-quant matrices on the matrix-vector kernels, a wider one (the block drafter verifies
+  up to 16) on MMQ, which sums in another order: at layer 0, with identical normed input, `qkv` and `z` differed in every
+  row of a window of 10+ and in none of one up to 8.  Not stale data: two drafted runs differed only because their widths
+  did.  Now every window runs the matrix-vector kernels, 8 columns a call (`mmq_run`, src/dense/forward_ops.hpp); prompt
+  chunks are unchanged.  Verified: per-layer row hashes equal `spec 0`'s in all 800 compared rows, and `det2.sh` gives 0
+  logprob difference on 4 prompts (drafted vs `spec 0`, and drafted twice).  No measurable cost (A/B/B/A at temp 0, 3 runs
+  a prompt an arm): ms a round old/new code 66.1 / 66.7, prose 52.9 / 52.9, code-25k 75.3 / 73.8; tok/s code 73.6 / 75.1,
+  prose 49.2 / 49.2, code-25k 52.5 / 51.8 (tokens a round old/new: code 4.86 / 5.01, prose 2.60 / 2.60, code-25k 3.95 / 3.82;
+  accepted drafts: code 3832/5348 / 3846/4919, prose 2961/5553 / 2957/5561, code-25k 3590/5426 / 3553/5297).  At temp 1.0 the
+  tok/s differed by up to 8% either way with the draft depth; ms a round did not.
 - [x] [perf][glimmer][decode] Decode-side: unfused forward and 2-column verify (2026-12-24).  Profiled served Q4_K, int8 KV.
   * Plain decode: 86% of kernel time is the Q4_K matvec at ~590 GB/s (~15 GB of weights a token), bandwidth-bound.  The
     separate quantize / SwiGLU / widen kernels are 1.2% of kernel time, so fusing them was not done (~1000 launches a
