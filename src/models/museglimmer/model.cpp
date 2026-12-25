@@ -449,6 +449,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             rope_swa_.push_back({dl, dh});
         }
     }
+#ifdef BASALT_HIP
+    if (pack_.has_stq) return fail("STQ-Trellis packs are not supported on HIP (the STQ kernels are not ported)");
+#endif
     if (pack_.has_stq) {
         for (int c = 0; c < cut_.cards(); ++c) {
             const core::OnDevice on(device_of(c));
