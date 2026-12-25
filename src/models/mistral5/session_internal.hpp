@@ -298,6 +298,7 @@ private:
     bool check(std::string& err);
     /// When x is null the previous kernel wrote the input codes to w.xq or the prompt's input planes.
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y);
+    void mmvq(int type, const void* weights, const void* xq, float* y, int K, int n_out, int rows);
     /// `rows` tokens' embeddings onto the residual streams (a thin pack's quantized table through w.hn).
     void embed(Work& w, const int32_t* ids, int rows, float* streams);
     /// `rows` tokens' embeddings as rows into `out` (the drafter's inputs); a thin pack's quantized table too.
@@ -450,6 +451,7 @@ private:
     int64_t win_pos_ = 0;                    // the last window's first position and rows (0 rows: settled)
     int win_rows_ = 0;
     bool win_inplace_ = false;   // the window's one row updated the kept states in place: settle has nothing to copy
+    bool read_only_ = false;     // inside body() of a window with no head (a short prompt chunk): its width follows no draft
     int win_row0_ = 0;                       // its first row in the window it shared with other sessions
     std::vector<int32_t> win_tok_;           // its tokens
     int64_t mtp_next_ = 0;                   // the MTP caches hold earlier positions, h_last_ holds this row

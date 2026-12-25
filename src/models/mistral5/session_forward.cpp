@@ -121,6 +121,13 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     return ok && check(err) && !ex->failed(err);
 }
 
+// A window's product by a GGUF-quant matrix. A window with a head can be a draft window, and its bits must not depend on
+// its row count: on gfx11 native_mmvq's Q4_K tensor-core kernel, taken from 3 columns, sums in another order. A short
+// prompt chunk (no head) keeps that kernel, which reads it faster.
+void Session::mmvq(int type, const void* weights, const void* xq, float* y, int K, int n_out, int rows) {
+    (read_only_ ? bk::native_mmvq : bk::native_mmvq_width_free)(type, weights, xq, y, K, n_out, rows, stream_);
+}
+
 void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y) {
     if (w.prompt_rows(rows)) {   // a prompt chunk: the tensor cores
         prompt_->mx8(m, x, rows, y, stream_);
@@ -128,7 +135,7 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y) {
     }
     if (x) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
     if (m.type != 46) {   // a thin pack's K-quants, IQ3_XXS, BF16
-        bk::native_mmvq(m.type, m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
+        mmvq(m.type, m.w, w.xq, y, (int) m.K, (int) m.rows, rows);
         return;
     }
     if (rows == 32 && bk::native_mxfp8_full32(m.w, w.xq, y, (int) m.K, (int) m.rows, m.paired, w.scores,
@@ -361,7 +368,7 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
         mx8(w, mw.lat_up_q, w.latn, rows, out);
     } else if (mw.lat_up_q.w) {   // w.exq, not w.xq: this can run on the expert side stream while the mixer beside it uses w.xq
         bk::native_quantize_q8_1(w.latn, w.exq, LT, rows, stream_);
-        bk::native_mmvq(mw.lat_up_q.type, mw.lat_up_q.w, w.exq, out, LT, E, rows, stream_);
+        mmvq(mw.lat_up_q.type, mw.lat_up_q.w, w.exq, out, LT, E, rows);
     } else {
         bf16(w, mw.lat_up.w, E, LT, w.latn, rows, out, E);
     }
@@ -381,7 +388,7 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
     if (mw.lat_down_q.w) {   // a thin pack's quantized latent projection; w.exq, which the expert side stream owns, not w.xq
         bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, ids, w.rw, stream_);
         bk::native_quantize_q8_1(x, w.exq, E, rows, stream_);
-        bk::native_mmvq(mw.lat_down_q.type, mw.lat_down_q.w, w.exq, w.lat, E, LT, rows, stream_);
+        mmvq(mw.lat_down_q.type, mw.lat_down_q.w, w.exq, w.lat, E, LT, rows);
     } else if (!w.prompt_rows(rows) && bk::router_select_latent_rows(rows) && k == 10 && LT == 768 && E == 3072 &&
         g_.n_expert == 512 && !(reinterpret_cast<uintptr_t>(x) & 7u) && !(reinterpret_cast<uintptr_t>(mw.lat_down.w) & 3u)) {
         if (ring && rows <= 4 && m_.slots() == 1 && m_.batch_rows() == 0 && !(reinterpret_cast<uintptr_t>(x) & 15u) &&
@@ -444,6 +451,11 @@ void Session::window_mlp(Work& w, const Mx8& up, const Mx8& down, int rows, bool
 // for a product also leave their q8_1 codes in w.xq.
 void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block, int vhead,
                    const std::function<void(size_t)>& progress) {
+    struct ReadOnly {
+        bool& flag;
+        ~ReadOnly() { flag = false; }
+    } read_only{read_only_};
+    read_only_ = window && head == 0;
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     const int32_t* pos = w.io + w.R;

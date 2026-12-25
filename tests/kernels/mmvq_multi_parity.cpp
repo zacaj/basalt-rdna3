@@ -63,6 +63,7 @@ struct Case {
     int block_elems;   // elements per weight block
     int block_bytes;
     int scale_at[2];   // byte offsets of the block's fp16 scales in native_mmvq.cu's block structs; -1 = none
+    bool width_free = false;   // call native_mmvq_width_free (a product whose width follows a decode window's rows)
 };
 
 // the types a head or a projection can have in this model
@@ -75,6 +76,14 @@ const Case CASES[] = {
     {"Q6_K short", 14, 1280, 8187, 256, 210, {208, -1}},   // rows of 5 blocks, enough of them for the staged kernel
     {"IQ4_XS", 23, 4096, 512, 256, 136, {0, -1}},     // IQ4XSBlock: half d; n_in 4096, see THE NEGATIVE CONTROL
     {"Q5_K wide", 13, 4096, 2048, 256, 176, {0, 2}},
+    // Mistral 5 Nano's matrices (a thin pack's K-quants): the decode window's width must not change a column.  Q4_K
+    // past 512 rows takes a tensor-core kernel from 3 columns in native_mmvq on gfx11: mistral5 calls the width-free form
+    {"Q3_K m5", 11, 1536, 3072, 256, 110, {108, -1}},   // Q3KBlock: half d last
+    {"Q3_K m5 up", 11, 3072, 18432, 256, 110, {108, -1}},
+    {"Q4_K m5", 12, 1536, 3072, 256, 144, {0, 2}, true},
+    {"Q4_K m5 wide", 12, 3072, 4096, 256, 144, {0, 2}, true},
+    {"Q5_K m5", 13, 12288, 3072, 256, 176, {0, 2}},
+    {"Q6_K m5", 14, 3072, 32768, 256, 210, {208, -1}},
 };
 
 // a normal fp16 in +-[2^-10, 2^-5): exponent field 5..9 (bias 15), any mantissa, either sign
@@ -146,9 +155,10 @@ long long compare(const Case& c, int T, cudaStream_t s, long long& nonfinite, lo
     if (!ck(cudaStreamSynchronize(s), "quantize")) return -1;
 
     try {
-        basalt::kernels::native_mmvq(c.type, dw, xq, dmulti, c.n_in, c.n_out, T, s);
+        const auto mmvq = c.width_free ? basalt::kernels::native_mmvq_width_free : basalt::kernels::native_mmvq;
+        mmvq(c.type, dw, xq, dmulti, c.n_in, c.n_out, T, s);
         for (int j = 0; j < T; ++j)
-            basalt::kernels::native_mmvq(c.type, dw, (const uint8_t*) xq + (std::size_t) j * qcol,
+            mmvq(c.type, dw, (const uint8_t*) xq + (std::size_t) j * qcol,
                                          dsingle + (std::size_t) j * c.n_out, c.n_in, c.n_out, 1, s);
     } catch (const std::exception& e) {
         std::printf("%-12s T=%d: %s\n", c.name, T, e.what());
