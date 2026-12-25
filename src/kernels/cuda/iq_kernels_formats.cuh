@@ -693,7 +693,7 @@ template<> struct Split<14> {   // Q6_K: vec_dot_q6_K_q8_1 with the weight side 
             const float d8 = __low2float(bq8_1[bq8_offset + 2 * i].ds);
             const int vil = (r.vl >> (4 * i)) & 0x0F0F0F0F;
             const int vih = ((r.vh >> (4 * i)) << 4) & 0x30303030;
-            const int vi = __vsubss4((vil | vih), 0x20202020);
+            const int vi = vsub4_nosat((vil | vih), 0x20202020);
             sumf += d8 * (ggml_cuda_dp4a(vi, u, 0) * r.sc[i]);
         }
         return r.d * sumf;

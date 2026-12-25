@@ -280,7 +280,7 @@ __device__ __forceinline__ float q3_q8_dot_impl(int vl, int vh, const int* __res
         const int sc = (sc_low | sc_high) - 32;
         const int vil = (vl >> (2 * i)) & 0x03030303;
         const int vih = ((vh >> i) << 2) & 0x04040404;
-        const int vi = __vsubss4(vil, vih);
+        const int vi = vsub4_nosat(vil, vih);
         sumf += d8[i] * (DP4A(vi, u[i], 0) * sc);
     }
     return d3 * sumf;

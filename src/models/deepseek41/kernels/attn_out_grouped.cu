@@ -158,7 +158,7 @@ __device__ __forceinline__ float q6_q8_dot_impl(int vl, int vh, const int* __res
         const int sc = scales[4 * i];
         const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
-        const int vi = __vsubss4(vil | vih, 0x20202020);
+        const int vi = vsub4_nosat(vil | vih, 0x20202020);
         sumf += d8[i] * (DP4A(vi, u[i], 0) * sc);
     }
     return d * sumf;

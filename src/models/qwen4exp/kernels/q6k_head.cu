@@ -74,7 +74,7 @@ __device__ __forceinline__ float q6_apply(const W6& r, const int2* __restrict__ 
         const int sc = (int) (int8_t) (r.sc >> (8 * i));
         const int vil = (r.vl >> (4 * i)) & 0x0f0f0f0f;
         const int vih = ((r.vh >> (4 * i)) << 4) & 0x30303030;
-        const int vi = __vsubss4(vil | vih, 0x20202020);
+        const int vi = vsub4_nosat(vil | vih, 0x20202020);
         sumf += __int_as_float(e.y) * (DP4A(vi, e.x, 0) * sc);
     }
     return r.d * sumf;
