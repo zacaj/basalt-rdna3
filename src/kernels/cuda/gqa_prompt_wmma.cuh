@@ -184,8 +184,11 @@ __global__ void __launch_bounds__(kWpRows / 16 * 32, 1) prompt_wmma_kernel(const
             }
         }
         __syncthreads();   // every warp is done with K: its region now takes V transposed
+        // The byte stores are kWpVLd apart in the dim, 16 dims of which are a multiple of the LDS bank period: a wave's
+        // lanes take different keys (two a word), or all 32 would queue on one bank.
         for (int i = tid; i < kWpKeys * (HD / 16); i += Threads) {
-            const int key = i >> 4, c = i & 15;
+            const int a = i & 15, row = i >> 4, key = a * 4 + (row & 3), c = ((row >> 2) + a) & 15;
+            static_assert(kWpKeys == 64 && HD == 256);
             const bool ok = key < valid;
             int64_t cell = c0 + (ok ? key : 0);
             const KvInt8& c8 = kv_far(far_kv, cell) ? far_kv.q8 : q8;

@@ -85,7 +85,9 @@ __global__ void __launch_bounds__(128) decode_wmma_kernel(const float* q_all, in
         if (c0 >= hi_max) break;
         const int64_t cell0 = c0 % cap_cell0;
         for (int idx = tid; idx < CHUNK * HD / 8; idx += 128) {   // K and V as fp16 (int8: the codes, K unscaled)
-            const int cell = idx / (HD / 8), d8 = (idx - cell * (HD / 8)) * 8;
+            // a wave's lanes take different cells: vt's rows are a multiple of the LDS bank period apart in d, so lanes
+            // that differed in d would all queue on one bank
+            const int cell = idx % CHUNK, d8 = idx / CHUNK * 8;
             __half kh[8], vh[8];
 #pragma unroll
             for (int e = 0; e < 8; ++e) kh[e] = vh[e] = __float2half(0.0f);

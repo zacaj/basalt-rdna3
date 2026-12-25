@@ -550,9 +550,11 @@ __global__ void __launch_bounds__(256, 1)
         }
     };
     // the packed codes times their per-64 scale as FP16: K into kv[row][swizzled d], V transposed into kv[d][row]
+    // V's 16-bit stores are 2 VT bytes apart in d, a multiple of the LDS bank period: a wave's lanes take different keys
+    // (skewed in d, so their 8-byte code loads spread too), or all 32 would queue on one bank.
     auto expand = [&](bool key) {
         for (int i = t; i < N * 32; i += 256) {
-            const int row = i / 32, d = (i % 32) * 8;
+            const int row = key ? i / 32 : i % N, d = (key ? i % 32 : (i / N + i) % 32) * 8;
             const uint2 packed = *reinterpret_cast<const uint2*>(s.codes + row * 256 + d);
             const __half sc0 = __ushort_as_half(s.scales[row * 4 + d / 64]);
             const __half sc = (__hisinf(sc0) || __hisnan(sc0)) ? __ushort_as_half(0) : sc0;
