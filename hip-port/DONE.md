@@ -451,6 +451,25 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Decode
 
+- [x] [perf][decode][qwen4] Re-profile against Strata, and the K-quant weight unpack (2026-12-24, IQ3_XXS pack, 7900 XT).
+  Covers the items "other Strata deltas", "fewer/larger small_q80 launches", "Q6K decode" and "emulated m16n8 MMA helpers".
+  * Profiling trap: basalt runs two streams, so summed kernel durations overcount (512-row Q8_0 calls read 6.2 us summed,
+    3.3 us when nothing overlaps).  Split overlapped time between the kernels running (`~/tmp/llama-ab/basalt-q4dec/an.py`).
+  * Plain decode, ms a token, basalt / Strata (trace of 2026-12-16): busy 9.0 / 9.4, Q8_0 dense 1.47 / 1.41, hc8 1.51 /
+    1.54, experts 1.40 / 1.44, bf16 0.38 / 0.42, GDN 0.75 / 0.65, Q6_K 1.97 / 1.75.  The old deltas are gone; what is left
+    is under 5%.  Q6_K single-column runs at 630-670 GB/s (bandwidth bound), so nothing to port there.
+  * Fixed: Q6_K (and Q3_K) unpacked weights through the HIP shim's `__vsubss4`, a per-byte loop.  `vsub4_nosat`
+    (`dp4a.hpp`, three integer ops, exact where no byte can saturate) replaces it in every decode kernel that did
+    (`c0e978696`).  us a launch: LM head 2 / 3 / 4 columns 799 / 936 / 978 -> 692 / 734 / 885, qkv 4 columns 38.1 -> 34.6,
+    one column 27.3 -> 25.9.  Row logit hashes are bit-identical at spec 2 and 4.  Served, medians of 4-6, spec 4: code
+    186 -> 185, prose 120 -> 124, code-25k 163 -> 173 (accepted 0.75 -> 0.79, so part is draft luck); spec 0: 98 / 98 / 95
+    unchanged.  The same change in the MMQ prefill tile loads gained 1-4% on the kernel alone (bit-identical), under 1%
+    served: not applied.  A single 32-bit unaligned load in place of `load_int_b2`'s two 16-bit ones changed nothing
+    (the compiler already merges them).
+  * Not done, under 5%: Strata's one-wave-a-row Q6_K for drafted multi-column products (~3% drafted); `small_q80`
+    launches (at parity).  Emulated MMAs in qwen4 decode are only the drafter's `draft_attn_chunk` (0.7% of drafted
+    kernel time); fp16 KV attention (not a served default) still uses them.
+
 - [x] [dense][perf][qwen27] Drafters' Q8_0 products on a native gfx11 WMMA window GEMM (2026-12-24, `window_gemm_gfx11.cuh`).
   Profile of drafted code first: the emulated window GEMM (`wgemm_kernel<3,..>`) was 21% of GPU time, the drafters' attention
   (`decode_mma_kernel`) 0.6%, so the attention got no gfx11 form.  Microbench, us at T=8/16: qkv 263/382 -> 134/104, gate+up

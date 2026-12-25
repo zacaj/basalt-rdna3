@@ -34,9 +34,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
     "fp4 dense: smem: invalid argument".
   * not covered on HIP: nvfp4 / fp8 KV caches served, vision (mmproj), two slots, the NVFP4 pack the NAS runs,
     `experts.cu`'s tile kernels (fault; only all-NVFP4 / all-MXFP8 packs would use them).
-- [ ] [perf][decode][qwen4] other Strata deltas (ms/token): bf16 matvec +0.67 (basalt bf16_f32_mmvf_pair 16-24 us vs Strata's 4 us class), hc8 +0.5, Q8_0 dense +0.4 (packed layout), GDN +0.3.
-- [ ] [perf][decode][qwen4] next: fewer/larger small_q80 launches, look at what Strata's decode launches per token
-  (profile its engine under rocprofv3) for the kernel count to aim for.
 - [ ] [perf][prefill][dsv4] Prefill FFN time (13-50 s for the same 16384 chunk). Not SSD-bound: during 57-87 s prefills the NVMe was busy 10-11 s, ~62 GB, at
   5.5-6 GB/s while busy (the drive does 11.2 GB/s on expert-sized `O_DIRECT` reads), so a perfect reader saves ~5 s at most. The host thread
   spends 28 s of a fast prefill in `hipEventSynchronize`; what those events wait for (H2D copies or kernels) is not split out.
@@ -61,12 +58,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   61-63, 19 50. Raw AVX2 read on idle RAM: 1 thread 28, 8+ threads 75-79 GB/s (DDR5 running at 5800 MT/s, 93 theoretical). So the pool is at
   ~80% with the right worker count: at most ~20% left there. Better lever: fewer CPU experts (more VRAM for the tier; 1.1 GiB free after load).
   Not measured: spin vs compute inside the workers (no `perf` installed).
-- [ ] [perf][decode][qwen4] Q6K decode (`native_mmvq_multi_kernel<Q6KTraits,2,4,1>`, 30 us x 6283, ~12%): tried a SWAR `__vsubss4` in the shim (the shim's is a per-byte
-  loop; the SWAR form is identical on 262M random pairs on the GPU) - no decode speedup (90.7 vs 91.9 tok/s) and, unexplained, the row logits
-  changed slightly (not timing related: AMD_SERIALIZE_KERNEL=3 gives the old bits) - reverted.  So Q6K is not ALU bound; look at memory access
-  (`load_int_b2` = two 16-bit loads, 4 warps a row, 8192 one-row blocks) instead.  `#pragma unroll 4` on the block loop: no change either
-  (bit-identical, 89-92 tok/s noise) - reverted.  Q6K blocks are 210 B (2-byte aligned) so 16-byte vector loads need funnel-shifts from aligned words.
-- [ ] [perf][hip][decode][qwen4] other kernels still on the emulated m16n8 MMA helpers (`hip_wmma.cuh` mma_m16n8k*): QSA decode attention, gqa_mma, etc.
 - [ ] [perf][decode][dsv4][mtp] Drafter: prose accepts 0.45-0.58 (1.5-1.7 tokens a round) vs 0.71-0.84 on code. Sweep `spec` (commented out in the config) and any confidence gate.
 - [ ] [feat][mtp][qwen4] later: build the pack's MTP section from Strata's `mtp-Qwen4-35B-A3B-Q4_0.gguf` (blk.40, 4-bit experts) instead of basalt's Q2_0-from-BF16 and
   compare draft acceptance and decode speed.  Needs an importer to the `mtp.*` BF16 directory + manifest `tools/convert/mtp_fetch.py` writes
