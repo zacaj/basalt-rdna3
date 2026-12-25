@@ -18,11 +18,12 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
         if (f.d_type != GGML_TYPE_NVFP4) scales[2] = 1.f;
     }
     const auto* tg = ggml_get_type_traits((ggml_type) f.gu_type);
+    const auto* tu = ggml_get_type_traits((ggml_type) f.up_type);   // a mixed layer's up rows have their own type
     const auto* td = ggml_get_type_traits((ggml_type) f.d_type);
     std::vector<float> G((size_t) FF * H), U((size_t) FF * H), D((size_t) H * FF);
     for (int64_t r = 0; r < FF; ++r) {
         tg->to_float(blob.data() + r * f.gu_row, G.data() + r * H, H);
-        tg->to_float(blob.data() + f.up_off + r * f.gu_row, U.data() + r * H, H);
+        tu->to_float(blob.data() + f.up_off + r * f.up_row, U.data() + r * H, H);
     }
     for (int64_t r = 0; r < H; ++r) td->to_float(blob.data() + f.down_off + r * f.d_row, D.data() + r * FF, FF);
     std::mt19937 rng(11 + seed);
@@ -88,7 +89,8 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
         cpu::native_gu_rows(f, blob.data(), a, NT, ffp, 0, (int) FF);
         // either multi-token kernel: IQ4_XS has an AVX-2 one and no AVX-512 one, so the gate cannot be
         // iq512_supported alone - that would leave the format untested on every CPU.
-        if (cpu::iq512_supported(f.gu_type) || cpu::iq256_supported(f.gu_type)) {
+        // (the gate+up kernels below take one type: a mixed layer's rows are checked by native_gu_rows above)
+        if (f.up_type == f.gu_type && (cpu::iq512_supported(f.gu_type) || cpu::iq256_supported(f.gu_type))) {
             // ggml's own vec_dot, same Q8_K activations: the reference for both multi-token kernels
             // (float-order differences only)
             const auto* tc = ggml_get_type_traits_cpu((ggml_type) f.gu_type);
@@ -294,7 +296,7 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
     }
     // (c) the GPU: one group holding the NT entries
     {
-        const auto L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, H, FF, limit);
+        const auto L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, H, FF, limit, f.up_type);
         if (L.bytes != blob.size()) return 1;
         void *dblob, *dx, *dxq, *dscr;
         float* dout;
@@ -327,8 +329,8 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
         gpu_run(dout, NT);
         cudaStreamSynchronize(s);
         cudaMemcpy(got_g.data(), dout, got_g.size() * 4, cudaMemcpyDeviceToHost);
-        {   // the kernels that decode a weight part once for the NT entries, bitwise vs the per-entry ones (
-            // the formats without a decode-once split take the per-entry kernels either way)
+        if (f.up_type == f.gu_type) {   // the kernels that decode a weight part once for the NT entries, bitwise vs the per-entry ones (
+            // the formats without a decode-once split take the per-entry kernels either way; a mixed layer has only those)
             std::vector<float> old_g(got_g.size());
             const bool was = basalt::kernels::iq_old_kernels();
             basalt::kernels::iq_set_old_kernels(!was);
@@ -375,7 +377,7 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             double dq_err = 0.0;
             size_t differ = 0, h_differ = 0;
             const struct { const uint8_t* src; int type; const std::vector<float>* want; } mats[3] = {
-                {(const uint8_t*) dblob, f.gu_type, &G}, {(const uint8_t*) dblob + f.up_off, f.gu_type, &U},
+                {(const uint8_t*) dblob, f.gu_type, &G}, {(const uint8_t*) dblob + f.up_off, f.up_type, &U},
                 {(const uint8_t*) dblob + f.down_off, f.d_type, &D}};
             for (const auto& m : mats) {
                 basalt::kernels::iq_dequant_f32(m.type, m.src, FF * H, dq, s);
@@ -478,7 +480,7 @@ std::vector<uint8_t> synthetic_blob(const cpu::NativeFmt& f, int seed) {
         for (size_t o = 0; o + bs <= bytes; o += bs) std::memcpy(dst + o, &scale_bits, 2);   // the block's fp16 scale
     };
     fill(blob.data(), f.up_off, f.gu_type, FF, H, f.gu_row, (uint16_t) 0x2C00);
-    fill(blob.data() + f.up_off, f.down_off - f.up_off, f.gu_type, FF, H, f.gu_row, (uint16_t) 0x2A00);
+    fill(blob.data() + f.up_off, f.down_off - f.up_off, f.up_type, FF, H, f.up_row, (uint16_t) 0x2A00);
     fill(blob.data() + f.down_off, f.bytes - f.tail - f.down_off, f.d_type, H, f.n_ffk, f.d_row, (uint16_t) 0x2800);
     if (f.tail == cpu::kNvfp4Tail) {
         // Distinct non-unit scales catch a swapped offset or a scale applied to Q8_0.

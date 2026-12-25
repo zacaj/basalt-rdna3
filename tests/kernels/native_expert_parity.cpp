@@ -111,7 +111,14 @@ int main(int argc, char** argv) {
                 arg = arg.substr(0, at);
             }
             const size_t slash = arg.find('/');
-            const int gu = slash == std::string::npos ? -1 : type_of(arg.substr(0, slash));
+            // `GATE+UP/DOWN`: a mixed layer's up rows of their own type (UD-IQ1_S: iq2_s+iq2_xxs/iq2_s)
+            std::string gu_name = slash == std::string::npos ? "" : arg.substr(0, slash), up_name;
+            if (const size_t plus = gu_name.find('+'); plus != std::string::npos) {
+                up_name = gu_name.substr(plus + 1);
+                gu_name = gu_name.substr(0, plus);
+            }
+            const int gu = slash == std::string::npos ? -1 : type_of(gu_name);
+            const int up = up_name.empty() ? -1 : type_of(up_name);
             const int dn = slash == std::string::npos ? -1 : type_of(arg.substr(slash + 1));
             cpu::NativeFmt f;
             std::string err;
@@ -119,8 +126,8 @@ int main(int argc, char** argv) {
                 failures += check_nvfp4_cpu(f, synthetic_nvfp4_blob(f, i), i, "synthetic", gpu());
                 continue;
             }
-            if (gu < 0 || dn < 0 || hs <= 0 || fs <= 0 || !cpu::native_fmt(gu, dn, hs, fs, f, err, clamp) ||
-                !basalt::kernels::native_expert_supported(gu, dn, hs, fs)) {
+            if (gu < 0 || dn < 0 || hs <= 0 || fs <= 0 || !cpu::native_fmt(gu, dn, hs, fs, f, err, clamp, up) ||
+                !basalt::kernels::native_expert_supported(gu, dn, hs, fs, up)) {
                 std::printf("%s: %s\n", arg.c_str(), err.empty() ? "not a pair the GPU expert kernels take" : err.c_str());
                 ++failures;
                 continue;

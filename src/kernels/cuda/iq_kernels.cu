@@ -595,7 +595,8 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
             launch_pdl(native_gu_relu2_halfwarp_kernel<false>, ghw, dim3(256), 0, s, grp_ptr, grp_start, n_groups,
                        ent_tok, X, L, hq, (uint32_t*) nullptr);
     } else if (L.up_type != L.gu_type) {   // a mixed layer: the gu2 rows only
-        if (v1 || !g_gu2 || g_old_kernels || !gu2_usable(L)) {
+        const bool is_2048 = gu2_usable(L, 64);   // Qwen4-35B-A3B
+        if (v1 || !g_gu2 || g_old_kernels || !(is_2048 || gu2_usable(L))) {
             basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d rows need the default kernels",
                                L.gu_type, L.up_type);
             std::exit(1);
@@ -603,7 +604,9 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         const dim3 g2((unsigned) ((2 * L.n_ff + GU2_ROWS - 1) / GU2_ROWS), ggu.y);
         switch (L.gu_type * 100 + L.up_type) {
 #define GU_MIX_CASE(TG, TU) case TG * 100 + TU: \
-            native_gu2_kernel<TG, TU><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+            if (is_2048) native_gu2_kernel<TG, TU, 64><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); \
+            else native_gu2_kernel<TG, TU><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); \
+            break;
             GU_MIX(GU_MIX_CASE)
 #undef GU_MIX_CASE
             default: basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d", L.gu_type, L.up_type); std::exit(1);
