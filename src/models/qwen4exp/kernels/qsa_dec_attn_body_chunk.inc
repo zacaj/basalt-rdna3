@@ -62,8 +62,14 @@ template <int KV_MODE> struct ChunkSmem {
     static constexpr int Q4_ROW = (HD / QK4_0) * sizeof(block_q4_0);
     static constexpr int ROW = KV_MODE == 0 ? HD * 2 : (KV_MODE == 6) ? Q4_ROW : HD;
     static constexpr int NS = (KV_MODE == 6) ? 1 : NSC;
+#if defined(__HIP_PLATFORM_AMD__)
+    // fp16 K and V rows together are all 64 KiB of an AMD workgroup's shared memory: the values are read from the pool
+    static constexpr bool V_POOL = KV_MODE == 0;
+#else
+    static constexpr bool V_POOL = false;
+#endif
     alignas(16) unsigned char k[CHUNK][ROW];
-    alignas(16) unsigned char v[CHUNK][ROW];
+    alignas(16) unsigned char v[V_POOL ? 1 : CHUNK][ROW];
     alignas(16) uint16_t ks[CHUNK][NS];
     alignas(16) uint16_t vs[CHUNK][NS];
     float sp[G][CHUNK];        // scores
@@ -132,6 +138,10 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
     const QsaAttnPools pools = SEG ? a.tab.slots[a.tab.rows[qi].slot].pools() : a.p;
     constexpr int ROW = ChunkSmem<KV_MODE>::ROW;
     constexpr int PER = ROW / 16;
+    constexpr bool V_POOL = ChunkSmem<KV_MODE>::V_POOL;
+    const unsigned char* vb = KV_MODE == 0 ? (const unsigned char*) pools.v_pool
+                           : (KV_MODE == 6) ? (const unsigned char*) pools.v_q4
+                                            : (const unsigned char*) pools.v_q;
     const float* q = a.q + (size_t) qi * (size_t) (a.n_kv_heads * G) * HD;
     const int32_t* ids = a.ids + (size_t) qi * (size_t) a.cap;
     const int32_t* step = a.steps + (size_t) qi * kStepCount;
@@ -168,18 +178,15 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
         const unsigned char* kb = KV_MODE == 0 ? (const unsigned char*) pools.k_pool
                                : (KV_MODE == 6) ? (const unsigned char*) pools.k_q4
                                                                 : (const unsigned char*) pools.k_q;
-        const unsigned char* vb = KV_MODE == 0 ? (const unsigned char*) pools.v_pool
-                               : (KV_MODE == 6) ? (const unsigned char*) pools.v_q4
-                                                                : (const unsigned char*) pools.v_q;
         for (int i = t; i < CHUNK * PER; i += THREADS) {
             const int c = i / PER, j = i % PER;
             const long long r = sm.row[c];
             if (r < 0) {   // a masked or missing cell's values are zero, so the value loop needs no branch
-                *reinterpret_cast<uint4*>(&sm.v[c][j * 16]) = make_uint4(0, 0, 0, 0);
+                if constexpr (!V_POOL) *reinterpret_cast<uint4*>(&sm.v[c][j * 16]) = make_uint4(0, 0, 0, 0);
                 continue;
             }
             cp_async16(&sm.k[c][j * 16], kb + r * ROW + j * 16);
-            cp_async16(&sm.v[c][j * 16], vb + r * ROW + j * 16);
+            if constexpr (!V_POOL) cp_async16(&sm.v[c][j * 16], vb + r * ROW + j * 16);
         }
         if constexpr (KV_MODE == 1) {
             if (t < 2 * CHUNK) {
@@ -274,7 +281,12 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
 #pragma unroll 8
     for (int c = 0; c < CHUNK; ++c) {
         float v0, v1;
-        if constexpr (KV_MODE == 0) {
+        if constexpr (V_POOL) {
+            const long long r = sm.row[c];
+            const float2 f = r >= 0 ? __half22float2(*reinterpret_cast<const __half2*>(vb + r * ROW + t * 4))
+                                    : make_float2(0.0f, 0.0f);
+            v0 = f.x; v1 = f.y;
+        } else if constexpr (KV_MODE == 0) {
             const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&sm.v[c][t * 4]));
             v0 = f.x; v1 = f.y;
         } else if constexpr (KV_MODE == 6) {

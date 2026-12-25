@@ -309,6 +309,10 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
     } else if (!pools.k_pool || !pools.v_pool) {
         return decline("no KV pools");
     }
+#if defined(__HIP_PLATFORM_AMD__)
+    // the FP16 route is the two-warp kernel, whose warp-pair barriers are PTX only; it faults here
+    if (!fp4 && !q8) return decline("FP16 KV: the union kernel is not ported");
+#endif
     cudaStream_t st = (cudaStream_t) stream;
     UnionTile* tiles = reinterpret_cast<UnionTile*>(((uintptr_t) scratch + 255) & ~(uintptr_t) 255);
     const int groups = (int) ((n_q + UQ - 1) / UQ);
