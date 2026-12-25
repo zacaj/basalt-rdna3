@@ -34,9 +34,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
     "fp4 dense: smem: invalid argument".
   * not covered on HIP: nvfp4 / fp8 KV caches served, vision (mmproj), two slots, the NVFP4 pack the NAS runs,
     `experts.cu`'s tile kernels (fault; only all-NVFP4 / all-MXFP8 packs would use them).
-- [ ] [perf][prefill][dsv4] Prefill FFN time (13-50 s for the same 16384 chunk). Not SSD-bound: during 57-87 s prefills the NVMe was busy 10-11 s, ~62 GB, at
-  5.5-6 GB/s while busy (the drive does 11.2 GB/s on expert-sized `O_DIRECT` reads), so a perfect reader saves ~5 s at most. The host thread
-  spends 28 s of a fast prefill in `hipEventSynchronize`; what those events wait for (H2D copies or kernels) is not split out.
 - [ ] [feat][kv][glimmer][qwen4] kv-resident streaming for other models.  Feasibility (2026-12-23, code reading only):
       * Existing: qwen4exp (`kv_stream.cu`: GPU-side slot cache + clock-sweep resolve over pinned host pools, shares batch windows) and the dense
         engine (qwen35/27B: `KvFar` first-N cells on the card, rest in `cudaHostAlloc(Mapped)` memory read through a staged copy, `src/dense/session.cpp`).
@@ -68,8 +65,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [feat][glimmer] consider IQ4,EXL3,STQ quants instead of Q4 for less VRAM use / better speed
 - [ ] [feat][glimmer][fmt] Muse Glimmer 1.5 runs on HIP from the **Q4_K GGUF** only (`convert.py --gguf Muse-Glimmer-1.5-30B-INT4-Q4_K-meta-models.gguf --no-vision [--dspark dflash-...gguf] --out X.basalt`; plan, measurements and design notes in `hip-port/glimmer-q4k-plan.md`). NVFP4 and STQ packs stay unsupported (no FP4 matrix cores; STQ kernels are stubs). Done on the Q4_K route: logits vs llama.cpp (KLD 5.8e-4 / 6e-5), DFlash 2 drafter from `dspark/gguf`, WMMA Q4_K kernels (3+ columns; 2 columns are faster on dp4a), LDS-tiled prompt GEMM, 128-row prompt windows, native-WMMA flash attention for prompt windows. Now (7900 XT, int8 KV): prompt ~559 tok/s (llama.cpp 886), decode 32 plain / `--spec 12-16` 55-57 prose, 87-92 code (llama.cpp with the drafter 46 / 61). 2026-12-22: decode attention moved to the flash kernel, +14-36% plain (see `plan-glimmer-perf.md`). Prompt windows moved to MMQ: ~523 -> ~635 tok/s; the fp16 prompt GEMM item above is superseded while MMQ is on.  Unsupported on this route: see the item below.
   - [ ] [feat][glimmer] Unsupported on this route: vision, gpu-mode split, `--kv nvfp4` untested; a converter unit test for `arch/museglimmer.py`; prefill windows are capped at 128 rows (drafter ring / head scratch sizing).
-- [ ] [perf][decode][dsv4][exl3] evaluate if exl3 would be a 'free' win due to idle gpu time to absorb the higher decode costs
-- [ ] [perf][dsv4] Not looked at: per-function CPU profile; the run-to-run ffn swing.
 - [ ] [feat][fmt][qwen4] Never measured on this card (no Qwen4-35B-A3B GGUF in these quants here): IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M, Q2_K, Q3_K, Q4_0, Q5_0, Q5_1, IQ4_NL (basalt has `Fmt<>` for all of these; Strata's RDNA file covers Q4_K/Q5_K/Q6_K/IQ4_XS/IQ3_S/Q8_0). If one turns up: convert with `--sections-from <IQ3 -mtp pack> --compat-bf16`, run the served A/B, check the tail list (`DM_PAIRS`) covers its gate/up+down pair.
 - [ ] [correctness][hip][mistral5] decode windows are not bitwise invariant to their row count, so `--diag-batch-check` fails on HIP
       (every window: logits differ, median 0.7, max 4; a pick differs in 14 of 288) and `docs/architecture/batching.md`'s bitwise claim
@@ -103,7 +98,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [feat][perf][mxfp8][mistral5][glimmer] `mx8_dense` (TMA + block-scaled MXFP8 MMA dense product): stubs on HIP (`*_fits` false, callers fall back to `native_mxfp8_mmvq`).  Potential: fp16 WMMA over the
       MXFP8 blocks like `moe_mxfp8.cu` (e4m3 codes -> fp16 exactly, scale per 32 block).
 - [ ] [feat][perf][mxfp8][mistral5] `native_mxfp8_full32` (declines on HIP) and the integrated-GPU `mx_mmvq_cpasync*` kernels (`kCpAsyncOk` false): plain MMVQ runs.  Low value on a discrete card.
-- [ ] [feat][dsv4] `dspark_moe` / ds41 attention on HIP use the compat cp.async helpers; `ds41_attn_mqa_parity` `drafter f16/f32 T4` fused-Q8_1 mismatch on tiny-magnitude data is uninvestigated (KNOWN_FAILING_TESTS.md).
 - [ ] [feat][qwen4] `gdn_window` `rec_tree32`, `dec_gdnf` fused recurrences and the qsa cluster top-k (`query_active_clusters` -> `kUnsupported`): thread-block clusters, no RDNA3 form (no DSMEM); the unfused path runs.
 - [ ] [feat][mistral5] `--gpu-mode tensor` two-card TP2 (`plan_tp2`, `gdp_scan_tc`, `prefill_tp2_ops`, `tp_ops`, `tp_ar_wire`): refused with an error on HIP; every `asm` there is `BASALT_HIP_BODY_UNPORTED`.  Single-card box, so low.
 - [ ] [perf][decode][qwen4] native packs (thin, spliced, trellis) never have the GPU read missed experts over PCIe:
@@ -134,6 +128,12 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Deferred (parked on purpose)
 
+- [ ] [perf][decode][dsv4][exl3] **NEEDS USER (download)**: would EXL3 be a free win (decode cost absorbed by idle GPU time)?  There is no DeepSeek EXL3
+  source on this machine (2026-12-24: models folders and the download log; the only EXL3 4.17 there is Qwen4), so it cannot be tried.
+- [ ] [perf][dsv4] **NEEDS USER (`perf`)**: per-function CPU profile (are the CPU expert workers spinning or computing?).  `perf` is not installed and
+  this box cannot `dnf install`; a brew or container perf needs your go-ahead.
+- [ ] [perf][dsv4] `dspark_moe` / ds41 attention on HIP use the compat cp.async helpers (synchronous loads: they work).  Below the 5% bar as far as the
+  2026-12-21 profile shows (the drafter is a small share of a round); revisit only if a kernel trace puts them near the top.
 - [ ] [deferred][perf][kv][qwen4][nas] `--max-context` costs decode speed even with `--kv-resident` (found 2026-12-16, MTP pack, `--spec 3`, sampled, 3 seeds): code on the NAS 5060 Ti
   135 tok/s with no context flags, ~125 at max-context 300000, ~108-113 at 400000 (kv-resident 20480 or 32768 makes no difference in that range);
   prose is unaffected.  `--max-context 400000` alone (no kv-resident) is worse: NAS 80 code, 7900 XT 110 code (-23%), 95 prose (-13%).  On the 7900 XT

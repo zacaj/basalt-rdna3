@@ -675,6 +675,21 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## DeepSeek V4.1 Flash (deepseek41)
 
+- [x] [perf][prefill][dsv4] "Prefill FFN time (13-50 s for the same 16384 chunk)" and the ffn run-to-run swing (2026-12-24): **KFD queue eviction**, not
+  the NVMe, memory pressure or VRAM/GTT eviction.  The RAM expert tier (59 GiB, 40 `cudaHostRegister` spans) is userptr memory on amdgpu: not
+  pinned, so each page compaction moves stops every queue of the process until the range is mapped again.  Seen as
+  `/sys/class/kfd/kfd/proc/<pid>/stats_*/evicted_ms`: 60-110 s out of a 3-5 request run in bad states (1-10 s in quiet ones), with single copy or
+  kernel groups taking up to 7 s (normal max ~0.3 s); it moved with `pgmigrate_success`.  Fix (`pin_ram_spans`, HIP only): collapse the spans onto 2 MiB
+  pages before registering (compaction skips them); they were ~90% huge because the hint is budgeted during the fill.  Under a compaction
+  stressor (8 GiB with every other page freed + 4 GiB hugepage churn) code-25k prefill 320-345 -> 487-535 t/s, evicted 109 -> 67 s; unstressed
+  565-620 t/s with ~2 s evicted while serving.  Costs 12-16 s at load.  The rest of the stressed eviction is base pages outside the hinted part
+  of the tier (huge allocations fail under the stressor) and the small `hipHostMalloc` staging buffers.
+  Tried: no registration at all (1.3 s evicted, steady, but ~3 s more ffn per 16k chunk from staged pageable copies); a GTT-backed tier
+  (`HSA_SVM_FOR_PAGED_MEM=0 HSA_USERPTR_FOR_PAGED_MEM=0` + `cudaHostAlloc`): the load hung (presumably `O_DIRECT` cannot target a GTT mapping),
+  the VRAM tier fell to 4 experts a layer and GTT is capped at 62.6 GiB.  Same registration path: mistral5's tier.
+- [x] [correctness][dsv4] `ds41_attn_mqa_parity` `drafter f16/f32 T4` fused-Q8_1 mismatch (2026-12-24): not denormals, the divide.  The quantizer is
+  built with fast math, the fused writers are not; `q8_1_fm.cuh`'s HIP `fm_div` now emits the fast-math sequence.  Parity tests of the files that include it pass.
+
 - [x] **HIP page-wipe wait stalled long prompts after prefill** (`core/vmm.cpp`): 10 ms of slack was added per released 2 MiB page, so a
   10 GiB tier lend (5188 pages) queued 57.3 s and the reclaim slept out what prefill had not used. The margin is now added once. Measured on the
   cold 17.5k prompt, time after the last chunk: 24.6 s -> 0.6 s (other runs, where prefill itself outlasted the wait, showed none). The six VRAM
