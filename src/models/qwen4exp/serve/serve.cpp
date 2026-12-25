@@ -72,6 +72,42 @@ int Engine::init_slots() {
     drive.d.plan = ver.plan_sink();
     drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
     drive.d.fixed_costs = o.reproducible;
+    drive.d.res_mut = nullptr;
+    admit_mode = (int) basalt::core::exp_flag("pcie_admit", 0);
+    if (admit_mode != 0) {
+        const auto& lay = basalt::kernels::cpu::expert_layout();
+        int64_t per_expert = 0;   // layers whose experts differ in format: the graph has no PCIe reads for them
+        for (int64_t l = 0; l < g.n_layers; ++l) per_expert += lay.has_per_expert(l) ? 1 : 0;
+        // the experts evicted here must still be in RAM, and nothing else may read this table's slots meanwhile
+        std::string why;
+        const auto need = [&why](bool ok, const char* reason) {
+            if (!ok) why += (why.empty() ? "" : "; ") + std::string(reason);
+        };
+        need(basalt::core::exp_flag("dm_tail", 1) == 0, "it needs dm_tail=0 too (the device plan reads nothing over PCIe)");
+        need(per_expert < g.n_layers, "this pack's experts have their own formats (STQ, mixed EXL3), which are not read over PCIe");
+        need(!multi_gpu && !peer.valid(), "one GPU only");
+        need(o.batch <= 1, "one request at a time only (--max-running 1)");
+        need(!src.complement_ready(), "every expert must stay in RAM, and this run keeps only those outside VRAM "
+                                      "(--resident-experts, or a full pack run with an expert profile)");
+        need(drive.d.pcie_num > 0, "no share of the misses goes over PCIe (--pcie-frac)");
+        need(!drive.d.usage.empty() && !host_res.empty(),
+             all_experts_resident ? "every expert is in VRAM already" : "it needs the adaptive tier (--adapt-every, --adapt-swaps) and a profile");
+        if (why.empty()) {
+            drive.d.res_mut = host_res.data();
+            drive.d.res_protected = &loan_return_.state.protected_experts;
+            drive.d.res_busy = &admit_busy;
+            drive.d.admit_min = (float) basalt::core::exp_flag("pcie_admit_min", 1.0);
+            drive.d.admit_margin = (float) basalt::core::exp_flag("pcie_admit_margin", 0.5);
+            basalt::log::info("basalt serve", "--exp pcie_admit=%d: experts read over PCIe take VRAM slots%s", admit_mode,
+                              admit_mode == 2 ? "; the swap rounds are off" : ", beside the swap rounds");
+            if (per_expert > 0)
+                basalt::log::warn("basalt serve", "--exp pcie_admit: %lld of %lld layers have experts in their own formats, "
+                                  "which are not read over PCIe: it does nothing for those", (long long) per_expert,
+                                  (long long) g.n_layers);
+        } else {
+            basalt::log::warn("basalt serve", "--exp pcie_admit does nothing here: %s", why.c_str());
+        }
+    }
     // (the idle link; the windows measure what the copies reach beside the pool)
     drive.d.bus_gbps = main_link_gbps;   // the probe seeds it; the batch windows' own copies then set it (Engine::measure_link)
     return 0;

@@ -227,6 +227,8 @@ struct GpuPlanSink {
     /// counts[0] = VRAM groups, counts[1] = all entries, counts[2] = PCIe groups.
     unsigned long long* ptr2 = nullptr;
     int32_t* start2 = nullptr;
+    /// Per PCIe group: the VRAM slot the graph copies the staged blob into once it is computed, or 0 (--exp pcie_admit).
+    unsigned long long* dst2 = nullptr;
     int64_t staging_cap = 0;
     int64_t cap = 0;
     void (*publish)(void* ctx) = nullptr;

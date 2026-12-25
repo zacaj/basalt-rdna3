@@ -86,6 +86,49 @@ constexpr int64_t kMaxWindowEntries = kMaxWindowRows * 10;
 constexpr int kGroupMaxEntries = 8;
 }  // namespace
 
+namespace {
+
+struct Fetch { int64_t i0; int part; };   // a PCIe group: its expert's first entry, and which group of that expert's
+
+// The experts just planned over PCIe that are used enough take the slots of the layer's least used resident experts that
+// this window does not route, most used first.  An expert has to be admit_margin ahead of the one it replaces.
+void admit_fetched(ExpertDispatch& d, const int32_t* ids, int64_t n, const Fetch* fq, int fetches) {
+    const size_t lb = (size_t) d.layers * (size_t) d.n_expert;
+    const float* use = d.usage.data() + lb;
+    int32_t* res = d.res_mut + lb;
+    const auto in = [&](const std::vector<uint8_t>* v, int32_t e) { return v != nullptr && lb + (size_t) e < v->size() && (*v)[lb + (size_t) e] != 0; };
+    const auto held = [&](int32_t e) { return in(d.res_protected, e) || in(d.res_busy, e); };
+    int cq[64], nc = 0;
+    for (int q = 0; q < fetches; ++q) {
+        const int32_t e = ids[fq[q].i0];
+        if (fq[q].part == 0 && use[e] >= d.admit_min && !held(e)) cq[nc++] = q;
+    }
+    if (nc == 0) return;
+    std::stable_sort(cq, cq + nc, [&](int a, int b) { return use[ids[fq[a].i0]] > use[ids[fq[b].i0]]; });
+    int32_t vic[64];   // the nc least used victims, least first
+    int nv = 0;
+    for (int32_t e = 0; e < (int32_t) d.n_expert; ++e) {
+        if (res[e] < 0 || (nv == nc && use[e] >= use[vic[nv - 1]]) || held(e) || std::find(ids, ids + n, e) != ids + n) continue;
+        if (nv < nc) ++nv;
+        int j = nv - 1;
+        for (; j > 0 && use[e] < use[vic[j - 1]]; --j) vic[j] = vic[j - 1];
+        vic[j] = e;
+    }
+    for (int j = 0; j < nc && j < nv; ++j) {
+        const int32_t e = ids[fq[cq[j]].i0], v = vic[j];
+        if (use[e] < use[v] + d.admit_margin) break;
+        const int32_t slot = res[v];
+        d.plan->dst2[cq[j]] = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
+                                                                                      : (size_t) slot * (size_t) d.cache_blob));
+        res[v] = -1;
+        res[e] = slot;
+        d.res_dirty = true;
+        ++d.admitted;
+    }
+}
+
+}  // namespace
+
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out) {
     using namespace basalt::kernels::cpu;
@@ -160,7 +203,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         (void) nmiss;
         int groups = 0, entries = 0, fetches = 0;
         GpuPlanSink& P = *d.plan;
-        struct Fetch { int64_t i0; int part; };
         Fetch pcie_q[64];
         // ---- the bus's share (core::ExpertTier::bus_by_rows): the experts with the most rows go over the bus, the pool keeps the thin ones
         uint8_t to_bus[kMaxWindowEntries] = {};
@@ -182,8 +224,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
             const double bus_us = (double) expert_layout().blob_bytes(d.layers) / ((d.bus_gbps > 0 ? d.bus_gbps : 25.0) * 1e3);
             uint8_t sel[kMaxWindowEntries];
+            float mused[kMaxWindowEntries];   // admitting: the most used misses go, so that what arrives is worth keeping
+            const bool admit = d.res_mut != nullptr && P.dst2 != nullptr && !d.usage.empty() && !d.prompt;
+            for (int j = 0; admit && j < nm; ++j)
+                mused[j] = d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[distinct[mq[j]]]];
             ExpertTier::bus_by_rows(mrows, mcopy, nm, d.cpu_us_expert, bus_us, d.pcie_num >= 256, kGroupMaxEntries,
-                                    (int) std::min<int64_t>(P.staging_cap, 64), sel);
+                                    (int) std::min<int64_t>(P.staging_cap, 64), sel, admit ? mused : nullptr);
             for (int j = 0; j < nm; ++j) to_bus[mq[j]] = sel[j];
         }
         for (int q = 0; q < nd; ++q) {
@@ -246,6 +292,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 }
         }
         P.start2[fetches] = entries;
+        if (P.dst2 != nullptr)
+            for (int q = 0; q < fetches; ++q) P.dst2[q] = 0;   // computed from staging and dropped
+        if (d.res_mut != nullptr && P.dst2 != nullptr && !d.usage.empty() && !d.prompt && fetches > 0)
+            admit_fetched(d, ids, n, pcie_q, fetches);
         P.counts[0] = groups;
         P.counts[1] = entries;
         P.counts[2] = fetches;

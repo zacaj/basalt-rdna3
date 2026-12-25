@@ -144,6 +144,10 @@ bool Engine::adapt_peers(const std::vector<int32_t>& r0, std::string& perr) {
 }
 
 void Engine::apply_pending(bool wait, bool exchanges) {
+    if (drive.d.res_dirty) {   // --exp pcie_admit: the graph has made the copies; every reader of a device table follows
+        drive.d.res_dirty = false;
+        res_upload();
+    }
     if (peer.valid()) {
         if (!wait) peer.apply_pending(wait);
         else if (peer_landing) { peer.apply_pending(true); peer_landing = false; }
@@ -630,6 +634,7 @@ bool Engine::xq_advance(bool wait) {
 }
 
 bool Engine::xq_drain() {
+    apply_pending(true);   // the device tables follow any admission first
     while (xq_stage != 0)
         if (!xq_advance(true)) return false;
     xq_settle();

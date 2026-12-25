@@ -47,6 +47,8 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     const unsigned long long* p_ptr = (const unsigned long long*) (pl + ptr_off);
     const unsigned long long* p_ptr2 = p_ptr + capx;
     const int32_t* p_start2 = pl + ptr_off + 4 * capx;
+    const unsigned long long* p_dst2 = (const unsigned long long*) (pl + ((ptr_off + 4 * capx + (capx + 1) + 1) & ~1ll));
+    const bool admit = basalt::core::exp_flag("pcie_admit", 0) != 0;
     float* hit_out = v_.hit_out_;
     float* parts_out = v_.parts_;
     const auto& lay = basalt::kernels::cpu::expert_layout();
@@ -164,6 +166,8 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         // share is 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
         if (tty != 0) tiles(p_ptr2, p_start2, p_counts + 2, p_dst, p_tok, hit_out);
         else grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRowsHost, hit_out);
+        // after the groups that read staging: the admitted experts take their slots, for the windows after this one
+        if (admit) store_blobs(v_.staging_, p_counts + 2, p_dst2, (int64_t) lay.blob_bytes(l), (int) kStagingBlobs, cs);
         stamp(l, 22);
         if (v_.device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
             wait_flag_ge_or(v_.m_flag_, ring, v_.skip_, cs);

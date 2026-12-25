@@ -115,6 +115,14 @@ struct ExpertDispatch {
     /// the blob copies (PCIe groups) the host planner sent over the bus for each layer of the last window (the link's rate is measured from them)
     std::vector<int32_t> fetch_groups;
     int64_t pcie_experts = 0;      ///< distinct experts the GPU read over PCIe in verify windows
+    /// --exp pcie_admit (1: beside the swap rounds, 2: in their place): the residency table `host_res` points at, to write (null: off).  An expert read over PCIe then
+    /// takes the slot of a less used one of its layer: the graph copies it there, and the next window finds it resident.
+    int32_t* res_mut = nullptr;
+    const std::vector<uint8_t>* res_protected = nullptr;   ///< [layer * n_expert + e] entries admissions leave alone
+    const std::vector<uint8_t>* res_busy = nullptr;        ///< ... and the experts a swap under way moves in or out
+    float admit_min = 1.0f, admit_margin = 0.5f;           ///< the count to be admitted, and its lead over the one replaced
+    bool res_dirty = false;        ///< admissions since the device copies of the table were written
+    int64_t admitted = 0;
     /// routed (token, expert) entries the GPU computed from outside its cache in verify windows: read over PCIe
     /// (the PCIe share, kind 1) or on another GPU (kind 2).  In neither cache_hits nor cache_refused.
     int64_t offload_entries = 0;

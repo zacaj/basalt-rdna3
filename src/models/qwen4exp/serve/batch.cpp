@@ -120,6 +120,11 @@ bool Engine::round_begin(int running, std::string& e) {
                     }
                 }
                 acted = true;
+            } else if (drive.d.res_mut != nullptr && admit_mode == 2) {   // admissions move the experts; the counts still age
+                if (ba_win % o.adapt_every == 0) {
+                    for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) drive.d.usage[i];
+                    for (float& v : drive.d.usage) v *= fast_decay;
+                }
             } else if (ba_win % o.adapt_every == 0) {
                 const int64_t np0 = xq_noplace;
                 ok = xq_round();
@@ -128,6 +133,14 @@ bool Engine::round_begin(int running, std::string& e) {
                 ++ba_rounds;
                 acted = true;
             }
+        }
+        if (drive.d.res_mut != nullptr) {   // the next window's admissions leave a swap under way alone
+            admit_busy.assign(host_res.size(), 0);
+            if (xq_stage != 0)
+                for (const XSwap& x : xq) {
+                    admit_busy[(size_t) x.layer * g.n_expert + x.in] = 1;
+                    admit_busy[(size_t) x.lout * g.n_expert + x.out] = 1;
+                }
         }
         std::string perr;
         if (ok && acted && !ver.dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());
@@ -140,6 +153,9 @@ bool Engine::round_begin(int running, std::string& e) {
                          (long long) (ba_swaps - ba_swaps_l), (long long) (ba_rounds - ba_rounds_l),
                          (double) (h - ba_h_l) / (2000.0 * g.n_layers), (double) (m - ba_m_l) / (2000.0 * g.n_layers),
                          (long long) (ba_ahead - ba_ahead_l));
+            if (drive.d.res_mut != nullptr)
+                basalt::log::info("basalt batch adapt", "window %lld: %lld experts admitted from the PCIe share so far",
+                                  (long long) ba_win, (long long) drive.d.admitted);
             ba_swaps_l = ba_swaps; ba_rounds_l = ba_rounds; ba_h_l = h; ba_m_l = m; ba_ahead_l = ba_ahead;
         }
     } else if (multi_gpu && !drive.d.usage.empty() && o.adapt_every > 0) {

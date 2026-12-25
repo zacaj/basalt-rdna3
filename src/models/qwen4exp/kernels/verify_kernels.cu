@@ -38,6 +38,12 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
     check("fetch_blobs");
 }
 
+void store_blobs(const uint8_t* src, const int32_t* n, const unsigned long long* dst, int64_t blob_bytes, int cap, void* stream) {
+    if (cap <= 0) return;
+    store_blobs_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>((const uint4*) src, n, dst, (long long) (blob_bytes / 16));
+    check("store_blobs");
+}
+
 void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream) {
     rebase_ptrs_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(ptr, n, (unsigned long long) base, (long long) blob_bytes);
     check("rebase_ptrs");

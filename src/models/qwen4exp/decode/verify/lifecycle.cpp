@@ -226,7 +226,8 @@ void Verifier::size_window(int64_t n_vocab, const ModelGeometry& g, int64_t max_
     attn_scratch_floats_ = (int64_t) basalt::kernels::qsa_decode_attn_scratch_floats(cap_, s);
     // the GPU plan's words: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1)
     const int64_t cap = (int64_t) max_t * k;
-    plan_i32_ = ((4 + (cap + 1) + cap + cap + 1) & ~1ll) + 4 * cap + (cap + 1) + 1;
+    // ... | pad | dst2(cap u64)
+    plan_i32_ = (((4 + (cap + 1) + cap + cap + 1) & ~1ll) + 4 * cap + (cap + 1) + 1 & ~1ll) + 2 * cap;
 }
 
 uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int max_t) {
@@ -432,6 +433,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         sink_.ptr = (unsigned long long*) (h_plan_ + ptr_off);
         sink_.ptr2 = sink_.ptr + cap;
         sink_.start2 = h_plan_ + ptr_off + 4 * cap;
+        sink_.dst2 = (unsigned long long*) (h_plan_ + ((ptr_off + 4 * cap + (cap + 1) + 1) & ~1ll));
         sink_.cap = cap;
         sink_.publish = &Verifier::publish_plan;
         sink_.staged = &Verifier::raise_flag_b;

@@ -76,6 +76,16 @@ __global__ void fetch_blobs_kernel(const unsigned long long* __restrict__ src, c
     }
 }
 
+__global__ void store_blobs_kernel(const uint4* __restrict__ src, const int32_t* __restrict__ n,
+                                   const unsigned long long* __restrict__ dst, long long per) {
+    const long long total = (long long) *n * per;
+    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (long long) gridDim.x * blockDim.x) {
+        const long long k = i / per, off = i - k * per;
+        if (dst[k] != 0) ((uint4*) dst[k])[off] = src[i];
+    }
+}
+
 __global__ void rebase_ptrs_kernel(unsigned long long* ptr, const int32_t* n, unsigned long long base, long long bytes) {
     const int count = *n;
     for (int k = (int) threadIdx.x; k < count; k += (int) blockDim.x)

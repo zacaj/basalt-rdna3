@@ -324,6 +324,8 @@ private:
     bool peer_excl{};
     bool xq_across{};
     std::vector<XSwap> xq{};
+    int admit_mode = 0;                  ///< --exp pcie_admit
+    std::vector<uint8_t> admit_busy{};   ///< [layer * n_expert + e] the experts of the swaps under way
     int xq_stage{};
     bool xq_saturated{};
     // since the start: the swaps the rounds queued, and those a round left for a later one (no free RAM place)

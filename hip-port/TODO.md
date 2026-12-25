@@ -163,6 +163,13 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   (7-12% over PCIe; 32k context).  Still to do: teach the device plan the PCIe share, or pick the host
   plan by itself where it is faster.  Not measured on HIP or on a fast CPU.  STQ's per-expert layout is excluded from
   the PCIe share as well (`has_per_expert`).
+- [ ] [perf][decode][qwen4] `--exp pcie_admit=1` (with `dm_tail=0`): an expert read over PCIe takes a less used one's VRAM
+  slot, beside the swap rounds (`=2`: in their place).  Gyro (TQ2_T) Flash-Next thin pack, 4 server starts each, 8 x 500
+  tokens, MTP, RTX 5060 Ti + 8-core Zen+, CUDA, 2026-12-24: 42.0 -> 49.8 t/s, CPU share of routed experts 11.8 -> 10.4%.
+  `=2` gained only 3%; `pcie_admit_margin` 0 is like the default 0.5, 4 and up lose the gain, `adapt-decay` 0.97 loses it.
+  Long prompts answer correctly; their decode rate was not measured properly.  Still to do before it can be a default:
+  greedy and quality checks (the GPU and CPU round differently, so placement changes a row's bits), an IQ pack, a fast
+  CPU, more than one slot or card, and a HIP build.
 - [ ] [perf][decode][exl3][qwen4] the STQ packs with a rate per expert (2.0 and 3.0 bpw, spliced `-same-*` packs) miss
   far more than their slot count implies: with the same experts asked into VRAM (shipped profile) the hit rate is 77-78%
   against 89% at 5,900 and 32-38% against 55-57% at 1,024, and decode falls to about half on the short code and edit
