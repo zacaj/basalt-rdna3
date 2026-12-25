@@ -10,6 +10,12 @@ e.g. `llm sh 15 -- ctest -R <name> --timeout 300` from `build-hip/`.
 `inkling2_*` GPU tests (inkling2 section at the end).  `dec_moe_parity_kq` hit the 300 s timeout once in the full run and
 passed alone in 10 s.
 
+After the drafter and Glimmer work the same day (427 run, the two `museglimmer_vision_*` GPU tests left out): 18
+failed, all on that list but `convert_tests` (it expected `Q5_K` to be refused; fixed, passes).  The two left out
+pass when run alone against a pack with a vision tower.
+`inkling2_dflash2_parity` passes now (FP4 head test skipped on HIP).  The pytest suites did not run: `.venv` has no
+`pytest` (`uv sync --group test`).
+
 ## After the 2026-12-23 upstream integration (501 upstream commits replayed under the fork)
 
 Full `ctest -j1` run: 398 ran, 21 failed before the fixes below.  Fixed in the integration: `mistral5_kernels_parity` + the `idx_scores` parts of `mistral5_sdsa_parity`

@@ -14,8 +14,8 @@ Speeds in tok/s, measured 2026-12-25 (265K CPU): 600 generated tokens on the `co
 | Qwen4-35B-A3B | `qwen4exp` | IQ3_XXS, IQ4_XS, EXL3, Gyro-M/L, Q5_K_M + MTP | DFlash2 runs but is mostly slower than MTP | 190 | 3900 | 150 | 3400 |
 | DeepSeek V4.1 Flash | `deepseek41` | 128G packs | | 38 | 640 | | |
 | Mistral 5 Nano | `mistral5` | APEX-I-Mini (K-quant trunk, IQ3 experts) + MTP | no KV streaming (same as upstream); 2 slots work | 120 | 1900 | | |
-| Muse Glimmer 1.5 (30B dense) | `museglimmer` | meta's INT4-Q4_K GGUF + DFlash 2 | slow prefill, limited quant support, no vision; drafted replies differ from undrafted | 80 | 570 | 65 | 550 |
-| Inkling 2 Mini | `inkling2` | unsloth UD-IQ3_XXS GGUF + DSpark drafter | DFlash2, vision, two slots and NVFP4 / FP8 K/V untested | 105 | 2100 | 105 (SQ-15) | 2100 |
+| Muse Glimmer 1.5 (30B dense) | `museglimmer` | meta's INT4-Q4_K GGUF + DFlash 2 | slow prefill; vision by graft; IQ3_XXS is 2.4 GiB smaller but slower; drafted replies differ from undrafted | 80 | 570 | 65 | 550 |
+| Inkling 2 Mini | `inkling2` | unsloth UD-IQ3_XXS GGUF + DSpark drafter | DFlash2 also runs (slightly faster); vision, two slots and NVFP4 / FP8 K/V untested | 105 | 2100 | 105 (SQ-15) | 2100 |
 | Qwen3.8-27B (dense) | `qwen35` | unsloth IQ4_XS GGUF + DFlash2 (`llm basalt qwen38-27b`) | 33 without drafting (llama.cpp 35); no MTP; 2 slots work | 72 | 740 | | |
 
 Other architectures (`hy4flash`, `ernie55`, `gemma4`, `glm5next`) are untested.
@@ -84,6 +84,24 @@ bin/basalt serve --model Qwen3.8-27B.basalt --kv int8 --max-context 40000 --port
 ```
 
 It runs with `--kv int8` (`fp16` and `k8v5` work too), drafting with the pack's DFlash2 drafter when it has one (33 tok/s without, 72 with, on the `code` prompt); `--max-running 2` works. With `--thin` added to the converter command the pack reads the GGUF in place (2.4 GiB instead of 15 GiB, same output; [thin packs](docs/model-file.md#thin-packs-read-the-gguf-in-place)).
+
+Muse Glimmer is converted from meta's INT4-Q4_K GGUF, or from a smaller GGUF such as unsloth's UD-IQ3_XXS, with meta's DFlash 2 drafter GGUF. Vision is added to a finished pack from the INT4 mmproj GGUF (`--config` is the release's `config.json` and `processor_config.json`), and `--vision dynamic` turns it on:
+
+```bash
+python3 tools/convert/convert.py --gguf Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+    --dspark dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --no-vision --out Glimmer.basalt
+python3 tools/convert/museglimmer_vision_graft.py --mmproj mmproj-Muse-Glimmer-1.5-30B-INT4.gguf \
+    --config Muse-Glimmer-1.5-30B-config --into Glimmer.basalt --undo-dir glimmer-vision-undo
+```
+
+IQ3_XXS takes 2.4 GiB less VRAM than Q4_K (13.0 against 15.4 GiB at 32k context) and matches llama.cpp as closely, but drafts at about two thirds of the speed (50 against 79 tok/s on `code`, 38 against 57 on prose): its drafted windows multiply eight columns a kernel call, where Q4_K has one kernel for the window. Without drafting it is slightly faster (35 against 32 tok/s); prompts read at the same speed.
+
+Inkling 2 Mini can use incoai's DFlash2 drafter in place of the DSpark drafter. It measured slightly faster (116 against 114 tok/s on `code`, 88 against 85 on prose):
+
+```bash
+python3 tools/convert/dspark_graft.py --dflash2 Inkling-2-Mini-DFlash2 --config config.json \
+    --into Inkling.basalt --undo-dir inkling-dflash2-undo --replace   # --config: the model's config.json
+```
 
 Agention's Gyro GGUFs of Qwen4-35B-A3B (trellis-quantized experts, TQ2_T to TQP7, folded by a block Hadamard transform that the engine undoes) run from thin packs. Their `-noPLE` files leave out the per-layer embedding table, so `--ple-gguf` takes it from another GGUF of the model; the MTP drafter comes from an existing Qwen4 MTP pack:
 

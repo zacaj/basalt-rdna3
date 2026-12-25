@@ -879,3 +879,32 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
   museglimmer / pdl_order and `qsa_scores_parity` (known), 6 inkling2 GPU parity tests (the inkling2 entry in
   KNOWN_FAILING_TESTS.md).  A `./build.sh` into an empty build folder succeeds.
 
+## Drafters and Glimmer (2026-12-25)
+
+- [x] [feat][inkling2] DSpark drafter from the checkpoint's `mtp.safetensors` (BF16) instead of the Q8_0 GGUF: **not
+  better**, the pack is unchanged.  A/B/B/A on copies of the pack, tok/s (drafts accepted), old | BF16: code 114.0 (.689)
+  | 108.7 (.653); code-25k 82.9 (.678) | 78.3 (.648); prose 85.3 (.498) | 85.3 (.494).  Logs:
+  `~/tmp/llama-ab/drafters-1225/`.
+- [x] [feat][inkling2] incoai's DFlash2 drafter runs on HIP.  Its FP4 path (`fp4_dense`, block and head planes) is off
+  on AMD: all blocks and the head screen use the Q8 window GEMM.  `dspark_graft.py --dflash2 DIR --config F --replace`
+  puts it in a pack.  tok/s (accepted), DFlash2 against the current DSpark: code 116.4 (.733) / 114.0, prose 87.9 (.565)
+  / 85.3, code-25k 84.6 (.692) / 82.9.  `inkling2_dflash2_parity` passes, the FP4 head test skipped on HIP.  Served
+  greedy tokens and logprobs are identical drafted, with `spec 0`, and drafted again (four prompts; drafting 97-141
+  tok/s against 72-77).
+- [x] [feat][glimmer] a smaller Glimmer quant: the GGUF route takes IQ3_XXS / IQ3_S / IQ2 / Q5_K (and others with an
+  mmvq and an MMQ kernel) in the projections; embeddings and head stay Q4_K.  unsloth UD-IQ3_XXS: 13.0 GiB on the card
+  against 15.4 for Q4_K.  Teacher-forced against llama.cpp on the same GGUF: top-1 154 of 156, mean KLD 7e-4 / 1.5e-4
+  (Q4_K: 155 of 156, 5e-4 / 6e-5); raw greedy code reply identical for 714 characters.  Served tok/s, medians of 6,
+  Q4_K | IQ3_XXS: code 79 | 50, prose 57 | 38, code-25k 68 | 44; without drafting 32 | 35; 25k prompt 590 | 573.
+  Q4_K is unchanged: same greedy tokens and logprobs as a4e264be1 with drafting on and off, same speed
+  (A/B/.../B/A).  unsloth's GGUF declares 4-D shapes: the converter drops the trailing 1s.
+- [x] [feat][glimmer] vision on the GGUF route.  `tools/convert/museglimmer_vision_graft.py` adds the INT4 mmproj GGUF's
+  tower to a pack (MXFP8 attention and FFN down, BF16 FFN up); `--vision dynamic`.  Served on the 7900 XT: a test image
+  (three shapes and a text) gets the same prompt token counts (908, 903) and the same answers as llama.cpp with that
+  mmproj; 736 image tokens encode in 6.3 s the first time.  `museglimmer_vision_pack` (with
+  `BASALT_MUSEGLIMMER_PACK` set to the grafted pack) and `museglimmer_vision_kernels` pass.
+- [x] [perf][dsv4] DeepSeek's `code` speed (38 tok/s against 43-44 on 2026-12-22): **not a code regression**.  Same-day
+  new / old (40177097a) / old / new, same pack and config, medians: code 38.1 | 37.5, prose 34.3 | 34.3, code-25k
+  37.5 | 35.3, accepted .75 both.  The 12-22 build no longer reaches 43 either; what changed on the machine is not known.
+  Logs: `~/tmp/llama-ab/ds41-rerun-1225/`.
+
