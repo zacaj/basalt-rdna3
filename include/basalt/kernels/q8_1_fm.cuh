@@ -23,7 +23,12 @@ struct Q81Fm {
 __device__ __forceinline__ float fm_max(float a, float b) { return fmaxf(a, b); }
 __device__ __forceinline__ float fm_abs(float a) { return fabsf(a); }
 __device__ __forceinline__ float fm_add(float a, float b) { return a + b; }
-__device__ __forceinline__ float fm_div(float a, float b) { return a / b; }
+// what `a / b` lowers to in a fast-math TU (-fno-hip-fp32-correctly-rounded-divide-sqrt); a plain `/` here would be
+// correctly rounded in a TU built without it, and differ from native_quantize_q8_1 by a code on rounding boundaries
+__device__ __forceinline__ float fm_div(float a, float b) {
+    const float s = fabsf(b) > 0x1p96f ? 0x1p-32f : 1.0f;
+    return s * (a * __builtin_amdgcn_rcpf(b * s));
+}
 #else
 __device__ __forceinline__ float fm_max(float a, float b) { float y; y = ::basalt::kernels::max_ieee(a, b); return y; }
 __device__ __forceinline__ float fm_abs(float a) { float y; asm("abs.ftz.f32 %0, %1;" : "=f"(y) : "f"(a)); return y; }

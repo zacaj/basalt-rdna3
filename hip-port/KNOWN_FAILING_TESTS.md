@@ -17,7 +17,6 @@ Full `ctest -j1` run: 398 ran, 21 failed before the fixes below.  Fixed in the i
 | `museglimmer_split_test` | `stq_decode_scratch_bytes scales with batch window rows` (old failure, unchanged) |
 | `museglimmer_{vision_pack,forward,draft,batch_draft,kv_state,attn_w4a4}` | "no Muse Glimmer pack": skipped without a pack (reported Failed) |
 | `museglimmer_stq_{dense,prompt}_parity` | abort: STQ kernels are stubs on HIP |
-| `ds41_attn_mqa_parity` | `drafter f16/f32 T4`: fused Q8_1 output != `native_quantize_q8_1` (tiny-magnitude data, max_abs 2e-7; the q8_1_fm / amax path, likely denormal handling) |
 | `native_expert_parity --lead-peer` | 4 failures: needs two like cards (the box has the 7900 XT + an iGPU) |
 | `pdl_order_museglimmer` | needs `cuobjdump` (no HIP form) |
 | `qsa_scores_parity`, `dec_moe_parity_kq` (timeout) | as listed before the integration (`mmvq_multi_parity` passes since 2026-12-24) |
