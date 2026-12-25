@@ -43,8 +43,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
         the pool's on-demand backing (`kv_back`/`kv_trim`) and the split-GPU mode both assume resident cells and would need to learn the far range.
       * Value is low: int8 KV is ~0.95 GiB at 128K (docs/models/museglimmer.md), ~7.6 GiB at 1M, and `--gpu-mode split` already covers 1M.  Worth doing
         only if long context on one 12 GB card matters.  Mistral5 is the separate question (line below), on hold.
-- [ ] [correctness][exl3][qwen4] EXL3 4.17: run a KLD comparison against IQ4_XS.  (The speed half is done: profiled and
-  tuned 2026-12-24, level with IQ4_XS, see DONE, trellis packs.)
 - [ ] [feat][fmt][qwen4] Never measured on this card (no Qwen4-35B-A3B GGUF in these quants here): IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M, Q2_K, Q3_K, Q4_0, Q5_0, Q5_1, IQ4_NL (basalt has `Fmt<>` for all of these; Strata's RDNA file covers Q4_K/Q5_K/Q6_K/IQ4_XS/IQ3_S/Q8_0). If one turns up: convert with `--sections-from <IQ3 -mtp pack> --compat-bf16`, run the served A/B, check the tail list (`DM_PAIRS`) covers its gate/up+down pair.
 - [ ] [perf][prefill] `mul_mat_q` (src/prefill/mmq), what is left after 2026-12-24 (see DONE).  Dense 5120x2816x4096 is ~50 TOPS
   against ~92 raw int8 WMMA and ~78 with a scale epilogue; weight-tile loads are ~0.4-0.5 ms of ~2.5.  The inner loop is 12

@@ -451,6 +451,25 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Decode
 
+- [x] [correctness][exl3][qwen4] KLD of EXL3 4.17 against IQ4_XS (2026-12-24).  Reference: Q8_0 experts grafted onto the
+  IQ3 base's dense (BF16 dense does not load); 15996 rows of doc / C++ / Python / notes text, reference ppl 6.216.
+  Forced-score KLD to the reference (nats), lower is better:
+
+  | pack | mean | median | p99 | top-1 agree | ppl |
+  |---|---|---|---|---|---|
+  | UD-IQ4_XS-mtp (shipping) | 0.0348 | 0.0158 | 0.286 | 0.916 | 6.397 |
+  | EXL3-4.17-mtp (shipping) | 0.0327 | 0.0156 | 0.271 | 0.915 | 6.372 |
+  | same-base IQ3_XXS | 0.0355 | 0.0176 | 0.269 | 0.910 | 6.268 |
+  | same-base IQ4_XS | 0.0172 | 0.0083 | 0.134 | 0.939 | 6.227 |
+  | same-base EXL3 | 0.0158 | 0.0074 | 0.126 | 0.940 | 6.227 |
+  | same-base STQ | 0.0147 | 0.0068 | 0.122 | 0.945 | 6.222 |
+  | same-base Gyro-M | 0.0898 | 0.0447 | 0.711 | 0.863 | 6.448 |
+  | same-base Gyro-L | 0.0269 | 0.0131 | 0.216 | 0.924 | 6.213 |
+
+  The `same-*` packs share the reference's dense, so they compare experts alone: EXL3 4.17 is a little closer than
+  IQ4_XS (and STQ a little closer still).  The shipping packs' rows include their own dense weights.  The test stream
+  `data/bench/prefill.ids` is not Qwen text (p99 7-10 nats) and was left out.
+
 - [x] [perf][decode][qwen4] sm_80 mma "wide" GEMV kernels for multi-row windows (2026-12-24): closed, not ported.  Both
   drafted-decode profiles say the multi-column dp4a fallbacks are no visible gap: the spec-3 window profile below
   (Q8_0 dense 1.34x and experts 1.56x for 3 columns; Strata's multi-column Q6_K is no faster) and the Strata comparison
