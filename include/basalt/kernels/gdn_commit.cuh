@@ -68,6 +68,11 @@ __device__ __forceinline__ void commit_pre_load(const GdnCommitLayers& a, int pe
 // The step-commit math (gdn_step_commit_block) on registers loaded earlier, every token's inputs up front.
 template <int MAXT>
 __device__ __forceinline__ void commit_pre_run(const GdnCommitLayers& a, int per_layer, int n, int i, CommitPre<MAXT>& p) {
+#if defined(BASALT_HIP)
+    // The recurrence's (gdn_window.cu) bits, or a session's state depends on how its rows were grouped into windows.  Here
+    // and not per file: qwen4exp's lazy, finisher and verify kernels build this same step.
+#pragma clang fp contract(off)
+#endif
     __shared__ float sk[MAXT][S];
     __shared__ float red[2][RG][32];
     const int l = i / per_layer, j = i - l * per_layer;

@@ -185,6 +185,9 @@ __device__ __forceinline__ void gdn_step_commit_block(float* __restrict__ state,
                                                       int C, const float* __restrict__ gate,
                                                       const float* __restrict__ beta, int h_k, int h_v,
                                                       const int32_t* __restrict__ n_keep, int head, int cblk) {
+#if defined(BASALT_HIP)
+#pragma clang fp contract(off)   // as in gdn_step_norm_body
+#endif
     const int n = *n_keep;
     if (n <= 0) return;
     __shared__ float sk[S];
@@ -573,6 +576,10 @@ __device__ __forceinline__ void gdn_step_norm_body(float* __restrict__ state, co
                                                    const float* __restrict__ z, const float* __restrict__ gamma,
                                                    float eps, float* __restrict__ y, int h_k, int h_v, int n,
                                                    bool write, int t_out_begin) {
+#if defined(BASALT_HIP)
+    // the bits of the commit (gdn_commit.cu) and window (gdn_window.cu) recurrences, which do not contract either
+#pragma clang fp contract(off)
+#endif
     __shared__ float sk[S], sq[S];
     __shared__ float red[RG][S];
     __shared__ float wsum[S * RG / 32];
