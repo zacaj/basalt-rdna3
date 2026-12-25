@@ -70,7 +70,7 @@ template <int MAXT>
 __device__ __forceinline__ void commit_pre_run(const GdnCommitLayers& a, int per_layer, int n, int i, CommitPre<MAXT>& p) {
 #if defined(BASALT_HIP)
     // The recurrence's (gdn_window.cu) bits, or a session's state depends on how its rows were grouped into windows.  Here
-    // and not per file: qwen4exp's lazy, finisher and verify kernels build this same step.
+    // and not per file: the lazy, finisher and verify kernels of other models build this same step.
 #pragma clang fp contract(off)
 #endif
     __shared__ float sk[MAXT][S];
