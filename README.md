@@ -2,19 +2,21 @@
 
 A fork of [Basalt](https://github.com/jesdga95/basalt), a local inference engine for large language models, ported to AMD RDNA3 cards (Radeon RX 7900 XT, gfx1100) on Linux through HIP/ROCm. Upstream targets NVIDIA Blackwell. This fork adds the HIP backend and the per-model kernels it needs. Everything here is tested on one 7900 XT.
 
-Speed against Strata (the other local engine on this card) is mixed: see [Performance](#performance).
+Speed against Strata (the other local engine on this card) is in the table below and [Performance](#performance).
 
 ## Status on the 7900 XT
 
-| Model | Architecture  | Tested On | Issues | tg/s @600 | pe/s @ 25k | Strata tg | pe |
+Speeds in tok/s, measured 2026-12-25 (265K CPU): 600 generated tokens on the `code` prompt with each model's usual drafter, and the cold read of a 25k-token prompt. Drafted speed depends on the prompt; `prose` runs 15-35% slower.
+
+| Model | Architecture | Tested on | Issues | code | 25k read | Strata code | Strata read |
 |---|---|---|---|---|---|---|---|
-| Qwen3.8 Flash-Next | `qwen4exp` | IQ3_XXS + MTP | | 105 | 2400 | 105 | 2000 | 
-| Qwen4-35B-A3B | `qwen4exp` | IQ3_XXS, IQ4_XS, EXL3, Gyro-M/L and Q5_K_M + MTP.  | DFlash2 runs but is mostly slower than MTP | 180 | 4000 | 140 | 3300 |
-| DeepSeek V4.1 Flash | `deepseek41` | IQ1 128G pack | | 48 | 700+ | | |
+| Qwen3.8 Flash-Next | `qwen4exp` | IQ3_XXS + MTP | replies can differ with draft width (experts run on the CPU) | 100 | 2300 | 100 | 2400 |
+| Qwen4-35B-A3B | `qwen4exp` | IQ3_XXS, IQ4_XS, EXL3, Gyro-M/L, Q5_K_M + MTP | DFlash2 runs but is mostly slower than MTP | 190 | 3900 | 150 | 3400 |
+| DeepSeek V4.1 Flash | `deepseek41` | 128G packs | | 38 | 640 | | |
 | Mistral 5 Nano | `mistral5` | APEX-I-Mini (K-quant trunk, IQ3 experts) + MTP | no KV streaming (same as upstream); 2 slots work | 120 | 1900 | | |
-| Muse Glimmer 1.5 (30B dense) | `museglimmer` |  meta's INT4-Q4_K GGUF + DFlash 2 | slow prefill, limited quant support | 65 | 600 | | |
-| Inkling 2 Mini | `inkling2` | unsloth UD-IQ3_XXS GGUF + DSpark drafter | DFlash2, vision, two slots and NVFP4 / FP8 K/V untested | 100 | 2100 | | |
-| Qwen3.8-27B (dense) | `qwen35` | unsloth IQ4_XS GGUF + DFlash2 (`llm basalt qwen38-27b`) | 33 tg without drafting (llama.cpp 35); no MTP; 2 slots work; greedy replies differ late between drafted and plain | 65 | 660 | | |
+| Muse Glimmer 1.5 (30B dense) | `museglimmer` | meta's INT4-Q4_K GGUF + DFlash 2 | slow prefill, limited quant support, no vision; drafted replies differ from undrafted | 80 | 570 | 65 | 550 |
+| Inkling 2 Mini | `inkling2` | unsloth UD-IQ3_XXS GGUF + DSpark drafter | DFlash2, vision, two slots and NVFP4 / FP8 K/V untested | 105 | 2100 | 105 (SQ-15) | 2100 |
+| Qwen3.8-27B (dense) | `qwen35` | unsloth IQ4_XS GGUF + DFlash2 (`llm basalt qwen38-27b`) | 33 without drafting (llama.cpp 35); no MTP; 2 slots work | 72 | 740 | | |
 
 Other architectures (`hy4flash`, `ernie55`, `gemma4`, `glm5next`) are untested.
 
@@ -22,7 +24,8 @@ Open bugs and missing pieces are tracked at the top of [hip-port/TODO.md](hip-po
 
 ## Limitations
 
-- only `kv=int8` tested, `fp8` known to fail on some models
+- `int8` is the K/V format used and tested; see [Running](#running) for the others
+- Greedy replies are not always the same with drafting on: Muse Glimmer's differ (its fast kernel sums in another order), and where experts run on the CPU (Flash-Next, or any pack that does not fit in VRAM) they can change with the draft width or batching, because the CPU and GPU round differently
 - NVFP4 packs are not supported on RDNA3, and the NVFP4 window GEMM is not ported.  Don't see much point to this
 - MXFP4/8 support is limited/slow
 - One card tested (7900 XT, gfx1100). The two-GPU peer, split and tensor code compiles but has not run.
@@ -80,7 +83,7 @@ python3 tools/convert/convert.py --gguf Qwen3.8-27B-UD-IQ4_XS.gguf --compat-bf16
 bin/basalt serve --model Qwen3.8-27B.basalt --kv int8 --max-context 40000 --port 3008   # what fits on 20 GB with the drafter
 ```
 
-It runs with `--kv int8` (`fp16` and `k8v5` work too), drafting with the pack's DFlash2 drafter when it has one (33 tok/s without, 65 with, on the `code` prompt); `--max-running 2` works. With `--thin` added to the converter command the pack reads the GGUF in place (2.4 GiB instead of 15 GiB, same output; [thin packs](docs/model-file.md#thin-packs-read-the-gguf-in-place)).
+It runs with `--kv int8` (`fp16` and `k8v5` work too), drafting with the pack's DFlash2 drafter when it has one (33 tok/s without, 72 with, on the `code` prompt); `--max-running 2` works. With `--thin` added to the converter command the pack reads the GGUF in place (2.4 GiB instead of 15 GiB, same output; [thin packs](docs/model-file.md#thin-packs-read-the-gguf-in-place)).
 
 Agention's Gyro GGUFs of Qwen4-35B-A3B (trellis-quantized experts, TQ2_T to TQP7, folded by a block Hadamard transform that the engine undoes) run from thin packs. Their `-noPLE` files leave out the per-layer embedding table, so `--ple-gguf` takes it from another GGUF of the model; the MTP drafter comes from an existing Qwen4 MTP pack:
 
@@ -111,9 +114,19 @@ bin/basalt serve --config configs/basalt-glimmer-q4k.json  # serve on the config
 
 The server speaks OpenAI- and Anthropic-compatible APIs ([docs/api.md](docs/api.md)). Point the config's `model` at your own pack. Configuration keys are in [docs/configuration/](docs/configuration/).
 
-Settings verified on this card: `kv: int8`, and `spec` for the MTP drafter and for Glimmer's DFlash 2 drafter (`spec: 0` turns drafting off). The DFlash 2 drafter aborts under `--serve` with other models, see Limitations. `kv: fp8` and `nvfp4` are not verified on most models.
+Settings verified on this card: `kv: int8`, and `spec` for the MTP drafter and for Glimmer's DFlash 2 drafter (`spec: 0` turns drafting off).
 
-Which K/V format: `int8` (recommended: the better quality of the two quantized formats). `nvfp4` is the smaller one (about 55% of int8's bytes on Glimmer, 60% on Qwen4) at slightly lower quality, and on Qwen4-35B-A3B and Glimmer it decodes as fast as `int8` (on Qwen4 it reads prompts about 35% slower). `fp8` on Glimmer is within 4% of `int8`.
+Which K/V format: `int8`. It is this fork's default for Qwen4-35B-A3B and Flash-Next (upstream's is `fp16`, which [docs/](docs/) describes); other models keep upstream's default, so set it in the config. On Qwen4-35B-A3B IQ3_XXS against `fp16` (drafting off, `code-25k`):
+
+| `kv` | KLD mean against `fp16` | prompt tok/s | decode tok/s |
+|---|---|---|---|
+| `fp16` | - | 2990 | 91 |
+| `int8` | 0.0076 | 4150 | 95 |
+| `nvfp4` | 0.0158 | 2440 | 95 |
+| `k8v5` | 0.0086 | 1790 | 89 |
+| `k8v4` | 0.0113 | 1520 | 90 |
+
+`nvfp4` is the smallest (about 55% of `int8`'s bytes on Glimmer, 60% on Qwen4), for a context that does not fit in `int8`. `fp8` on Glimmer is within 4% of `int8`'s speed.
 
 ## Diagnostics and switches
 
@@ -140,7 +153,7 @@ rocprofv3 --kernel-trace --stats -f csv -d DIR -o TAG -- bin/basalt ...
 
 - C++: `cd build-hip && ctest`. GPU tests need the card, so run them one at a time. Expected failures are listed in [KNOWN_FAILING_TESTS.md](hip-port/KNOWN_FAILING_TESTS.md).
 - Python: `uv sync --group test`, then `.venv/bin/python -m pytest -q` from the repository root.
-- Output identity: [tools/greedy_identity.py](tools/greedy_identity.py) compares greedy output with a previous build.
+- Output identity: [tools/greedy_identity.py](tools/greedy_identity.py) compares greedy output with a previous build. `--diag-batch-check` compares batched windows with each slot alone (use a fixed `--expert-cache` where the experts do not all fit in VRAM).
 - Quality: [tools/quality_suite/](tools/quality_suite/) and [tools/ppl_gate.py](tools/ppl_gate.py).
 
 ## Credits

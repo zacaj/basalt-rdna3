@@ -4,6 +4,12 @@ State of the C++ test targets on the HIP build (`./build.sh`, gfx1100 / 7900 XT)
 (2026-12-18).  The whole tree builds (`./build.sh` exits 0).  GPU tests need the card: run them under the lock,
 e.g. `llm sh 15 -- ctest -R <name> --timeout 300` from `build-hip/`.
 
+## Full suite, 2026-12-25 (default `MODELS`)
+
+429 run.  Known failures: 11 `museglimmer_*` (table below), `pdl_order_museglimmer`, `qsa_scores_parity`, and 6
+`inkling2_*` GPU tests (inkling2 section at the end).  `dec_moe_parity_kq` hit the 300 s timeout once in the full run and
+passed alone in 10 s.
+
 ## After the 2026-12-23 upstream integration (501 upstream commits replayed under the fork)
 
 Full `ctest -j1` run: 398 ran, 21 failed before the fixes below.  Fixed in the integration: `mistral5_kernels_parity` + the `idx_scores` parts of `mistral5_sdsa_parity`

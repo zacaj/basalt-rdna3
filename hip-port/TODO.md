@@ -6,9 +6,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Todos (higher priority first)
 
-- [ ] [decision][kv][qwen4] the default `--kv` on AMD (needs the user): `fp16` is basalt's default for Qwen4-35B-A3B and
-  Flash-Next, but here `int8` reads prompts 1.4x as fast, halves the K/V memory and costs KLD 0.0076 (DONE, "K/V formats").
-  The local configs already set `int8`.
 - [ ] [perf][decode][qwen4] native packs (thin, spliced, trellis) never have the GPU read missed experts over PCIe:
   decode shows `pcie=0.0%`.  Cause: the device-planned MoE tail marks each routed expert as VRAM or CPU only, and
   `ExpertDispatch` takes the PCIe share only in its host-planned branch.  `--exp dm_tail=0` turns the tail off:
@@ -51,9 +48,9 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   attention 10.2%, `ctrl_down_prompt_kernel` 5.3% (emulated tf32 MMA: a WMMA rewrite cannot reach +5% overall), projections
   4.2%.  Decode: `native_q8p_chain_gemv` ~3.8 ms a token, and 16-byte loads in the same chain order gave no speed.  Why not
   now: no part clears 5% without MMQ-class work.
-- [ ] [deferred][feat][inkling2] **NEEDS USER (download)**: DFlash2 (incoai/Inkling-2-Mini-DFlash2) and the checkpoint's
-  `mtp.safetensors` (the pack's DSpark drafter came from a Q8_0 GGUF rounded to BF16, so it may accept more) are not on disk.
-  `inkling2_dflash2_parity` stops on "fp4 dense: smem: invalid argument".  Also not covered on HIP: the nvfp4 KV cache,
+- [ ] [deferred][feat][inkling2] DFlash2 and the checkpoint's `mtp.safetensors` (the pack's DSpark drafter came from a Q8_0
+  GGUF rounded to BF16, so it may accept more): downloaded 2026-12-25, not tried.  `/var/mnt/3TB-D/models/Inkling-2-Mini-DFlash2/`
+  (incoai) and `/var/mnt/3TB-D/models/mtp-thinkingmachines.safetensors`.  `inkling2_dflash2_parity` stops on "fp4 dense: smem: invalid argument".  Also not covered on HIP: the nvfp4 KV cache,
   vision (mmproj), the NVFP4 pack the NAS runs, `experts.cu`'s tile kernels (fault; only all-NVFP4 / all-MXFP8 packs).
 - [ ] [deferred][perf][prefill][kv][qwen4] `--kv nvfp4` reads prompts ~40% slower than int8 (code-25k 2440 vs 4150 tok/s,
   2026-12-25): `split_d_nvfp4_kernel` / `prompt_attn_warp_kernel<2, true>` are the emulated MMA.  Why not now: nvfp4 is
@@ -145,13 +142,15 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   +3.4% (637 vs 616 tok/s, cold code-25k), so a 2048-row path is worth at most ~7% and needs `attn_prompt` on HIP, Q4_K
   products and the drafter commit in `PromptPath`, and ~400 MB of chunk buffers.  256 rows alone is not worth its VRAM
   (2026-12-22: no longer fits max-context 180000); 512 fails the load probe (q8_1 quantize takes 320 columns).
-- [ ] [deferred][feat][glimmer] **NEEDS USER (download)**: vision on the Q4_K route.  No mmproj is on disk, the converter
+- [ ] [deferred][feat][glimmer] vision on the Q4_K route.  The mmproj is downloaded (2026-12-25,
+  `/var/mnt/3TB-D/models/mmproj-Muse-Glimmer-1.5-30B-INT4-meta-models.gguf`); the converter
   takes none for muse-glimmer and the loader marks Q4_K packs text only (`image_token = -1`); museglimmer's vision path has
   not run on HIP (`museglimmer_vision_pack` skips without a pack).  `gpu-mode split` is untested (one card here).
 - [ ] [deferred][feat][glimmer] a smaller Glimmer quant than Q4_K (14.6 GiB).  Looked 2026-12-24, nothing on disk is
   smaller: unsloth's UD-IQ4_XS GGUF is 14.59 GiB (11.1 GiB of it still Q4_K); the STQ 3.50bpw pack is 15.3 GiB and its
-  kernels are stubs on HIP (now refused at load); no EXL3 source and no museglimmer EXL3 path.  **NEEDS USER (download)**
-  for an IQ3-class GGUF, which also needs per-tensor types in the Q4_K route.
+  kernels are stubs on HIP (now refused at load); no EXL3 source and no museglimmer EXL3 path.  An IQ3 GGUF is downloaded
+  (2026-12-25, `/var/mnt/3TB-D/models/Muse-Glimmer-1.5-30B-UD-IQ3_XXS-unsloth.gguf`, 12.2 GiB); running it needs
+  per-tensor types in the Q4_K route.
 - [ ] [deferred][perf][glimmer] flash attention for batched segments (`max-running` > 1 drafting windows, `kv.at.n > 0`):
   they still take `attn_mma_kernel`.  Tree windows moved 2026-12-24 (DONE); the Glimmer config here runs one request.
 - [ ] [deferred][perf][glimmer] `attn_prompt` on HIP runs `attn_decode` per row and upstream's staged-KV prompt path is bypassed (15

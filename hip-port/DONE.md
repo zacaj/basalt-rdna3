@@ -32,14 +32,14 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [correctness][hygiene] "4 bf16 products still go to hipBLASLt" (2026-12-24): none during a request.  The Swift and
   Qwen4 prefill traces have 7 and 11 Tensile (`Cijk_`) calls, all before the first request's embedding (load, warm-up).
 - [x] [trap][correctness] trapped Blackwell kernels "not yet reached" (2026-12-24): the `gqa_mma` f16-accumulate MMA is
-  emulated since e2370fdc8, and `qsa_prompt_union_tile`'s trap is compiled for non-gfx11 targets only.
+  emulated since 92f3f1d2f, and `qsa_prompt_union_tile`'s trap is compiled for non-gfx11 targets only.
 - [x] [perf][decode][qwen4] fusing the `quantize_q8_1` launches into their producers: not done, 1.8% of kernel busy time
   without drafting (item 14's profile), under the 5% bar.  The rest of that item stays in TODO.
-- [x] [correctness][glimmer] `prefill_native_bf16_test`'s 1972 differences (2026-12-24, c8df4b5b2): RDNA3's fp16 WMMA
+- [x] [correctness][glimmer] `prefill_native_bf16_test`'s 1972 differences (2026-12-24, 2c683809c): RDNA3's fp16 WMMA
   rounds its FP32 accumulation up to ~2 ulp off even when every product and sum is exact (hipBLASLt on the same inputs:
   0 differences), so sums on a BF16 tie, or that cancel to zero, round the other way.  Kernel kept; on HIP the test now
   accepts only a BF16 rounding of a value within 2^-22 x (sum of term magnitudes) of the exact sum.
-- [x] [correctness][mtp][swift] Swift greedy replies depended on the drafting width (2026-12-24, b44f990da).  One kernel
+- [x] [correctness][mtp][swift] Swift greedy replies depended on the drafting width (2026-12-24, 874767b9e).  One kernel
   cause: `native_mmvq` takes a WMMA kernel for Q4_K from 3 columns, which sums in another order (GDN out projection,
   shared expert, PLE keys); those now use `native_mmvq_width_free`.  With expert placement held fixed (temporary equal
   cache slot counts, `--prefill-cpu-share 0 --adapt-swaps 0`) the CLI's row hashes and 300 tokens are identical at
@@ -48,7 +48,7 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
   prefill's borrowed slots, adaptive swaps).  Served speed, A/B/B/A on Swift IQ3_XXS: prose 74.0 / 74.8, code-25k
   83.6 / 82.0, code 102.7 / 96.8 with acceptance 0.77 / 0.75 (at equal acceptance the same).  A Q4_K output head (none
   of the packs here) would still use the WMMA kernel over a window.
-- [x] [correctness][mtp][qwen4] drafts depended on earlier requests (2026-12-24, c7565475a): `Session::reset()` had no
+- [x] [correctness][mtp][qwen4] drafts depended on earlier requests (2026-12-24, ef9e4916a): `Session::reset()` had no
   caller and the lone slot's draft threshold (`solo_cum_`) was never reset, so each request began with the last one's
   learned threshold and second-tier countdown.  Both now start over, per slot, with a request's first read.  With prompt
   cache and `adapt-swaps` off, four repeats of a prompt accept the same count (190 of 400, `draft_n` 297-301); the
@@ -97,10 +97,10 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
   | no drafter | 73.3 -> 78.6 | 73.6 -> (not re-run) | 57.2 -> 64.6 | 800 -> 2100 |
   | DSpark | 98.4 -> 102.0 | 74.2 -> 79.6 | 66.1 -> 73.7 | 800 -> 2110 |
 
-  * Prompt attention (`2a3c6b1ed`, `attn_prompt_wmma.cuh`): the flash kernel ran on emulated m16n8k16 MMAs; native 16x16
+  * Prompt attention (`bd9e42b8e`, `attn_prompt_wmma.cuh`): the flash kernel ran on emulated m16n8k16 MMAs; native 16x16
     WMMA: 2.5 -> 25 TFLOP/s in `inkling2_prompt_parity`'s own timing, all four K/V formats, same errors against the CPU
     reference and `attention_decode`.
-  * INT8 decode attention (`c22e1d5a2`): `v_dot2` for Q K^T and P V, V transposed in LDS, P through LDS instead of a
+  * INT8 decode attention (`b9c928e70`): `v_dot2` for Q K^T and P V, V transposed in LDS, P through LDS instead of a
     shuffle per key: 108 -> 69 us a launch at 30k cells.  Not bit-identical to before (fp16 query and P); INT8 error
     against the CPU reference 1.8e-4 -> 2.6e-4; greedy replies the same on 5 of 6 prompts, the sixth parts late.
   * Tried and dropped: the Q8_0 projections' GEMV (`native_q8p_chain_gemv`) with 16-byte loads a lane in the same chain
@@ -123,11 +123,11 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
   | basalt + DSpark (accept 67/50/69%) | 98.4 | 74.2 | 66.1 | 800 |
   | llama.cpp, no drafter (1 run) | 51.2 | - | refused (38131 tokens) | - |
 
-  * Converter (`290fe6013`): the UD files give each i-quant gate/up tensor a per-expert `.scale`.  It was dropped, so the
+  * Converter (`d17805785`): the UD files give each i-quant gate/up tensor a per-expert `.scale`.  It was dropped, so the
     experts came out ~16384x too large and the output was noise; it is now folded into each block's FP16 step.
-  * HIP port (`8925c5f92`): inline PTX through `ptx_compat`, TF32 rounding/MMA bodies, tiles narrowed to fit 64 KiB LDS,
+  * HIP port (`5aaa48376`): inline PTX through `ptx_compat`, TF32 rounding/MMA bodies, tiles narrowed to fit 64 KiB LDS,
     `attn_split` for int8 decode, `experts.cu` tile kernels off (they fault).
-  * Drafter (`d12d19d0a`): `tools/convert/dspark_graft.py --gguf <dflash DSpark GGUF> --into PACK --undo-dir DIR`; Q8_0
+  * Drafter (`09e7b47e5`): `tools/convert/dspark_graft.py --gguf <dflash DSpark GGUF> --into PACK --undo-dir DIR`; Q8_0
     block products on AMD (no NVFP4 window GEMM) plus a Q8 SwiGLU pair.  Greedy output unchanged by drafting on the
     5 test prompts.  llama.cpp refuses this drafter GGUF (its `markov_w1` has the padded vocabulary).
 
@@ -156,15 +156,15 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
   | before | 13.4 | 13.4 | 305 | 9.2 |
   | after | 33.2 | 33.1 | 660 | 25.6 |
 
-  * Decode (`cd82514f7`, `4116c149a`): every matrix ran MMQ with an 8-column tile for one row (93% of the decode).  Windows
+  * Decode (`af61b9eaa`, `f4e64a823`): every matrix ran MMQ with an 8-column tile for one row (93% of the decode).  Windows
     of up to 8 rows now quantize to q8_1 and run matrix-vector kernels for every GGUF quant (`native_mmvq`, or `iq_mmvq`
     for IQ4_XS, IQ3_XXS/S, IQ2, Q2_K: IQ4_XS is 58 vs 71 us a call there).  `BASALT_DENSE_MMVQ=0`: as before.  A column's
     bits do not depend on the window up to 8 rows.  Greedy replies were text-identical to MMQ's.
-  * Prompt attention (`e2c59ab88`): the int8 kernel ran on emulated m16n8k32 int8 MMAs, 60% of a 26k prompt's time (53 s
+  * Prompt attention (`1ae2488ac`): the int8 kernel ran on emulated m16n8k32 int8 MMAs, 60% of a 26k prompt's time (53 s
     profiled).  Native gfx11 WMMA (`gqa_prompt_wmma.cuh`): 7.6 s, and closer to FP64 (6.9e-4 vs 1.05e-2 against the
     int8-rounded queries).  Cost: a row moves by 1-2 ulp with the chunk length (fp16 WMMA is not exact on zero operands;
     KNOWN_FAILING_TESTS.md).
-  * Decode attention (`866bdaa62`): the same emulation, 2.3 ms a call at 26k cells (17 layers: ~39 ms a token).  Native
+  * Decode attention (`80dd94196`): the same emulation, 2.3 ms a call at 26k cells (17 layers: ~39 ms a token).  Native
     gfx11 form (`gqa_decode_wmma.cuh`, same splits and partials, the merge kernel unchanged) for causal rows of every K/V
     format: 1 row x 12k cells 860 -> 264 us, 8 rows 4.2 -> 0.69 ms.  Also passes bitwise checks the old kernel failed
     (queries at a 4-byte offset, ntl=1 device segments).  Drafter windows stay on the old kernel.  `BASALT_GQA_EMU=1`: the
@@ -419,11 +419,15 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## K/V formats
 
+- [x] [decision][kv][qwen4] the default `--kv` on AMD (user's call, 2026-12-25): `int8` for Qwen4-35B-A3B and Flash-Next
+  in HIP builds (`qwen4exp::kv_formats()`); CUDA builds keep `fp16`, and upstream's `docs/` still describe that.
+  `adapter_builtin_test` expects the HIP order and restores upstream's for its docs-table check.  Checked: with no `--kv`
+  the IQ3_XXS pack reads the 16.7k bench prompt at 4103 tok/s (the `int8` rate).
 - [x] [feat][kv][decode] "avoid the fp16 conversion of the INT8 KV (int8 WMMA on codes)" (2026-12-25): **not done, below the
   bar**; the cost was elsewhere.  Skipping the expand pass altogether (wrong output, timing only) took Qwen4's
   `union_attn` from 1312 to 729 ms over code-25k, but most of that was LDS bank conflicts: the transposed V store had all
   32 lanes of a wave on one bank.  Remapping which lane takes which element (bit-identical) gave 827 ms, so what int8
-  WMMA could still save is ~100 ms, ~1.5% of prefill, at a cost in accuracy.  Committed in 7cc8e1a5d:
+  WMMA could still save is ~100 ms, ~1.5% of prefill, at a cost in accuracy.  Committed in 52619bd48:
   * Qwen4-35B prefill 3685 -> 3961 tok/s (+7.5%);
   * qwen3.6-27B `prompt_wmma` -22%, `decode_wmma` -23% per call, prefill 711 -> 746 tok/s (+4.4%);
   * greedy text and logprobs identical old vs new (3 prompts each).
@@ -454,7 +458,7 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] Swift (Qwen3.8 Flash-Next) prefill items, 2026-12-24.  Profile: served, cold 26277-token `code-25k`, rocprofv3 kernel +
   memory-copy trace (scripts `~/tmp/llama-ab/basalt-swiftpre/`).  GPU time: MMQ ~31% (tuned just before), BF16 GEMM
   (`gemm16`) ~23% (closed earlier), GDN chunk 17%, attention 7-11%, the flash-only gated-residual / combine kernels ~8%.
-  * GDN chunk, HV=48 (58641894a): one wave a block meant 384 blocks, ~290 resident, so a second round; each block also
+  * GDN chunk, HV=48 (5ddccb8ce): one wave a block meant 384 blocks, ~290 resident, so a second round; each block also
     re-read the packet.  Four waves a block share the staging: kernel 1.96 -> 0.66 s, served prefill 2355 -> 2440 tok/s.
     Qwen4 (3900 -> 3910) and Qwen3.8-27B (~700) unchanged.  The kernel still spills (228 B); at 6% of prefill, left.
   * "flash variants run ~3x the a3b ones": not so.  Those were per-call figures, and a FN call covers twice the tokens of a
@@ -463,7 +467,7 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
   * expert streaming: not a bottleneck.  Inside the prefill itself the GPU is 95% busy, host-to-device copies are 1.7 s of
     copy-engine time and only 38 ms (0.3%) of it is not under a running kernel.
 
-- [x] MMQ (`mul_mat_q`, src/prefill/mmq) on gfx11, 2026-12-24 (commits 22b646a83, 8c3bdf118; also covers the "MMQ on Swift's
+- [x] MMQ (`mul_mat_q`, src/prefill/mmq) on gfx11, 2026-12-24 (commits aef2e1e6c, a8f3955de; also covers the "MMQ on Swift's
   mixed i-quants" item).  All bit-identical to the old kernels (`mmqbench --hash` on types 6/7/8/10/11/12/13/14/16/17/18/20/21/22/23/
   39/40/42; 5 MMQ ctests; greedy replies identical on qwen4 IQ3, qwen35 and inkling2).
   * Q2_K had no WMMA kernel and ran the emulated m16n8 path: `vec_dot_q2_K_q8_1_wmma_gfx11`, 44.4 -> 4.6 ms on a
@@ -499,7 +503,7 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 - [x] [feat][fmt][qwen4] IQ2_XXS / IQ2_S / IQ4_NL / IQ3_XXS experts measured (2026-12-24, VAL-APEX-NanoPlus-V3 GGUF as
   a thin pack, weights on the SSD).  It did not load: mixed gate/up types (IQ2_S gate + IQ2_XXS up) had grouped kernels
-  for 2560-wide layers only; 219fe3ce7 adds 2048.  Served, int8 KV: code ~182 tok/s drafted (accept 0.74) / 107
+  for 2560-wide layers only; 67f9ed091 adds 2048.  Served, int8 KV: code ~182 tok/s drafted (accept 0.74) / 107
   undrafted, prose ~127 / 107, code-25k ~180 / 103, prompt ~3800; greedy drafted text = undrafted.  On the 3TB-D HDD
   the load does not finish in minutes (the n-gram table is read at random): copy such a GGUF to an SSD first.
 
@@ -527,7 +531,7 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
   (Q8_0 dense 1.34x and experts 1.56x for 3 columns; Strata's multi-column Q6_K is no faster) and the Strata comparison
   earlier the same day (every family within 0.25 ms/token; a Strata-style multi-column Q6_K kernel ~3%).
 
-- [x] [perf][decode][glimmer][kv] Tree windows on the flash attention kernel (2026-12-24, 431b30f51).  Drafted decode's
+- [x] [perf][decode][glimmer][kv] Tree windows on the flash attention kernel (2026-12-24, ee9aec663).  Drafted decode's
   tree windows still ran `attn_mma_kernel` (one row a block); on a 25k prompt it was 43% of decode kernel time (800 us a
   call), not the 7-8% measured on short ones.  `attn_flash_kernel` now takes them: stages reaching the window's keys (or
   read only partly by a row) are staged and read row by row with other keys zeroed, so a tree row has the bits of the
@@ -543,8 +547,8 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [feat][glimmer][fmt] Muse Glimmer 1.5 from the Q4_K GGUF (status item, closed 2026-12-24): logits vs llama.cpp
   (KLD 5.8e-4 / 6e-5), DFlash 2 from `dspark/gguf`, WMMA Q4_K kernels, MMQ prompt windows, flash attention; plan and
   notes in `glimmer-q4k-plan.md` / `plan-glimmer-perf.md`.  `--kv nvfp4` runs (parity and recall, items above).  Added:
-  a converter unit test (`tools/convert/test_convert_museglimmer_gguf.py`, a99aa1f6b) and STQ packs refused at load
-  instead of on their first prompt (918dff820).  Left: the Deferred Glimmer items in TODO.md.
+  a converter unit test (`tools/convert/test_convert_museglimmer_gguf.py`, 5ba2036e1) and STQ packs refused at load
+  instead of on their first prompt (f33cdef4b).  Left: the Deferred Glimmer items in TODO.md.
 
 - [x] [correctness][hip][mistral5] decode windows are bitwise invariant to their row count; `--diag-batch-check` passes
   (2026-12-24).  One cause: NemoChonk's Q4_K matrices, which `native_mmvq` runs on the WMMA kernel from 3 columns when
@@ -556,7 +560,7 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
   `--diag-batch-check` passes with 2 slots (288 windows) and 4 (672).  Served NemoChonk, old/new alternated, median of 6:
   code 122.0 -> 121.6, prose 110.8 -> 109.1 tok/s (acceptance varies, noise), 25k prompt and 184-token prompts unchanged.
   Expert placement still changes the bits (CPU and GPU experts round differently), so compare with `--diag-tier-frozen`.
-  Also seen: the collapsed-huge-page RAM tier (c8963e3b4) loads and serves fine on mistral5 (29 spans, same speeds).
+  Also seen: the collapsed-huge-page RAM tier (68e3a074c) loads and serves fine on mistral5 (29 spans, same speeds).
   Method: `~/tmp/llama-ab/basalt-m5/` (`trace.sh`, `cmp.py`, `cmpop.py`, `bc.sh`, `bench.sh`).
 - [x] [feat][mistral5][mxfp8] Carnelian v2026.12.6 (2026-12-24, release notes only): nothing to port as is.  Its gains are
   `NCX_*` switches of its Strata-based `strata-nemochonk` engine on a 7900 XTX (+9% decode by default; up to +62% with
@@ -571,7 +575,7 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
     is under 5%.  Q6_K single-column runs at 630-670 GB/s (bandwidth bound), so nothing to port there.
   * Fixed: Q6_K (and Q3_K) unpacked weights through the HIP shim's `__vsubss4`, a per-byte loop.  `vsub4_nosat`
     (`dp4a.hpp`, three integer ops, exact where no byte can saturate) replaces it in every decode kernel that did
-    (`c0e978696`).  us a launch: LM head 2 / 3 / 4 columns 799 / 936 / 978 -> 692 / 734 / 885, qkv 4 columns 38.1 -> 34.6,
+    (`241f0fef9`).  us a launch: LM head 2 / 3 / 4 columns 799 / 936 / 978 -> 692 / 734 / 885, qkv 4 columns 38.1 -> 34.6,
     one column 27.3 -> 25.9.  Row logit hashes are bit-identical at spec 2 and 4.  Served, medians of 4-6, spec 4: code
     186 -> 185, prose 120 -> 124, code-25k 163 -> 173 (accepted 0.75 -> 0.79, so part is draft luck); spec 0: 98 / 98 / 95
     unchanged.  The same change in the MMQ prefill tile loads gained 1-4% on the kernel alone (bit-identical), under 1%
