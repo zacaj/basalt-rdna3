@@ -28,31 +28,14 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
     "fp4 dense: smem: invalid argument".
   * not covered on HIP: nvfp4 / fp8 KV caches served, vision (mmproj), two slots, the NVFP4 pack the NAS runs,
     `experts.cu`'s tile kernels (fault; only all-NVFP4 / all-MXFP8 packs would use them).
-- [ ] [feat][kv][glimmer][qwen4] kv-resident streaming for other models.  Feasibility (2026-12-23, code reading only):
-      * Existing: qwen4exp (`kv_stream.cu`: GPU-side slot cache + clock-sweep resolve over pinned host pools, shares batch windows) and the dense
-        engine (qwen35/27B: `KvFar` first-N cells on the card, rest in `cudaHostAlloc(Mapped)` memory read through a staged copy, `src/dense/session.cpp`).
-      * Glimmer (museglimmer) has neither: its own session + KV pool (`Session::kv_back`), `attn_decode`/`attn_prompt` kernels over `kv_segs()`, and only
-        13 global layers grow with context (SWA layers are fixed).  Cheapest route is the dense engine's scheme (near cells on the card + a staged
-        prompt-chunk copy, far cells read over the bus for decode): a `KvFar`-like view in `Attn`/`KvSegs`, a stage buffer, and a pinned alloc beside the pool;
-        the pool's on-demand backing (`kv_back`/`kv_trim`) and the split-GPU mode both assume resident cells and would need to learn the far range.
-      * Value is low: int8 KV is ~0.95 GiB at 128K (docs/models/museglimmer.md), ~7.6 GiB at 1M, and `--gpu-mode split` already covers 1M.  Worth doing
-        only if long context on one 12 GB card matters.  Mistral5 is the separate question (line below), on hold.
 - [ ] [perf][prefill] `mul_mat_q` (src/prefill/mmq), what is left after 2026-12-24 (see DONE).  Dense 5120x2816x4096 is ~50 TOPS
   against ~92 raw int8 WMMA and ~78 with a scale epilogue; weight-tile loads are ~0.4-0.5 ms of ~2.5.  The inner loop is 12
   WMMAs against ~48 cvt + ~50 mul/fma (the D4 scales, one per 32 values), so what remains is mostly the epilogue and the
   load/compute barriers.  MoE launches of a few tiles spend as long in the stream-k fixup as in the products (unexplored).
   Tools: `~/tmp/llama-ab/basalt-mmq/` (`mmqbench.cpp TYPE W K T [EXPERTS] [REPS] [--hash]`, `mk.sh`, `sweep.sh`, `ab.sh`).
-- [ ] [feat][kv][decode] try to avoid the fp16 conversion of the INT8 KV: every attention kernel expands the codes to fp16 in LDS (`v_expand8`, union `expand()`) before the
-  WMMA.  RDNA3 has an int8 WMMA (`wmma_i32_16x16x16_iu8`): QK^T could run on the codes directly (scale per 64-dim group applied to the partial sums,
-  Q quantized to int8) and skip the expand pass and its LDS traffic; PV needs P quantized (or stay f16 for V).  Costs accuracy - compare logits.
-- [ ] [feat][kv][qwen4][swift] look into other KV formats for AMD: Q8_0 (32-value groups, inline fp16 scale; basalt's INT8 KV is 64-value groups with separate scales and
-  offset-binary bytes), Q4 / int4, and an AMD form of NVFP4 KV (the union/split-D kernels and `kv_stream` are still emulated or trapped
-  here; decode attention is native since 2026-12-24).  Smaller KV matters at long context; check quality and the 64 KiB LDS limit for each.
-- [ ] [perf][prefill][kv][qwen4] `--kv nvfp4` reads prompts ~35% slower than int8 (26k prompt: ~2300 vs ~3500 tok/s, 2026-12-24):
-  `prompt_attn_warp_kernel<2, true>` (emulated MMA) takes 3.5x the INT8 `union_attn_kernel_wmma`'s time.  Give the union kernel
-  an NVFP4 decode stage, as `verify_attn` got.  Only matters if nvfp4 is used (opt-in; int8 is the recommended format).
-- [ ] [feat][qwen4] `gdn_window` `rec_tree32`, `dec_gdnf` fused recurrences and the qsa cluster top-k (`query_active_clusters` -> `kUnsupported`): thread-block clusters, no RDNA3 form (no DSMEM); the unfused path runs.
-- [ ] [feat][mistral5] `--gpu-mode tensor` two-card TP2 (`plan_tp2`, `gdp_scan_tc`, `prefill_tp2_ops`, `tp_ops`, `tp_ar_wire`): refused with an error on HIP; every `asm` there is `BASALT_HIP_BODY_UNPORTED`.  Single-card box, so low.
+- [ ] [decision][kv][qwen4] the default `--kv` on AMD (needs the user): `fp16` is basalt's default for Qwen4-35B-A3B and
+  Flash-Next, but here `int8` reads prompts 1.4x as fast, halves the K/V memory and costs KLD 0.0076 (DONE, "K/V formats").
+  The local configs already set `int8`.
 - [ ] [perf][decode][qwen4] native packs (thin, spliced, trellis) never have the GPU read missed experts over PCIe:
   decode shows `pcie=0.0%`.  Cause: the device-planned MoE tail marks each routed expert as VRAM or CPU only, and
   `ExpertDispatch` takes the PCIe share only in its host-planned branch.  `--exp dm_tail=0` turns the tail off:
@@ -81,6 +64,24 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Deferred (parked on purpose)
 
+- [ ] [deferred][perf][prefill][kv][qwen4] `--kv nvfp4` reads prompts ~40% slower than int8 (code-25k 2440 vs 4150 tok/s,
+  2026-12-25): `split_d_nvfp4_kernel` / `prompt_attn_warp_kernel<2, true>` are the emulated MMA.  Why not now: nvfp4 is
+  also the least accurate format measured (DONE, "K/V formats"), so it is only for a context that does not fit in int8.
+  It needs an NVFP4 decode stage in the union WMMA kernel plus the FWHT rotation of q and its inverse on the output.
+  (The disabled `qsa_prompt_union_parity` still faults in the ungated `split_d_nvfp4_kernel`; the gated one, which the
+  engine runs, is fine.)
+- [ ] [deferred][perf][prefill][kv][qwen4] `--kv fp16` reads prompts at ~0.72x int8: its union kernel is not ported
+  (warp-pair barriers are PTX only), so the FP32 decode chunk kernel reads them.  Why not now: int8 is the format to use.
+- [ ] [deferred][feat][kv][glimmer] kv-resident streaming for Muse Glimmer (deferred 2026-12-25: low value).  qwen4exp
+  (`kv_stream.cu`) and the dense engine (`KvFar`, `src/dense/session.cpp`) have it; museglimmer's session and `kv_segs()`
+  kernels assume resident cells, as do `kv_back`/`kv_trim` and split mode.  int8 KV is ~0.95 GiB at 128K and ~7.6 GiB at
+  1M (docs/models/museglimmer.md), and `--gpu-mode split` already covers 1M: worth it only for long context on one 12 GB card.
+- [ ] [deferred][feat][qwen4] `gdn_window` `rec_tree32`, `dec_gdnf` fused recurrences and the qsa cluster top-k
+  (`query_active_clusters` -> `kUnsupported`): no RDNA3 form (checked 2026-12-25: they need thread-block clusters / DSMEM,
+  and `dec_gdnf` also needs `dense_tc`'s wgmma).  The unfused and non-cluster paths run.
+- [ ] [deferred][feat][mistral5] `--gpu-mode tensor` two-card TP2 (`plan_tp2`, `gdp_scan_tc`, `prefill_tp2_ops`, `tp_ops`,
+  `tp_ar_wire`): refused with an error on HIP (`model.cpp`), and every `asm` there is `BASALT_HIP_BODY_UNPORTED`.  Why not
+  now: this box has one card to run it on.
 - [ ] [deferred][feat][mtp][qwen4] build the pack's MTP section from Strata's `mtp-Qwen4-35B-A3B-Q4_0.gguf` (on S980; blk.40 with
   llama.cpp names).  Why not now (2026-12-24): the engine's MTP experts are Q2_0 only, so a Q4_0 source would be
   dequantized and requantized to Q2_0 (rounded twice; the current Q2_0 comes straight from BF16), and its dense layer is

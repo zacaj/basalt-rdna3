@@ -417,6 +417,38 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [warn][qwen4][startup] `mid_chain: device not covered` boot warning: accepted as is (the sm_90+ persistent GDN kernel cannot run on RDNA3's 64 KiB LDS; see Deferred `mid_chain`).
 - [x] [trap] audit of the trap sites (2026-12-23): 291 lines (262 `BASALT_HIP_BODY_UNPORTED()`, 28 raw `__trap()`/`__builtin_trap()`).  Raw ones are in branches HIP never compiles, except `sampler_split.cuh` (k > kSelMax) and `mmq.cuh` (unused specialization): both now use the marker on HIP.  Binary scan (`.hip_fatbin`, vgpr 0): 14 empty kernels left of 4345, all benign (`verify_attn` is `G == 8`-gated on the host, `dense_tc_l2_kernel` is a prefetch hint, `probe_kernel`) except `gdn_gating_proj_kernel` (thread-block cluster, silently empty): its host launchers now exit with a message on AMD and the kernel has the marker.  `__CUDA_ARCH__` guards without an `#else` are helpers whose callers already fail to compile or are intentional no-ops (`pdl_*`, `cp_async_*`).  Not traced: each marker's host-side gate (262 sites).
 
+## K/V formats
+
+- [x] [feat][kv][decode] "avoid the fp16 conversion of the INT8 KV (int8 WMMA on codes)" (2026-12-25): **not done, below the
+  bar**; the cost was elsewhere.  Skipping the expand pass altogether (wrong output, timing only) took Qwen4's
+  `union_attn` from 1312 to 729 ms over code-25k, but most of that was LDS bank conflicts: the transposed V store had all
+  32 lanes of a wave on one bank.  Remapping which lane takes which element (bit-identical) gave 827 ms, so what int8
+  WMMA could still save is ~100 ms, ~1.5% of prefill, at a cost in accuracy.  Committed in 7cc8e1a5d:
+  * Qwen4-35B prefill 3685 -> 3961 tok/s (+7.5%);
+  * qwen3.6-27B `prompt_wmma` -22%, `decode_wmma` -23% per call, prefill 711 -> 746 tok/s (+4.4%);
+  * greedy text and logprobs identical old vs new (3 prompts each).
+  The same remap on Glimmer (-6% in `attn_flash`, ~1% of decode) and Inkling-2 (-3% in `attn_prompt`) was not kept.
+  mistral5's `sdsa_attend_wmma.cuh` has the same pattern, ~6% of its prefill, so under 2% to be had: not changed.
+  Decode's `verify_attn` is only 3.8% of Qwen4's kernel time.
+- [x] [feat][kv][qwen4][swift] "other KV formats for AMD" (2026-12-25): **measured; `int8` wins on quality and speed, no new
+  format added.**  The asked-for formats exist: `k8v5` is Q8_0 keys + Q5_1 values, `k8v4` int8 keys + 4-bit values,
+  `nvfp4` 4-bit both.  Qwen4-35B IQ3_XXS; KLD against `fp16`, teacher-forced, 16k tokens of 4 texts; speed `code-25k`,
+  drafting off, one pass of 2 runs:
+
+  | kv | KLD mean / p99 | top-1 agrees | prompt tok/s | decode tok/s |
+  |----|----------------|--------------|--------------|--------------|
+  | fp16 | - | - | 2990 | 91 |
+  | int8 | 0.0076 / 0.064 | 95.7% | 4150 | 95 |
+  | k8v5 | 0.0086 / 0.067 | 95.5% | 1790 | 89 |
+  | k8v4 (no `kv-resident`) | 0.0113 / 0.085 | 94.9% | 1520 (int8: 3780) | 90 (int8: 96) |
+  | nvfp4 | 0.0158 / 0.124 | 93.8% | 2440 | 95 |
+
+  `fp16` runs other kernels on the prompt path (the FP32 one), so part of each KLD is kernel rounding.
+  Tools: `~/tmp/llama-ab/basalt-kv/` (`kld/kld.py`, `speed.sh`).
+- [x] [bug][kv][qwen4] `--kv fp16`, the documented default, did not load on AMD (found 2026-12-25 by the above): the decode
+  chunk kernel asked for over 64 KiB of LDS ("qsa_dec_attn: shared-memory opt-in failed"), and past that the prompt's
+  union kernel faulted.  Values are now read from the pool on AMD, and the FP16 union route is declined.
+
 ## Prefill
 
 - [x] Swift (Qwen3.8 Flash-Next) prefill items, 2026-12-24.  Profile: served, cold 26277-token `code-25k`, rocprofv3 kernel +
