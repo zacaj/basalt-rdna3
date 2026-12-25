@@ -6,9 +6,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Todos (higher priority first)
 
-- [ ] [correctness][batch][qwen4] With two requests running together (max-running 2), greedy replies differ from the
-  same requests alone (2026-12-24, 5 of 6; alone they repeat; the build before that day's drafter-cell fix does the
-  same).  Not yet split by drafting on / off.  Repro: `~/tmp/llama-ab/basalt-q4misc/slot/conc.sh` (IQ3_XXS pack).
 - [ ] [dense][perf][qwen27] qwen35 dense speed, what is left after 2026-12-24 (see DONE; DFlash2: code ~74 tok/s, prose ~47):
   * prefill is now ~70% MMQ (`mul_mat_q<type,96>`, IQ4_XS 16.5 s of a 43 s profiled 26k prompt): the general MMQ tuning
     item below (`mul_mat_q`) applies (share measured before the 2026-12-24 MMQ pass, +4-6% served).

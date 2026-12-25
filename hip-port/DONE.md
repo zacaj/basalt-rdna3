@@ -4,6 +4,20 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [correctness][batch][qwen4] two concurrent requests gave different greedy replies from the same requests alone
+  (2026-12-25): a kernel path difference, not a leak between slots; fixed.  Drafting on and off both showed it (served,
+  spec 0: 0 of 3 rounds matched).  On AMD a solo window runs the unfused GDN chain (no thread-block clusters), while a
+  batched window of a 2048-wide model took the split segmented recurrence (`batch_gdn_in_place`), which rounds
+  differently; per-layer per-row hashes had equal inputs, gate, z and qkv and a different `y` q8 at the GDN layers.
+  `batch_gdn_in_place` is now false where `dec_gdnf_mode()` is 0, so a batch runs the chain's segmented kernels.
+  IQ3_XXS: `--diag-batch-check` 287 of 288 windows differed before, 0 of 288 after (spec 2 and 4, two prompts); served
+  concurrent = solo at spec 0 and 4.  Speed with two requests unchanged (old/new/new/old, `bench.py -j 2 -n 3`: code
+  spec 4 113.2-114.9 old, 113.9-115.0 new; code-25k 100.8-104.6 / 100.6-102.5; spec 0 the same within 1%).
+  Other slot models: Inkling-2 passes the check (144 of 144).  Swift passes with `--expert-cache 6000` (144 of 144) and
+  fails with `auto`, control pass included (also with `--adapt-swaps 0`): the cache shrinks as batch window graphs are
+  built, so experts move to the CPU, which rounds differently.  That is placement, so expected.  Mistral 5.5 and
+  qwen35 were not rerun (they matched in earlier checks).  Use a fixed `--expert-cache` for this check on any model
+  whose experts do not all fit.  Logs: `~/tmp/llama-ab/basalt-batchdet/`.
 - [x] [bug][kv][swift][serve] "kv=fp8 fails to load swift" (2026-12-24): no longer reproduces.  `fp8` is not one of
   qwen4exp's `--kv` formats (fp16, int8, nvfp4, k8v4, k8v5): CLI and `serve` now refuse it at the flag, with that list.
   The SIGABRT was `opt_in_check`'s `abort()` on a failed shared-memory opt-in (on purpose); "in idle" is only the phase

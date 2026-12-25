@@ -1,4 +1,5 @@
 #pragma once
+#include "basalt/kernels/gdn_window.hpp"
 
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -75,8 +76,10 @@ static_assert(sizeof(basalt::kernels::SegRow) % sizeof(int32_t) == 0 && sizeof(b
 extern bool g_commit_async;
 void note_fallback(const char* what, int a, int b);
 // a batch window's GDN layers run the segmented split recurrence, where a one-row segment writes its state back in place
-// and its commit is the conv history alone; Flash-Next's width keeps its own batch path
-inline bool batch_gdn_in_place(int64_t n_embd) { return n_embd == 2048; }
+// and its commit is the conv history alone; Flash-Next's width keeps its own batch path.  Not on AMD: its solo window
+// runs the unfused chain (no clusters), and the split kernels round differently, so a batch takes the chain's segmented
+// kernels instead (else a slot's replies depend on whether another slot's rows share its window)
+inline bool batch_gdn_in_place(int64_t n_embd) { return n_embd == 2048 && basalt::kernels::dec_gdnf_mode() != 0; }
 void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int n_in, int n_out, int n, void* s);
 double card_bandwidth(int dev);
 
