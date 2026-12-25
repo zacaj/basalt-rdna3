@@ -226,8 +226,15 @@ bool Session::init(std::string& err) {
     for (cudaEvent_t& e : stage_ev_)
         if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
     namespace mmq = prefill::mmq;
-    constexpr int kQ4K = 12;   // GGML_TYPE_Q4_K
-    if (ok && g_.q4k && !(getenv("BASALT_GLIMMER_MMQ") && getenv("BASALT_GLIMMER_MMQ")[0] == '0') && mmq::built() && mmq::fits(kQ4K, g_.n_ff) && mmq::fits(kQ4K, g_.n_kv * g_.hd)) {
+    const auto mmq_fits = [&] {   // every layer's matrices, each with its own GGUF type
+        for (int l = 0; l < g_.n_layers; ++l) {
+            const LayerWeights& w = m_.layer(l);
+            for (const Q4Mat* q : {&w.q4_q, &w.q4_k, &w.q4_v, &w.q4_g, &w.q4_o, &w.q4_gate, &w.q4_up, &w.q4_down})
+                if (!mmq::fits(q->type, q->rows)) return false;
+        }
+        return true;
+    };
+    if (ok && g_.q4k && !(getenv("BASALT_GLIMMER_MMQ") && getenv("BASALT_GLIMMER_MMQ")[0] == '0') && mmq::built() && mmq_fits()) {
         const int64_t widest = std::max<int64_t>({g_.n_embd, (int64_t) g_.n_head * g_.hd, g_.n_ff});
         const auto take = [&](auto** p, size_t bytes) {
             if (ok && cudaMalloc((void**) p, bytes) != cudaSuccess) ok = false;

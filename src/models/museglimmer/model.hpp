@@ -58,10 +58,12 @@ struct Mat {
     int64_t rows = 0, K = 0;
 };
 
-/// A Q4_K matrix [rows][K] as the GGUF stores it (144-byte blocks of 256 values per row), on the card.
+/// A GGUF-quant matrix [rows][K] as the GGUF stores it (whole blocks of 256 values per row), on the card.  Meta's GGUF is
+/// Q4_K throughout; a re-quantized one mixes types, so each matrix carries its own.
 struct Q4Mat {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
+    int type = 12;   ///< ggml type
 };
 
 struct LayerWeights {
@@ -73,7 +75,7 @@ struct LayerWeights {
     Mat qgkv, o, gate, up, down;          ///< qgkv: rows q [n_head hd], gate [n_head hd], k [n_kv hd], v [n_kv hd]
     Mat gate_up;                          ///< an 8-bit pack's MLP input matrices as one: gate's n_ff rows, then up's
     StqMat stq_qgkv, stq_o, stq_gate, stq_up, stq_down;   ///< non-null blob when that projection is STQ_PAIR1
-    Q4Mat q4_q, q4_k, q4_v, q4_g, q4_o, q4_gate, q4_up, q4_down;   ///< a Q4_K pack's projections (g: the attention's output gate)
+    Q4Mat q4_q, q4_k, q4_v, q4_g, q4_o, q4_gate, q4_up, q4_down;   ///< a GGUF pack's projections (g: the attention's output gate)
     /// the release's static activation scales of the MLP (device fp32 scalars), for the prompt path's W4A4 MLP: gate's
     /// (the release gives up the same one) and down's
     const float *in_gate_up = nullptr, *in_down = nullptr;

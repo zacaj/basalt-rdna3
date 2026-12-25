@@ -15,7 +15,10 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/start_refusal.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 
@@ -302,20 +305,34 @@ bool MuseGlimmerModel::mx8_mat(const std::string& name, int64_t rows, int64_t K,
 // i with i + head_dim / 2: each head's rows are put back in the checkpoint's order as they are read (a row is whole blocks).
 bool MuseGlimmerModel::q4_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Q4Mat& m, std::string& err,
                               int head_dim) {
+    namespace mmq = prefill::mmq;
     const TensorRef* t = pack_.find(name + ".weight");
-    const uint64_t want = (uint64_t) rows * (uint64_t) (K / 256) * 144;
-    if (!t || t->type != kTypeQ4K || K % 256 || t->bytes != want || t->shape.size() != 2 || (int64_t) t->shape[0] != K ||
-        (int64_t) t->shape[1] != rows) {
-        err = name + ".weight" + (t ? " is not Q4_K [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
+    // the embedding rows and the head run on Q4_K kernels; a layer's matrix on any type with both a matrix-vector kernel and
+    // an MMQ one
+    const bool fixed = name == "token_embd" || name == "output";
+    const bool typed = t && K % 256 == 0 &&
+                       (t->type == kTypeQ4K || (!fixed && (kernels::native_mmvq_supported(t->type) || kernels::iq_supported(t->type)) &&
+                                                mmq::supported(t->type)));
+    const uint64_t want = typed ? (uint64_t) mmq::matrix_bytes(t->type, rows, K) : 0;
+    if (!typed || t->bytes != want || t->shape.size() != 2 || (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows) {
+        err = name + ".weight" +
+              (t ? " is not " + std::string(fixed ? "Q4_K" : "a supported GGUF type") + " [" + std::to_string(rows) + "][" +
+                       std::to_string(K) + "]"
+                 : " is missing");
         return false;
     }
-    void* p = device_buf(t->bytes);
+    const size_t pad = mmq::read_past_bytes(t->type, K);   // MMQ's tile loads read past a matrix's end: zeros there
+    void* p = device_buf(t->bytes + pad);
+    if (p && pad) {
+        const core::OnDevice on(load_dev_);
+        if (cudaMemset(static_cast<uint8_t*>(p) + t->bytes, 0, pad) != cudaSuccess) p = nullptr;
+    }
     if (!p) {
         err = "out of device memory loading " + name;
         return false;
     }
     if (head_dim > 0) {
-        const uint64_t row_bytes = (uint64_t) (K / 256) * 144;
+        const uint64_t row_bytes = (uint64_t) mmq::matrix_bytes(t->type, 1, K);
         std::vector<uint8_t> raw(t->bytes), perm(t->bytes);
         if (!platform::pread_all(fd_, raw.data(), t->bytes, t->offset)) {
             err = "cannot read " + name;
@@ -343,6 +360,7 @@ bool MuseGlimmerModel::q4_mat(const std::string& name, int64_t rows, int64_t K, 
     m.w = static_cast<uint8_t*>(p);
     m.rows = rows;
     m.K = K;
+    m.type = t->type;
     weight_bytes_ += t->bytes;
     return true;
 }
