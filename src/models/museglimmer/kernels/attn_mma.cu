@@ -509,14 +509,19 @@ __global__ void __launch_bounds__(kFlRows * 32) attn_flash_kernel(MmaArgs a, int
     const int W = sh.window;
     const int r0 = (blockIdx.y / sh.n_kv) * kFlRows, h = blockIdx.y % sh.n_kv, ch = blockIdx.x;
     int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1;
-    for (int j = 0; j < kFlRows && r0 + j < rows; ++j) {
+    int row_lo[kFlRows], row_hi[kFlRows];   // each row's keys of this chunk (none: hi < 0)
+    for (int j = 0; j < kFlRows; ++j) {
+        row_lo[j] = INT_MAX, row_hi[j] = -1;
+        if (r0 + j >= rows) continue;
         const Split sp = split_of(a.pos[r0 + j], W, a.chunk_min);
         if (ch >= sp.chunks) continue;
         const int lo = (int) (sp.lo + ch * sp.len), hi = (int) min(sp.lo + (ch + 1) * sp.len, sp.lo + sp.n) - 1;
+        row_lo[j] = lo, row_hi[j] = hi;
         kmin = min(kmin, lo), kmax = max(kmax, hi);
         if (j == wp) wlo = lo, whi = hi;
     }
     if (kmax < 0) return;
+    const int w0 = a.tree ? a.tree[(size_t) r0 * kTreeSlots] : INT_MAX;   // a tree window's first position
     const bool wact = r0 + wp < rows && whi >= 0;
     const int r = wact ? r0 + wp : r0;
     const SegKv cache = a.kv.c[0];
@@ -543,12 +548,24 @@ __global__ void __launch_bounds__(kFlRows * 32) attn_flash_kernel(MmaArgs a, int
     float m = -INFINITY, l = 0.f;
     const int s0 = kmin / kFlKeys, s1 = kmax / kFlKeys;
     for (int st = s0; st <= s1; ++st) {
+        // A tree window: a stage reaching the window's keys (each row reads its own ancestors' cells), or one a row reads
+        // only part of, is staged and read row by row with the keys outside that row zeroed, so a tree row gets the bits
+        // of the one-row window over its path. Every other stage is staged once for the block's rows.
+        const int key0 = st * kFlKeys, key1 = key0 + kFlKeys - 1;
+        bool own = a.tree && key1 >= w0;
+        if (a.tree)
+            for (int j = 0; j < kFlRows; ++j)
+                if (row_hi[j] >= 0) own |= row_lo[j] > max(key0, kmin) || row_hi[j] < min(key1, kmax);
+      for (int pass = 0; pass < (own ? kFlRows : 1); ++pass) {
+        if (own && (row_hi[pass] < key0 || row_lo[pass] > key1)) continue;   // nothing of this stage is that row's
+        const int klo = own ? row_lo[pass] : kmin, khi = own ? row_hi[pass] : kmax;
+        const int32_t* tt = own ? a.tree + (size_t) (r0 + pass) * kTreeSlots : nullptr;
         __syncthreads();   // the last stage's readers are done
         // stage st: key j, 16-dim chunk c (8 a key); both K and V rows, converted to fp16
         for (int idx = tid; idx < kFlKeys * 8; idx += kFlRows * 32) {
-            const int j = idx >> 3, c = idx & 7, key = st * kFlKeys + j;
-            const bool ok = key >= kmin && key <= kmax;
-            const int64_t cell = ok ? (key % cache.cap) : 0;
+            const int j = idx >> 3, c = idx & 7, key = key0 + j;
+            const bool ok = key >= klo && key <= khi;
+            const int64_t cell = ok ? (tree_cell(tt, key) % cache.cap) : 0;
             float kf[16], vf[16];
 #pragma unroll
             for (int isv = 0; isv < 2; ++isv) {
@@ -598,7 +615,7 @@ __global__ void __launch_bounds__(kFlRows * 32) attn_flash_kernel(MmaArgs a, int
             for (int e = 0; e < 16; ++e) sv[tile][(16 * c + e) * kFlVLd + slot] = __float2half_rn(vf[e]);
         }
         __syncthreads();
-        if (!wact) continue;
+        if (!wact || (own && wp != pass)) continue;
 #pragma unroll
         for (int sub = 0; sub < 2; ++sub) {
             const int kt = st * 2 + sub;   // a 16-key tile on the absolute grid
@@ -646,6 +663,7 @@ __global__ void __launch_bounds__(kFlRows * 32) attn_flash_kernel(MmaArgs a, int
             for (int dt = 0; dt < HD / 16; ++dt)
                 o[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fl_frag(&sv[sub][(dt * 16 + n) * kFlVLd]), pb, o[dt]);
         }
+      }
     }
     if (!wact) return;
     const float L = l + __shfl_xor(l, 16, 32);
@@ -679,9 +697,10 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     a.q = d.q, a.pos = d.pos, a.sh = d.sh, a.kv = d.kv, a.kv_type = d.kv_type, a.tree = d.tree, a.chunk_min = d.chunk_min, a.lo_q = d.lo_q;
     a.out = d.scratch;
     const int64_t keys = d.sh.window > 0 && d.max_keys > d.sh.window ? d.sh.window : d.max_keys;
-    // a window's rows share their tiles: kDecRows rows of one segment a block (a tree's rows each read their own keys)
+    // a window's rows share their tiles: kDecRows rows of one segment a block (a tree's rows each read their own keys; the
+    // flash kernel stages only the stages reaching a tree window's keys per row)
 #if defined(__HIP_PLATFORM_AMD__)
-    if (d.flash && !d.tree && d.kv.at.n == 0 && d.sh.n_head == 16 * d.sh.n_kv) {
+    if (d.flash && d.kv.at.n == 0 && d.sh.n_head == 16 * d.sh.n_kv) {
         const dim3 fgrid((unsigned) chunk_bound(keys, d.chunk_min), (unsigned) ((rows + kFlRows - 1) / kFlRows * d.sh.n_kv));
         if (d.kv_type == KvType::N4) launch_flash<(int) KvType::N4>(a, rows, fgrid, st);
         else if (d.kv_type == KvType::F8) launch_flash<(int) KvType::F8>(a, rows, fgrid, st);
