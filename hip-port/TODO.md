@@ -6,33 +6,13 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Todos (higher priority first)
 
-- [ ] [dense][perf][qwen27] qwen35 dense speed, what is left after 2026-12-24 (see DONE; DFlash2: code ~74 tok/s, prose ~47):
-  * prefill is now ~70% MMQ (`mul_mat_q<type,96>`, IQ4_XS 16.5 s of a 43 s profiled 26k prompt): the general MMQ tuning
-    item below (`mul_mat_q`) applies (share measured before the 2026-12-24 MMQ pass, +4-6% served).
-  * decode attention after a long prompt: `decode_wmma_kernel` is ~570 us a call at 26k cells (16 a token, ~9 ms),
-    latency bound (~15 us a 32-cell chunk).  Prefetching the next chunk into registers made it slower (837 us); unexplored:
-    more splits/less LDS a block for more blocks in flight.
-  * `gqa_prompt_wmma.cuh` has the zero-P pattern the decode kernel had (DONE): a row gets P = 0 against the V of cells
-    past it, and which cells are loaded depends on the chunk length, so a cached and an uncached read of one prompt may
-    differ in the last bit (read in the code, not measured).  The fix would be the decode kernel's (VALU for partly seen
-    groups, skip unseen ones).
-  * drafted prose is ~47 tok/s (accepted 0.47) against code 74 (0.70).
-- [ ] [dense][perf][inkling2] what is left after the 2026-12-24 pass (see DONE):
-  * prefill (~2100 tok/s): `mul_mat_q` was ~45% of it before the 2026-12-24 MMQ pass (+1.5%; the general `mul_mat_q` item below), then the new
-    attention ~16%, the Q8 GEMM ~11%, `ctrl_down_prompt_kernel` ~5%.
-  * decode: `native_q8p_chain_gemv` (the Q8_0 projections) is the largest kernel, ~3.8 ms/token; 16-byte loads a lane in
-    the same chain order gave no speed (bit-identical, reverted), so it is not the load pattern.  Then the expert kernels
-    (IQ3 gate/up and down).  With DSpark, wider windows run that GEMV 3 columns a launch.
-  * the pack's DSpark drafter came from a Q8_0 GGUF rounded to BF16; the checkpoint's `mtp.safetensors` may accept more.
-    DFlash2 (`convert.py --dflash2`, incoai/Inkling-2-Mini-DFlash2) is untried on AMD: `inkling2_dflash2_parity` stops on
-    "fp4 dense: smem: invalid argument".
-  * not covered on HIP: nvfp4 / fp8 KV caches served, vision (mmproj), two slots, the NVFP4 pack the NAS runs,
-    `experts.cu`'s tile kernels (fault; only all-NVFP4 / all-MXFP8 packs would use them).
-- [ ] [perf][prefill] `mul_mat_q` (src/prefill/mmq), what is left after 2026-12-24 (see DONE).  Dense 5120x2816x4096 is ~50 TOPS
-  against ~92 raw int8 WMMA and ~78 with a scale epilogue; weight-tile loads are ~0.4-0.5 ms of ~2.5.  The inner loop is 12
-  WMMAs against ~48 cvt + ~50 mul/fma (the D4 scales, one per 32 values), so what remains is mostly the epilogue and the
-  load/compute barriers.  MoE launches of a few tiles spend as long in the stream-k fixup as in the products (unexplored).
-  Tools: `~/tmp/llama-ab/basalt-mmq/` (`mmqbench.cpp TYPE W K T [EXPERTS] [REPS] [--hash]`, `mk.sh`, `sweep.sh`, `ab.sh`).
+- [ ] [correctness][dense][qwen27] drafted greedy replies can differ from `spec 0` in the low bits again (seen 2026-12-25,
+  with and without that day's two attention commits; DONE "Drafting no longer changes greedy replies" had them identical).
+  `spec 0` repeats bit for bit.  DFlash2 runs differ from it by 1e-4..3e-3 in logprob from somewhere in tokens 10-160 on some
+  of 4 prompts, now and then in text; two identical drafted runs also differ (acceptance 53% vs 50%, so the window widths
+  vary run to run, which makes the width dependence intermittent).  Not yet located.  Repro:
+  `~/tmp/llama-ab/basalt-tune/det2.sh TAG BIN` (run under `llm sh`); the DONE entry's method (per-layer, per-row hashes in
+  `window_body`) should find the kernel.
 - [ ] [decision][kv][qwen4] the default `--kv` on AMD (needs the user): `fp16` is basalt's default for Qwen4-35B-A3B and
   Flash-Next, but here `int8` reads prompts 1.4x as fast, halves the K/V memory and costs KLD 0.0076 (DONE, "K/V formats").
   The local configs already set `int8`.
@@ -64,6 +44,24 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Deferred (parked on purpose)
 
+- [ ] [deferred][perf][prefill] `mul_mat_q` (src/prefill/mmq): dense 5120x2816x4096 is ~50 TOPS against ~92 raw int8 WMMA and
+  ~78 with a scale epilogue; weight-tile loads ~0.4-0.5 of ~2.5 ms.  It is 69% of qwen27's prefill kernel time and 44% of
+  inkling2's.  Why not now: no LDS bank conflict to remove (DONE 2026-12-25), and what is left is the D4 scale epilogue (~48
+  cvt + ~50 mul/fma per 12 WMMAs) and the load/compute barriers, which the 2026-12-24 passes already worked over.  Unexplored:
+  MoE launches of a few tiles spend as long in the stream-k fixup as in the products.  Tools: `~/tmp/llama-ab/basalt-mmq/`
+  (`mmqbench.cpp TYPE W K T [EXPERTS] [REPS] [--hash]`, `mk.sh`, `sweep.sh`, `ab.sh`).
+- [ ] [deferred][dense][perf][qwen27] qwen35 dense speed.  Prefill kernel time (16.7k tokens): `mul_mat_q` 68.8% (item above),
+  prompt attention 9.9%, mmvq 4.8%, gdn_chunk 2.6%: nothing but MMQ can give 5%.  Decode attention is latency bound (~15 us a
+  32-cell chunk; prefetching the next chunk was slower).  Drafted prose ~47 tok/s against code ~74 is acceptance (0.47 vs
+  0.70): needs a better drafter, not a kernel.
+- [ ] [deferred][dense][perf][inkling2] prefill (~2100 tok/s, 15.8k tokens, kernel time): `mul_mat_q` 43.9%, Q8 GEMM 10.9%,
+  attention 10.2%, `ctrl_down_prompt_kernel` 5.3% (emulated tf32 MMA: a WMMA rewrite cannot reach +5% overall), projections
+  4.2%.  Decode: `native_q8p_chain_gemv` ~3.8 ms a token, and 16-byte loads in the same chain order gave no speed.  Why not
+  now: no part clears 5% without MMQ-class work.
+- [ ] [deferred][feat][inkling2] **NEEDS USER (download)**: DFlash2 (incoai/Inkling-2-Mini-DFlash2) and the checkpoint's
+  `mtp.safetensors` (the pack's DSpark drafter came from a Q8_0 GGUF rounded to BF16, so it may accept more) are not on disk.
+  `inkling2_dflash2_parity` stops on "fp4 dense: smem: invalid argument".  Also not covered on HIP: the nvfp4 KV cache,
+  vision (mmproj), the NVFP4 pack the NAS runs, `experts.cu`'s tile kernels (fault; only all-NVFP4 / all-MXFP8 packs).
 - [ ] [deferred][perf][prefill][kv][qwen4] `--kv nvfp4` reads prompts ~40% slower than int8 (code-25k 2440 vs 4150 tok/s,
   2026-12-25): `split_d_nvfp4_kernel` / `prompt_attn_warp_kernel<2, true>` are the emulated MMA.  Why not now: nvfp4 is
   also the least accurate format measured (DONE, "K/V formats"), so it is only for a context that does not fit in int8.

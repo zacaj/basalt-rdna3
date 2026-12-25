@@ -357,7 +357,7 @@ squared-ReLU planes. Mistral 5's `prompt.cpp` calls go through this. Slow v1 (th
 shuffles and single buffering are the obvious costs. `moe_mxfp8_test` now registered on HIP (its host side uses a local E4M3 encoder:
 the host compiler cannot parse `hip_fp8.h`). `qwen4_mx8_prefill_parity` stays gated (needs a model/other shared memory).
 
-## inkling2 on HIP (2026-12-24; not in the default build's MODELS)
+## inkling2 on HIP (2026-12-24; in the default build's MODELS, so these six fail in a full run)
 
 Built with `inkling2`, the CPU and converter tests pass; `inkling2_tokenizer_test` and `inkling2_checkpoint_round_trip` skip (no
 pack). The GPU parity tests fail, investigated only as far as the failure lines:

@@ -840,3 +840,27 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 ## Startup
 
 - [x] qwen4 iq3 boot warning `fallback: dense_tc projection on native_mmvq (types 2 / 14, 32 / 8)`: suppressed on HIP in 45b8a0751 (dense_tc does not exist on AMD, so there is no fallback to report).  Checked by the commit, not yet by a boot.
+
+## Attention splits, prompt rows, LDS banks (2026-12-25)
+
+- [x] [dense][perf][qwen27] Decode attention: `decode_wmma_kernel` now takes one wave of blocks a tile
+  (`decode_wmma_splits`: 2 x WGPs / KV heads = 21 on this card, was 64).  Two ~60 KB blocks fit a WGP and each stages its
+  query rows, so a partial second wave runs alone.  16.7k cells 270 -> 203 us a call, 3k cells 69 -> 57 us.  qwen38-27b
+  served: undrafted code-25k decode 26.25 -> 27.7 tok/s (+5.6%), drafted code-25k ~+4-5% at equal acceptance, short code /
+  prose flat.  The 26k-cell case (was ~570 us a call) was not re-measured.
+- [x] [correctness][dense][qwen27] `gqa_prompt_wmma.cuh`: a row's bits no longer depend on the chunk length (the group of 16
+  cells a row sees partly is VALU fma; fp16 WMMA is an ulp off on zero x nonzero).  `gqa_attn_parity`'s "first N prompt rows
+  differ in a longer call" checks pass.  Prompt speed 716.6 -> 710.0 tok/s (A/B/B/A, -0.9%).
+- [note][perf] LDS bank conflicts looked for elsewhere (by strides and kernel times; the SQ LDS counters read 0 on this card):
+  `gemm_amd_wmma_kernel` (stride 36 words) none; `mmq` x loads (strides 76 / 84 ints) none, its weight Y rows (40 ints) ~2x on
+  the 128-bit loads only, not worth a change; inkling2 `attn_prompt_wmma_kernel` V staging puts a wave on 2 banks, and fixing
+  it was -2.7% of that kernel = -0.3% of prefill (841 / 843 -> 821 / 818 ms): not taken.
+- [x] [correctness][qwen4] `dec_commit_{parity,finisher,lazy}` failed in the full run: the 2026-12-24 determinism fix turned
+  fp contraction off in `gdn_commit.cu` / `gdn_window.cu` only, while qwen4exp's state-only commit, per-layer recurrence, lazy
+  and finisher kernels build the same step elsewhere.  The pragma now sits in the functions (`commit_pre_run`,
+  `gdn_step_norm_body`, `gdn_step_commit_block`); all three pass, and served qwen4 IQ3 MTP replies equal `spec 0`'s bit for
+  bit (4 prompts, 200 tokens, 72-80% accepted).
+- [note][correctness] Full `ctest -j1` 2026-12-25 (default MODELS): 429 ran, 22 failed: those three (fixed above), 12
+  museglimmer / pdl_order and `qsa_scores_parity` (known), 6 inkling2 GPU parity tests (the inkling2 entry in
+  KNOWN_FAILING_TESTS.md).  A `./build.sh` into an empty build folder succeeds.
+
