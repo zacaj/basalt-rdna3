@@ -6,12 +6,9 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Todos (higher priority first)
 
-- [ ] [correctness][mtp][qwen4] a reused slot still drafts very slightly differently (2026-12-24, after the fix in DONE):
-  text and accepted counts repeat, but after another prompt the first round's draft probability moves in the 4th decimal
-  (0.9427 / 0.9436) and, in one repeat, the learned threshold split mid-request (0.2994 / 0.3042).  So a slot's previous
-  request still leaves something a draft reads (suspects, not checked: the draft layer's cells in the slot's store, the
-  prompt-lookup drafter's index).  Repro: `~/tmp/llama-ab/basalt-swiftdet/drafts.py` against `serve` with prompt cache
-  and `adapt-swaps` off; log the drafts to a file (the engine's stderr does not reach the server log).
+- [ ] [correctness][batch][qwen4] With two requests running together (max-running 2), greedy replies differ from the
+  same requests alone (2026-12-24, 5 of 6; alone they repeat; the build before that day's drafter-cell fix does the
+  same).  Not yet split by drafting on / off.  Repro: `~/tmp/llama-ab/basalt-q4misc/slot/conc.sh` (IQ3_XXS pack).
 - [ ] [dense][perf][qwen27] qwen35 dense speed, what is left after 2026-12-24 (see DONE; DFlash2: code ~74 tok/s, prose ~47):
   * prefill is now ~70% MMQ (`mul_mat_q<type,96>`, IQ4_XS 16.5 s of a 43 s profiled 26k prompt): the general MMQ tuning
     item below (`mul_mat_q`) applies (share measured before the 2026-12-24 MMQ pass, +4-6% served).

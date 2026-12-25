@@ -748,6 +748,7 @@ private:
     bool solo_rule_on_ = false;
     bool solo_skip_on_ = false;   // mtp_skip: a round makes no drafts when the rule expects none to pay
     bool solo_skipped_ = false;   // the last solo round made none (its rows wait in the drafter's store)
+    bool solo_undrafted_ = false;   // the last kept solo window's rows are in no drafter store yet
     basalt::core::DraftRuleAdapt solo_rule_{};
     basalt::core::DraftRule solo_rule_now_{};   // the rule the last chain ran by
     std::chrono::steady_clock::time_point solo_w0_{};

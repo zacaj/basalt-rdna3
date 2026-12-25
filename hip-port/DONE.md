@@ -672,6 +672,12 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## MTP drafter
 
+- [x] [correctness][mtp][qwen4] A reused slot drafted very slightly differently (2026-12-24).  One drafter K/V cell was
+  never written: the first decode window after a prompt read asks for no draft, so the prompt's last row (cell 42 of a
+  43-token prompt) went to no store and kept what the slot's previous request had there (first draft 0.9427 after the same
+  prompt, 0.9436 after another).  `solo_window` now hands an undrafted solo window's rows to the drafter before the
+  next window replaces them (also covers later rounds that do not draft); A A A B A now gives 0.9448 every time.
+
 - [x] MTP drafting works on the 7900 XT: new pack `Qwen4-35B-A3B-IQ3_XXS-mtp.basalt` (reconverted from the UD-IQ3_XXS gguf with
   `convert.py --gguf ... --mtp-source /mnt/S980-A/export/mtp-qwen4-35b-a3b-bf16 --compat-bf16 --no-vision`, 62 s; the BF16 `mtp.*` tensors from
   `mtp_fetch.py fetch --repo Qwen/Qwen4-35B-A3B`).  `draft_attn_chunk` needed a one-buffer tile on AMD (two were 79 KiB of LDS).  Prompt p_a,

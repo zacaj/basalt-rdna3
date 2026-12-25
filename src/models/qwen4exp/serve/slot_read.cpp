@@ -133,6 +133,7 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     if (mtp_on) mtp.set_rope_offset(mtp.main_store(), vis_rope_offset(b));   // vis_set sets the slot store's offset
     read_no_split_ = own_table || sp.embd_rows != nullptr;
     make_view(view, b);
+    solo_undrafted_ = false;   // the read's windows take the row buffers
     sp.set_session(view);   // (it waits for the last read's warm-up of the PLE rows: the tokens below may go)
     if (tp.active) {
         make_tp_view(tp_rviews[(size_t) b], b);
@@ -258,6 +259,7 @@ bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t 
                                               batch_spec ? 0 : mtp.first_needed());
             if (own) mtp.set_ple_session(&rviews[(size_t) self.slot()]);
             if (!ok) return false;
+            solo_undrafted_ = false;
         }
         q += T;
         if (r.progress) r.progress((int) (q - a));

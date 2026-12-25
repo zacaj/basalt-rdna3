@@ -106,6 +106,7 @@ void Engine::warm_dflash2_commit() {
 // the batch windows run again: the verifier on the stage's own session, the PLE window the solo commits advanced back in the slot
 void Engine::solo_leave(std::string& e) {
     solo_dpos_ = -1;
+    solo_undrafted_ = false;   // batch windows and reads take the row buffers
     clear_solo_proposal();
     if (solo_bound_ == nullptr) {   // without slot sessions the windows ran on the main session: their commit lands now
         if (solo()) (void) ver.wait_commit(e);
@@ -227,6 +228,16 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     // entries (kPromoteMargin), and a saved routing profile also counts every row.
     if (r.n_tokens == ver.series_rows() && !peer.valid() && heat.empty())
         drive.d.usage_weight = (float) ver.solo_max_t() / (float) r.n_tokens;
+    // A window kept without a draft (the first after a prompt read; a round that does not draft) goes to the drafter now,
+    // before this window's rows replace it: its cells would otherwise keep what the store held there before.
+    if (std::exchange(solo_undrafted_, false) && owner == b && r.pos == solo_pos_ + solo_kept_) {
+        int32_t next[basalt::kernels::kVerifySegMaxT];
+        std::copy(solo_out, solo_out + solo_kept_ - 1, next);
+        next[solo_kept_ - 1] = r.tokens[0];
+        const int store = mtp_store_for_slot(b);
+        if (mtp.kept_end(store) != solo_pos_) mtp.drop_rows(store);   // skipped rounds' rows that do not lead up to it
+        if (!mtp.catch_up(store, ver.final_R_all(), next, solo_kept_, solo_pos_, e)) return {Status::Error, e};
+    }
     const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
     drive.d.usage_weight = 1.0f;
     ver.set_taps_hook(nullptr);
@@ -250,6 +261,7 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
 Result Engine::solo_kept(int keep) {
     std::string e;
     solo_kept_ = keep;
+    solo_undrafted_ = mtp_on && !df_on && keep > 0;
     if (solo_T_ > 1 && solo_own_) solo_cum(solo_b_).observe(solo_conf_, solo_T_ - 1, keep - 1);
     if (solo_rule_on_) solo_rule_.observe(solo_own_ ? solo_T_ - 1 : 0, solo_own_ ? keep - 1 : 0);
     if (solo_rule_on_ && solo_rule_.use_top1 && solo_T_ == 1) {   // a window without drafts: the target's confidence
@@ -270,6 +282,7 @@ Result Engine::solo_draft(int32_t anchor, int64_t pos, int n) {
     (void) n;
     std::string e;
     solo_n_ = 0;
+    solo_undrafted_ = false;   // every path below hands the window's rows on
     if (dm_on) return solo_draft_dmtp(anchor, pos);
     if (df_on) return solo_draft_block(anchor, pos);
     if (!mtp_on) return {Status::NotImplemented, "this model has no drafter"};
