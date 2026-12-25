@@ -687,6 +687,11 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
   Tried: no registration at all (1.3 s evicted, steady, but ~3 s more ffn per 16k chunk from staged pageable copies); a GTT-backed tier
   (`HSA_SVM_FOR_PAGED_MEM=0 HSA_USERPTR_FOR_PAGED_MEM=0` + `cudaHostAlloc`): the load hung (presumably `O_DIRECT` cannot target a GTT mapping),
   the VRAM tier fell to 4 experts a layer and GTT is capped at 62.6 GiB.  Same registration path: mistral5's tier.
+- [x] [perf][decode][dsv4][mtp] drafter `spec` sweep and confidence gate (2026-12-24): no change.  The gate already exists (each round takes the window
+  with the most expected tokens/ms from calibrated per-draft chances, `docs/models/deepseek41.md`); `--spec` only caps it.  Served t/s, median of 8
+  runs over two loads each in opposite order: code 38.0 / 37.5 / 34.3, prose 35.4 / 33.1 / 35.5 for spec 3 / 6 / 8 (spec 4, 4 runs: 35.5, 32.3);
+  acceptance 0.81-0.83 / 0.76 / 0.74-0.78 on code, 0.54-0.60 on prose.  Load-to-load spread (~10%) is as large as any difference.  `spec` is not a
+  `--config` key (the server refuses it): pass `--spec N` (the commented `"spec": 12` in the local mix128g config would not load).
 - [x] [correctness][dsv4] `ds41_attn_mqa_parity` `drafter f16/f32 T4` fused-Q8_1 mismatch (2026-12-24): not denormals, the divide.  The quantizer is
   built with fast math, the fused writers are not; `q8_1_fm.cuh`'s HIP `fm_div` now emits the fast-math sequence.  Parity tests of the files that include it pass.
 

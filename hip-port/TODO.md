@@ -51,11 +51,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [correctness][exl3][qwen4] EXL3 4.17: run a KLD comparison against IQ4_XS.  (The speed half is done: profiled and
   tuned 2026-12-24, level with IQ4_XS, see DONE, trellis packs.)
 - [ ] [perf][decode][qwen4] sm_80 mma "wide" GEMV kernels for multi-row windows (`native_mmvq_wide_*`, `native_gu_mma`, `iq4xs_mma`, `q80_mma`): AMD runs the multi-column dp4a fallbacks. NOT deferred: being measured via the served spec-3 profile (see below).
-- [ ] [perf][decode][dsv4] Decode CPU experts: ~28% of the profiled window is the GPU waiting. Pool bandwidth (engine's "TIER final" line): 7 workers 48 GB/s, 13 (auto)
-  61-63, 19 50. Raw AVX2 read on idle RAM: 1 thread 28, 8+ threads 75-79 GB/s (DDR5 running at 5800 MT/s, 93 theoretical). So the pool is at
-  ~80% with the right worker count: at most ~20% left there. Better lever: fewer CPU experts (more VRAM for the tier; 1.1 GiB free after load).
-  Not measured: spin vs compute inside the workers (no `perf` installed).
-- [ ] [perf][decode][dsv4][mtp] Drafter: prose accepts 0.45-0.58 (1.5-1.7 tokens a round) vs 0.71-0.84 on code. Sweep `spec` (commented out in the config) and any confidence gate.
 - [ ] [feat][mtp][qwen4] later: build the pack's MTP section from Strata's `mtp-Qwen4-35B-A3B-Q4_0.gguf` (blk.40, 4-bit experts) instead of basalt's Q2_0-from-BF16 and
   compare draft acceptance and decode speed.  Needs an importer to the `mtp.*` BF16 directory + manifest `tools/convert/mtp_fetch.py` writes
   (dequantize Q4_0, map blk.40.* / nextn.* names and check the layout against the HF tensors); the experts would still be requantized to Q2_0
@@ -128,6 +123,10 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Deferred (parked on purpose)
 
+- [ ] [perf][decode][dsv4] Decode CPU experts (~28% of the 2026-12-21 window is the GPU waiting): no lever left without a trade the user picks.
+  The VRAM tier cannot grow (peak 19.4-19.9 of 20.0 GiB, with the display on the card); a smaller `max-context` would free ~1.5 GiB of KV at most
+  in proportion.  The pool picks 13 workers itself (13: 19-20 ms/GB, 19: 25-31) and does ~55 GB/s of the 75-79 a raw read gets; what the workers do
+  with the rest needs `perf`.
 - [ ] [perf][decode][dsv4][exl3] **NEEDS USER (download)**: would EXL3 be a free win (decode cost absorbed by idle GPU time)?  There is no DeepSeek EXL3
   source on this machine (2026-12-24: models folders and the download log; the only EXL3 4.17 there is Qwen4), so it cannot be tried.
 - [ ] [perf][dsv4] **NEEDS USER (`perf`)**: per-function CPU profile (are the CPU expert workers spinning or computing?).  `perf` is not installed and
