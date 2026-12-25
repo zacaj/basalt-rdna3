@@ -40,7 +40,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
         the pool's on-demand backing (`kv_back`/`kv_trim`) and the split-GPU mode both assume resident cells and would need to learn the far range.
       * Value is low: int8 KV is ~0.95 GiB at 128K (docs/models/museglimmer.md), ~7.6 GiB at 1M, and `--gpu-mode split` already covers 1M.  Worth doing
         only if long context on one 12 GB card matters.  Mistral5 is the separate question (line below), on hold.
-- [ ] [feat][fmt][qwen4] Never measured on this card (no Qwen4-35B-A3B GGUF in these quants here): IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M, Q2_K, Q3_K, Q4_0, Q5_0, Q5_1, IQ4_NL (basalt has `Fmt<>` for all of these; Strata's RDNA file covers Q4_K/Q5_K/Q6_K/IQ4_XS/IQ3_S/Q8_0). If one turns up: convert with `--sections-from <IQ3 -mtp pack> --compat-bf16`, run the served A/B, check the tail list (`DM_PAIRS`) covers its gate/up+down pair.
 - [ ] [perf][prefill] `mul_mat_q` (src/prefill/mmq), what is left after 2026-12-24 (see DONE).  Dense 5120x2816x4096 is ~50 TOPS
   against ~92 raw int8 WMMA and ~78 with a scale epilogue; weight-tile loads are ~0.4-0.5 ms of ~2.5.  The inner loop is 12
   WMMAs against ~48 cvt + ~50 mul/fma (the D4 scales, one per 32 values), so what remains is mostly the epilogue and the
@@ -142,6 +141,10 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [deferred][perf][prefill][glimmer] **TODO: fp16 prompt GEMM.** The prompt GEMM (`native_q4k_mmq_kernel`) is 89% of prefill at ~34 TOPS; its per-sub-block scale/min epilogue is about a third of its time (53 TOPS with it stubbed out). Idea: dequantize the Q4_K weights to fp16 in the LDS staging (q * sc is at most 945, exact in fp16; fold dm.x / dm.y) and run plain fp16 WMMA against fp16 activations with fp32 accumulation: no epilogue, no activation quantize pass, more precise activations; est. +15-25% (dequant costs 15-20%). Risks: prefill numerics differ from decode's int8 dp4a math (KV cache rounding), a new kernel plus an activation conversion pass; re-check KLD and the long-context identity tests (`glim_code.sh`-style) after. Other GEMM ideas: 128x64 tiles / 8 waves (211 VGPRs + scratch today).  Superseded while MMQ is on (see the Glimmer item under Features).
   Deferred 2026-12-24: MMQ is the default for Glimmer prompt windows (`BASALT_GLIMMER_MMQ=0` turns it off) and the LDS-tiled
   path this would rewrite only runs without it.
+- [ ] [deferred][feat][fmt][qwen4] Never measured on this card: IQ2_XS, IQ1_M, Q2_K, Q3_K, Q4_0, Q5_0, Q5_1 experts
+  (no local Qwen4-35B-A3B GGUF with them; basalt has `Fmt<>` for all).  If one turns up: convert with `--sections-from
+  <IQ3 -mtp pack> --compat-bf16`, run the served A/B, check the tail list (`DM_PAIRS`) covers its gate/up+down pair.
+  Deferred 2026-12-24: no weights to measure (IQ2_XXS / IQ2_S / IQ4_NL are measured, see DONE).
 - [ ] [deferred][feat][fmt][qwen4] IQ3_XXS's own tail is also formats-off (down IQ3_S/21 is not in DM_D_FMTS) but silent: every expert is resident there, so it does not matter.
   Deferred 2026-12-24: still so (`DM_D_FMTS` has no 21).  It only picks the path for experts outside VRAM, never the output;
   revisit if an IQ3_XXS setup stops fitting every expert.

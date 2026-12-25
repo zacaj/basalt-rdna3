@@ -451,6 +451,12 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Decode
 
+- [x] [feat][fmt][qwen4] IQ2_XXS / IQ2_S / IQ4_NL / IQ3_XXS experts measured (2026-12-24, VAL-APEX-NanoPlus-V3 GGUF as
+  a thin pack, weights on the SSD).  It did not load: mixed gate/up types (IQ2_S gate + IQ2_XXS up) had grouped kernels
+  for 2560-wide layers only; 219fe3ce7 adds 2048.  Served, int8 KV: code ~182 tok/s drafted (accept 0.74) / 107
+  undrafted, prose ~127 / 107, code-25k ~180 / 103, prompt ~3800; greedy drafted text = undrafted.  On the 3TB-D HDD
+  the load does not finish in minutes (the n-gram table is read at random): copy such a GGUF to an SSD first.
+
 - [x] [correctness][exl3][qwen4] KLD of EXL3 4.17 against IQ4_XS (2026-12-24).  Reference: Q8_0 experts grafted onto the
   IQ3 base's dense (BF16 dense does not load); 15996 rows of doc / C++ / Python / notes text, reference ppl 6.216.
   Forced-score KLD to the reference (nats), lower is better:
