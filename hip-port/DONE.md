@@ -451,6 +451,22 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Decode
 
+- [x] [perf][decode][glimmer][kv] Tree windows on the flash attention kernel (2026-12-24, 431b30f51).  Drafted decode's
+  tree windows still ran `attn_mma_kernel` (one row a block); on a 25k prompt it was 43% of decode kernel time (800 us a
+  call), not the 7-8% measured on short ones.  `attn_flash_kernel` now takes them: stages reaching the window's keys (or
+  read only partly by a row) are staged and read row by row with other keys zeroed, so a tree row has the bits of the
+  one-row window over its path (`museglimmer_attn_parity`, new tree cases against an FP64 reference and that window).
+  Served, `spec 12`, INT8, old/new/(spec 0)/new/old, compared at equal acceptance: code-25k 33.5 -> 50 tok/s at 0.18
+  (+50%; 62 at 0.24), code +6%, prose +8%.  Plain (`spec 0`) paths are unchanged.
+  Drafted greedy replies still differ from `spec 0` (they did before too): mostly the Q4_K WMMA matvec taken from 3
+  columns; with `BASALT_Q4K_WMMA=0` two of three replies match exactly, but drafted speed falls to 14-25 tok/s, so a
+  width-free product is not an option there.  The third reply's cause was not traced.
+- [x] [feat][glimmer][fmt] Muse Glimmer 1.5 from the Q4_K GGUF (status item, closed 2026-12-24): logits vs llama.cpp
+  (KLD 5.8e-4 / 6e-5), DFlash 2 from `dspark/gguf`, WMMA Q4_K kernels, MMQ prompt windows, flash attention; plan and
+  notes in `glimmer-q4k-plan.md` / `plan-glimmer-perf.md`.  `--kv nvfp4` runs (parity and recall, items above).  Added:
+  a converter unit test (`tools/convert/test_convert_museglimmer_gguf.py`, a99aa1f6b) and STQ packs refused at load
+  instead of on their first prompt (918dff820).  Left: the Deferred Glimmer items in TODO.md.
+
 - [x] [correctness][hip][mistral5] decode windows are bitwise invariant to their row count; `--diag-batch-check` passes
   (2026-12-24).  One cause: NemoChonk's Q4_K matrices, which `native_mmvq` runs on the WMMA kernel from 3 columns when
   `n_out` > 512, with another summation order (73-80% of outputs differ; `mmvq_multi_parity` only used 512 rows out, so it

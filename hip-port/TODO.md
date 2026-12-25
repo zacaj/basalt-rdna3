@@ -43,11 +43,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
         the pool's on-demand backing (`kv_back`/`kv_trim`) and the split-GPU mode both assume resident cells and would need to learn the far range.
       * Value is low: int8 KV is ~0.95 GiB at 128K (docs/models/museglimmer.md), ~7.6 GiB at 1M, and `--gpu-mode split` already covers 1M.  Worth doing
         only if long context on one 12 GB card matters.  Mistral5 is the separate question (line below), on hold.
-- [ ] [perf][decode][glimmer][kv] Flash attention: tree windows and batched segments fall back to the decode kernels
-  (`attn_mma_kernel`, on ptx_compat's emulated m16n8k16).  (The kernel test and the fp8/nvfp4 caches were done 2026-12-24.)
-  Tree windows matter: drafted decode on a 25k prompt (spec 12, rocprofv3, 2026-12-24) spends ~6 s of its attention time there
-  on an int8 KV and ~13 s on nvfp4 (`attn_mma_kernel<1,3,16>` 5.6 ms a launch), against ~10-13 s in the flash kernel; served
-  code-25k is 41 / 37 tok/s on int8, 31 / 25 on nvfp4 (two runs).  Next step: tree masks in `attn_flash_kernel`.
 - [ ] [correctness][exl3][qwen4] EXL3 4.17: run a KLD comparison against IQ4_XS.  (The speed half is done: profiled and
   tuned 2026-12-24, level with IQ4_XS, see DONE, trellis packs.)
 - [ ] [perf][decode][qwen4] sm_80 mma "wide" GEMV kernels for multi-row windows (`native_mmvq_wide_*`, `native_gu_mma`, `iq4xs_mma`, `q80_mma`): AMD runs the multi-column dp4a fallbacks. NOT deferred: being measured via the served spec-3 profile (see below).
@@ -56,10 +51,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   (dequantize Q4_0, map blk.40.* / nextn.* names and check the layout against the HF tensors); the experts would still be requantized to Q2_0
   unless the converter learns a Q4_0 expert blob (the engine's `mtp/experts` layout is Q2_0 only).  Basalt's way (BF16 -> Q2_0) goes first.
   2026-12-24: the same importer would let `convert.py --for-pack` take an MTP GGUF as a `--drafter-file` (see DONE).
-- [ ] [feat][glimmer] implement chunked prompt eval from NVFP4 code for Q4, check for other features missing from Q4
-- [ ] [feat][glimmer] consider IQ4,EXL3,STQ quants instead of Q4 for less VRAM use / better speed
-- [ ] [feat][glimmer][fmt] Muse Glimmer 1.5 runs on HIP from the **Q4_K GGUF** only (`convert.py --gguf Muse-Glimmer-1.5-30B-INT4-Q4_K-meta-models.gguf --no-vision [--dspark dflash-...gguf] --out X.basalt`; plan, measurements and design notes in `hip-port/glimmer-q4k-plan.md`). NVFP4 and STQ packs stay unsupported (no FP4 matrix cores; STQ kernels are stubs). Done on the Q4_K route: logits vs llama.cpp (KLD 5.8e-4 / 6e-5), DFlash 2 drafter from `dspark/gguf`, WMMA Q4_K kernels (3+ columns; 2 columns are faster on dp4a), LDS-tiled prompt GEMM, 128-row prompt windows, native-WMMA flash attention for prompt windows. Now (7900 XT, int8 KV): prompt ~559 tok/s (llama.cpp 886), decode 32 plain / `--spec 12-16` 55-57 prose, 87-92 code (llama.cpp with the drafter 46 / 61). 2026-12-22: decode attention moved to the flash kernel, +14-36% plain (see `plan-glimmer-perf.md`). Prompt windows moved to MMQ: ~523 -> ~635 tok/s; the fp16 prompt GEMM item above is superseded while MMQ is on.  Unsupported on this route: see the item below.
-  - [ ] [feat][glimmer] Unsupported on this route: vision, gpu-mode split, `--kv nvfp4` untested; a converter unit test for `arch/museglimmer.py`; prefill windows are capped at 128 rows (drafter ring / head scratch sizing).
 - [ ] [feat][fmt][qwen4] Never measured on this card (no Qwen4-35B-A3B GGUF in these quants here): IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M, Q2_K, Q3_K, Q4_0, Q5_0, Q5_1, IQ4_NL (basalt has `Fmt<>` for all of these; Strata's RDNA file covers Q4_K/Q5_K/Q6_K/IQ4_XS/IQ3_S/Q8_0). If one turns up: convert with `--sections-from <IQ3 -mtp pack> --compat-bf16`, run the served A/B, check the tail list (`DM_PAIRS`) covers its gate/up+down pair.
 - [ ] [perf][prefill] `mul_mat_q` (src/prefill/mmq), what is left after 2026-12-24 (see DONE).  Dense 5120x2816x4096 is ~50 TOPS
   against ~92 raw int8 WMMA and ~78 with a scale epilogue; weight-tile loads are ~0.4-0.5 ms of ~2.5.  The inner loop is 12
@@ -162,9 +153,20 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [deferred][feat] `vmm::alloc_host` all-devices form is a stub on HIP.
   Deferred 2026-12-24: HIP has no host VMM (`alloc_host` returns nullptr in every form); both callers (`ram_load.cpp`,
   `expert_tier_direct.cpp`) fall back to registration / `cudaHostAlloc`.
-- [ ] [deferred][perf][glimmer] drafted decode, solo: the verify windows use tree drafting, so their rows read their own keys and
-  run `attn_mma_kernel<1,2,16>` (one row a block, ~105 us a layer), not the flash kernel: 7-8% of kernel time on 2026-12-24,
-  so even twice as fast is under 5% of t/s.
+- [ ] [deferred][perf][prefill][glimmer] chunked prompt eval for Q4_K (NVFP4's layer-major 2048-row path).  Parked
+  2026-12-24: the Q4_K prompt read is 77% MMQ with the GPU 94% busy, and 256-row windows instead of 128 measured only
+  +3.4% (637 vs 616 tok/s, cold code-25k), so a 2048-row path is worth at most ~7% and needs `attn_prompt` on HIP, Q4_K
+  products and the drafter commit in `PromptPath`, and ~400 MB of chunk buffers.  256 rows alone is not worth its VRAM
+  (2026-12-22: no longer fits max-context 180000); 512 fails the load probe (q8_1 quantize takes 320 columns).
+- [ ] [deferred][feat][glimmer] **NEEDS USER (download)**: vision on the Q4_K route.  No mmproj is on disk, the converter
+  takes none for muse-glimmer and the loader marks Q4_K packs text only (`image_token = -1`); museglimmer's vision path has
+  not run on HIP (`museglimmer_vision_pack` skips without a pack).  `gpu-mode split` is untested (one card here).
+- [ ] [deferred][feat][glimmer] a smaller Glimmer quant than Q4_K (14.6 GiB).  Looked 2026-12-24, nothing on disk is
+  smaller: unsloth's UD-IQ4_XS GGUF is 14.59 GiB (11.1 GiB of it still Q4_K); the STQ 3.50bpw pack is 15.3 GiB and its
+  kernels are stubs on HIP (now refused at load); no EXL3 source and no museglimmer EXL3 path.  **NEEDS USER (download)**
+  for an IQ3-class GGUF, which also needs per-tensor types in the Q4_K route.
+- [ ] [deferred][perf][glimmer] flash attention for batched segments (`max-running` > 1 drafting windows, `kv.at.n > 0`):
+  they still take `attn_mma_kernel`.  Tree windows moved 2026-12-24 (DONE); the Glimmer config here runs one request.
 - [ ] [deferred][perf][glimmer] `attn_prompt` on HIP runs `attn_decode` per row and upstream's staged-KV prompt path is bypassed (15
   `prompt staged` checks in `museglimmer_kv_nvfp4_parity` fail by design).  Parked 2026-12-24: no pack that runs on this card reaches it.
   `attn_prompt` serves only non-Q4_K packs; the STQ pack here loads and fails on the first prompt ("STQ-Trellis packs are not supported
