@@ -3,6 +3,8 @@
     python3 tools/convert/dspark_graft.py --mtp mtp.safetensors --config config.json \
         --into PACK.basalt --undo-dir DIR
     python3 tools/convert/dspark_graft.py --gguf dspark-Inkling-2-Mini-Q8_0.gguf --into PACK.basalt --undo-dir DIR
+    python3 tools/convert/dspark_graft.py --dflash2 Inkling-2-Mini-DFlash2/ --config config.json \
+        --into PACK.basalt --undo-dir DIR [--replace]
     python3 tools/convert/dspark_graft.py --roll-back --into PACK.basalt --undo-dir DIR
 
 The checkpoint converter writes the drafter's tensors into the pack's `gguf` section as `dspark.*`.
@@ -17,12 +19,17 @@ tensors are widened, and the padded vocabulary rows of `markov.w1.weight` are dr
 A drafter GGUF (llama.cpp's `dflash` architecture with the unfolded markov head: dspark_fuse, joint_proj,
 dspark_hidden_out) gives the same tensors under its own names. Its quantized matrices are dequantized and
 rounded to BF16, so such a drafter proposes a little differently from the checkpoint's.
+
+--dflash2 adds a DFlash 2 block drafter (incoai/Inkling-2-Mini-DFlash2) as `dflash2.*` in a `dflash2/weights` section,
+converted as `convert.py --checkpoint --dflash2` converts it; --config is the model's config.json.  --replace first drops
+the pack's DSpark drafter from its meta (its bytes stay in the file).
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import multiprocessing
 import pathlib
 import struct
 import sys
@@ -136,8 +143,9 @@ GGUF_GLOBAL = {
 GGUF_LAYER = {"post_attention_norm.weight": "ffn_norm.weight", "attn_k_ctx_norm.weight": "attn_k_ctx_norm.weight"}
 
 
-def open_pack(pack: Path, undo_dir: Path) -> tuple[dict, dict, int]:
-    """(meta, its gguf_kv, the pack's vocabulary size) of an inkling2 pack without a drafter."""
+def open_pack(pack: Path, undo_dir: Path, replace: bool = False) -> tuple[dict, dict, int]:
+    """(meta, its gguf_kv, the pack's vocabulary size) of an inkling2 pack without a drafter; `replace` drops a DSpark
+    drafter from the meta."""
     if undo_dir.exists():
         die(f"undo directory exists: {undo_dir}")
     m = ModelFile(str(pack))
@@ -145,8 +153,16 @@ def open_pack(pack: Path, undo_dir: Path) -> tuple[dict, dict, int]:
     if meta.get("arch") != "inkling2":
         die(f"{pack}: not an inkling2 pack")
     kv = meta.setdefault("gguf_kv", {})
+    if "inkling2.dflash2.block_count" in kv:
+        die(f"{pack}: already carries a DFlash 2 drafter")
     if "inkling2.dspark.block_count" in kv:
-        die(f"{pack}: already carries a DSpark drafter")
+        if not replace:
+            die(f"{pack}: already carries a DSpark drafter")
+        for k in [k for k in kv if k.startswith("inkling2.dspark.")]:
+            del kv[k]
+        for name in [n for n in meta["tensors"] if n.startswith("dspark.")]:
+            del meta["tensors"][name]
+        meta.pop("dspark", None)
     tokens = kv.get("tokenizer.ggml.tokens")
     if not isinstance(tokens, list) or not tokens:
         die(f"{pack}: meta has no tokenizer vocabulary")
@@ -258,13 +274,15 @@ def gguf_source(path: Path, n_vocab: int):
     return dspark_kv(mc), read()
 
 
-def write_drafter(pack: Path, undo_dir: Path, meta: dict, source: Path, geometry: dict, tensors, form_note: str) -> None:
+def write_drafter(pack: Path, undo_dir: Path, meta: dict, source: Path, geometry: dict, tensors, form_note: str,
+                  kind: str = "dspark") -> None:
     """Append the drafter's section to `pack` and point meta at it, then read it back."""
+    section_name = kind + "/weights"
     kv = meta["gguf_kv"]
     entries: dict[str, dict] = {}
     digests: dict[str, str] = {}
     with tempfile.TemporaryDirectory(prefix="basalt_dspark_graft_", dir=str(pack.parent)) as tmp:
-        section = Path(tmp) / "dspark.section"
+        section = Path(tmp) / (kind + ".section")
         with section.open("wb") as out:
             for name, form, shape, data in tensors:
                 pos = out.tell()
@@ -272,32 +290,61 @@ def write_drafter(pack: Path, undo_dir: Path, meta: dict, source: Path, geometry
                 off = out.tell()
                 out.write(data)
                 entries[name] = {"type": form, "type_id": TYPE_IDS[form], "shape": shape,
-                                 "bytes": len(data), "offset": off, "section": SECTION}
+                                 "bytes": len(data), "offset": off, "section": section_name}
                 digests[name] = hashlib.sha256(data).hexdigest()
         meta["tensors"].update(entries)
         kv.update(geometry)
-        meta["dspark"] = {"source": source.name, "form": form_note, "section": SECTION}
+        meta[kind] = {"source": source.name, "form": form_note, "section": section_name}
         for s in meta.get("sources", []):
             if isinstance(s, dict) and s.get("path") == source.name:
                 break
         else:
-            meta.setdefault("sources", []).append(source_record(source))
+            if source.is_file():
+                meta.setdefault("sources", []).append(source_record(source))
         new_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         try:
-            append_section(str(pack), SECTION, str(section), new_meta, str(undo_dir))
+            append_section(str(pack), section_name, str(section), new_meta, str(undo_dir))
         except (ValueError, OSError, FileExistsError) as e:
             die(str(e))
 
     m = ModelFile(str(pack))
-    if not m.verify(SECTION) or not m.verify("meta"):
+    if not m.verify(section_name) or not m.verify("meta"):
         die(f"{pack}: the new section does not read back as written; --roll-back puts the file back")
-    blob = m.read(SECTION)
+    blob = m.read(section_name)
     for name, entry in entries.items():
         got = blob[entry["offset"]:entry["offset"] + entry["bytes"]]
         if hashlib.sha256(got).hexdigest() != digests[name]:
             die(f"{pack}: {name} reads back differently; --roll-back puts the file back")
-    print(f"done: {pack} carries {len(entries)} dspark tensors in {SECTION}, "
+    print(f"done: {pack} carries {len(entries)} {kind} tensors in {section_name}, "
           f"{pack.stat().st_size / (1 << 30):.2f} GiB")
+
+
+def dflash2_source(folder: Path, config: Path, n_vocab: int, pool):
+    """(geometry kv, (name, form, pack shape, bytes) per tensor) from a DFlash2DraftModel directory, converted by the
+    checkpoint converter's own class."""
+    ck = json.loads(config.read_text(encoding="utf-8"))
+    text = ck.get("text_config") or {}
+    if int(text.get("unpadded_vocab_size", 0)) != n_vocab:
+        die(f"{config}: unpadded vocabulary differs from the pack's {n_vocab} tokens")
+    d = I.Dflash2(folder, argparse.Namespace(text=text))
+
+    def read():
+        for name, t in d.tensors.items():
+            data = b"".join(d.chunks(name, pool)) if t.type_name == "Q8_0" else d.float_bytes(name)
+            assert len(data) == t.expected_bytes(), name
+            yield name, t.type_name, [int(x) for x in t.ne], data
+
+    return d.kv(), read()
+
+
+def graft_dflash2(folder: Path, config: Path, pack: Path, undo_dir: Path, replace: bool) -> None:
+    if not folder.is_dir() or not config.is_file():
+        die(f"missing input: {folder} or {config}")
+    meta, _, n_vocab = open_pack(pack, undo_dir, replace)
+    with multiprocessing.Pool() as pool:
+        geometry, tensors = dflash2_source(folder, config, n_vocab, pool)
+        write_drafter(pack, undo_dir, meta, folder, geometry, tensors,
+                      "projections Q8_0 from BF16, norms and conv base kernels F32, selector BF16", kind="dflash2")
 
 
 def graft(mtp: Path, config: Path, pack: Path, undo_dir: Path) -> None:
@@ -323,6 +370,8 @@ def main() -> None:
     ap.add_argument("--mtp", metavar="FILE", help="the checkpoint's mtp.safetensors")
     ap.add_argument("--config", metavar="FILE", help="the checkpoint's config.json (its mtp_config)")
     ap.add_argument("--gguf", metavar="FILE", help="a DSpark drafter GGUF, in place of --mtp and --config")
+    ap.add_argument("--dflash2", metavar="DIR", help="a DFlash 2 drafter directory, in place of --mtp (needs --config)")
+    ap.add_argument("--replace", action="store_true", help="with --dflash2: drop the pack's DSpark drafter")
     ap.add_argument("--into", metavar="PACK.basalt", required=True, help="the inkling2 pack to add the drafter to")
     ap.add_argument("--undo-dir", metavar="DIR", required=True, help="a new directory for what --roll-back restores")
     ap.add_argument("--roll-back", action="store_true", help="restore the pack as it was before --into")
@@ -340,6 +389,13 @@ def main() -> None:
             die(str(e))
         print(f"done: {pack} is back to {pack.stat().st_size} bytes")
         return
+    if a.dflash2:
+        if a.mtp or a.gguf or not a.config:
+            ap.error("--dflash2 takes --config and no --mtp or --gguf")
+        graft_dflash2(Path(a.dflash2), Path(a.config), pack, undo, a.replace)
+        return
+    if a.replace:
+        ap.error("--replace goes with --dflash2")
     if a.gguf:
         if a.mtp or a.config:
             ap.error("--gguf replaces --mtp and --config")
