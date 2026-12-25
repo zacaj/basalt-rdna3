@@ -115,7 +115,7 @@ void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, in
     }
     check_prior("gqa decode attention dev");
     const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
-    const int gx = decode_splits(n_chunks);
+    const int gx = decode_wmma() && ntl == 1 ? decode_wmma_splits(n_chunks, n_kv) : decode_splits(n_chunks);
     const float scale = 1.4426950408889634f / sqrtf(256.0f);
     const DevDecSegs segs{meta, kv, kv_stride, max_cells};
     const dim3 grid((unsigned) gx, (unsigned) n_kv, (unsigned) total_tiles);

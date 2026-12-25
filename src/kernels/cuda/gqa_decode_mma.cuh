@@ -574,8 +574,23 @@ inline bool decode_wmma() {
     }();
     return on;
 }
+
+// decode_wmma_kernel's splits: one wave of blocks a tile.  A block takes ~60 KB of LDS, so two run on a WGP (which HIP
+// counts as a multiprocessor) at once, and every block stages its query rows: fewer, longer blocks are faster, and a
+// partial wave runs alone (qwen27 on 84 places, 16.7k cells: 64 splits x 4 KV heads 270 us, 63 240, 32 270, 21 203;
+// 3k cells: 64 69 us, 21 57).  n_kv and the card alone decide it, so a row keeps its bits whatever shares its launch.
+inline int decode_wmma_splits(int n_chunks, int n_kv) {
+    static const int places = [] {
+        int dev = 0, wgps = 0;
+        return cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&wgps, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess
+                   ? 2 * wgps : 0;
+    }();
+    const int one_wave = places > 0 ? std::max(1, places / n_kv) : kDecSplits;
+    return std::max(1, std::min(std::min(one_wave, kDecSplits), n_chunks));
+}
 #else
 constexpr bool decode_wmma() { return false; }
+inline int decode_wmma_splits(int n_chunks, int) { return decode_splits(n_chunks); }
 #endif
 
 template <int HD, bool I8, bool F4, class SegView = DecSegs>
@@ -622,7 +637,8 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
                  const float* gate_q = nullptr, uint16_t* gated16 = nullptr, bool wide = false) {
     check_prior("gqa decode attention");
     const float scale = 1.4426950408889634f / sqrtf((float) HD);
-    const int gx = decode_splits(wide ? std::max(1, n_chunks / 4) : n_chunks);
+    const bool wmma = HD == 256 && segs.r[0].causal && !wide && decode_wmma();
+    const int gx = wmma ? decode_wmma_splits(n_chunks, n_kv) : decode_splits(wide ? std::max(1, n_chunks / 4) : n_chunks);
     int tiles_max = 0;
     for (int k = 0; k < segs.n; ++k)
         tiles_max = std::max(tiles_max, ((segs.row0[k + 1] - segs.row0[k]) * (n_head / n_kv) + 15) / 16);
@@ -636,7 +652,6 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
             else want_ntl2 = ensure_decode_dyn_smem<HD, false, false>(smem2);
         }
     }
-    const bool wmma = HD == 256 && segs.r[0].causal && !wide && decode_wmma();
     const int ntl = want_ntl2 && !wmma ? 2 : 1;
     for (int k = 0; k < segs.n; ++k) {
         const int tiles = ((segs.row0[k + 1] - segs.row0[k]) * (n_head / n_kv) + 15) / 16;
