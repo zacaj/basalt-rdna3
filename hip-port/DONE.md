@@ -451,6 +451,22 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Decode
 
+- [x] [correctness][hip][mistral5] decode windows are bitwise invariant to their row count; `--diag-batch-check` passes
+  (2026-12-24).  One cause: NemoChonk's Q4_K matrices, which `native_mmvq` runs on the WMMA kernel from 3 columns when
+  `n_out` > 512, with another summation order (73-80% of outputs differ; `mmvq_multi_parity` only used 512 rows out, so it
+  passed).  mistral5's window products (`mx8`, the latent projections) now call `native_mmvq_width_free`, except in a
+  window with no head (a short prompt chunk, which keeps the WMMA kernel: 16 rows read ~10% faster with it).  Q3_K, Q5_K
+  and Q6_K were already width-free.  `mmvq_multi_parity` got mistral5-shaped cases (all pass).  Verified: per-op and
+  per-block row hashes of `--spec 0` and `--spec 4` match (14916 block rows, 40 positions' logits), and
+  `--diag-batch-check` passes with 2 slots (288 windows) and 4 (672).  Served NemoChonk, old/new alternated, median of 6:
+  code 122.0 -> 121.6, prose 110.8 -> 109.1 tok/s (acceptance varies, noise), 25k prompt and 184-token prompts unchanged.
+  Expert placement still changes the bits (CPU and GPU experts round differently), so compare with `--diag-tier-frozen`.
+  Also seen: the collapsed-huge-page RAM tier (c8963e3b4) loads and serves fine on mistral5 (29 spans, same speeds).
+  Method: `~/tmp/llama-ab/basalt-m5/` (`trace.sh`, `cmp.py`, `cmpop.py`, `bc.sh`, `bench.sh`).
+- [x] [feat][mistral5][mxfp8] Carnelian v2026.12.6 (2026-12-24, release notes only): nothing to port as is.  Its gains are
+  `NCX_*` switches of its Strata-based `strata-nemochonk` engine on a 7900 XTX (+9% decode by default; up to +62% with
+  opt-in, not bit-exact kernels: GDP/WY fused, WMMA attention and wave32 BF16 WMMA prefill).  Basalt's sparse attention and
+  window GEMMs are already native WMMA; the one related cost left in basalt's prefill is the GDP scan (Deferred).
 - [x] [perf][decode][qwen4] Re-profile against Strata, and the K-quant weight unpack (2026-12-24, IQ3_XXS pack, 7900 XT).
   Covers the items "other Strata deltas", "fewer/larger small_q80 launches", "Q6K decode" and "emulated m16n8 MMA helpers".
   * Profiling trap: basalt runs two streams, so summed kernel durations overcount (512-row Q8_0 calls read 6.2 us summed,

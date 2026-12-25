@@ -61,20 +61,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [feat][glimmer][fmt] Muse Glimmer 1.5 runs on HIP from the **Q4_K GGUF** only (`convert.py --gguf Muse-Glimmer-1.5-30B-INT4-Q4_K-meta-models.gguf --no-vision [--dspark dflash-...gguf] --out X.basalt`; plan, measurements and design notes in `hip-port/glimmer-q4k-plan.md`). NVFP4 and STQ packs stay unsupported (no FP4 matrix cores; STQ kernels are stubs). Done on the Q4_K route: logits vs llama.cpp (KLD 5.8e-4 / 6e-5), DFlash 2 drafter from `dspark/gguf`, WMMA Q4_K kernels (3+ columns; 2 columns are faster on dp4a), LDS-tiled prompt GEMM, 128-row prompt windows, native-WMMA flash attention for prompt windows. Now (7900 XT, int8 KV): prompt ~559 tok/s (llama.cpp 886), decode 32 plain / `--spec 12-16` 55-57 prose, 87-92 code (llama.cpp with the drafter 46 / 61). 2026-12-22: decode attention moved to the flash kernel, +14-36% plain (see `plan-glimmer-perf.md`). Prompt windows moved to MMQ: ~523 -> ~635 tok/s; the fp16 prompt GEMM item above is superseded while MMQ is on.  Unsupported on this route: see the item below.
   - [ ] [feat][glimmer] Unsupported on this route: vision, gpu-mode split, `--kv nvfp4` untested; a converter unit test for `arch/museglimmer.py`; prefill windows are capped at 128 rows (drafter ring / head scratch sizing).
 - [ ] [feat][fmt][qwen4] Never measured on this card (no Qwen4-35B-A3B GGUF in these quants here): IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M, Q2_K, Q3_K, Q4_0, Q5_0, Q5_1, IQ4_NL (basalt has `Fmt<>` for all of these; Strata's RDNA file covers Q4_K/Q5_K/Q6_K/IQ4_XS/IQ3_S/Q8_0). If one turns up: convert with `--sections-from <IQ3 -mtp pack> --compat-bf16`, run the served A/B, check the tail list (`DM_PAIRS`) covers its gate/up+down pair.
-- [ ] [correctness][hip][mistral5] decode windows are not bitwise invariant to their row count, so `--diag-batch-check` fails on HIP
-      (every window: logits differ, median 0.7, max 4; a pick differs in 14 of 288) and `docs/architecture/batching.md`'s bitwise claim
-      does not hold here.  Not a slot bug: one session's 3-row window against the same 3 rows fed one at a time differs by 0.6 too.
-      Kernels round by column count (block 0 already differs by 1e-7), and the q8_1 rounding of the second sparse attention's output
-      and of the MoE latents grows that.  Fix = row-count-invariant products; only worth it if exact replay matters (see DONE,
-      2026-12-24, for the method).
-      Its sparse attention is not the zero-operand case (masked keys load zero V).  Not tried: the whole engine with
-      `-ffp-contract=on` (the parity test under it: see the frozen-hash item).
-- [ ] [feat][mistral5] kv streaming (`--kv-resident`).  Checked 2026-12-23 (code only): not in basalt's mistral5 (flag not accepted; `--kv fp8|int8` only).  Low need:
-      the pool is ~6.4 KB a position (docs/models/mistral5.md), ~0.8 GiB at 128K, ~6.4 GiB at 1M.  If wanted it is the same work as the Glimmer note above (a far-cells view
-      in the sparse attention, a pinned alloc beside the pool, `kv_back`/`kv_trim` learning the far range).  Strata's NemoChonk has none either (KV quant bf16/q8_0/q4_0,
-      a KV split across two GPUs, elastic VRAM); its `--kv-resident` for Inkling (docs/BATCHING.md: a 32K window in VRAM, each slot's whole K/V pinned in RAM) is the design reference.
-- [ ] [feat][mistral5][mxfp8] check https://github.com/android-imdad/Carnelian/releases/tag/v2026.12.6, see if any of their mistral optimizations are useful to adapt to basalt
-- [ ] [correctness][mistral5] `mistral5_kernels_parity` passes on HIP after the Dec 20 rebase, but three NVIDIA-frozen hash checks are skipped there: the second `stream_step` read (`a1`) and its q8_1 codes (a0 and the stream write match after explicit `__fmaf_rn` in `step`/`step_rows` and the `t`/`ss` chains), and the taps==4 hashes of `gdp_conv`/`gdp_prep` (`conv_prompt_parity.hpp`). Their FP64 and GPU-vs-GPU checks hold; find the contraction/expf pattern that reproduces them. `gdp_scan_prompt` now bit-matches all frozen hashes (explicit fma chains), and `q8_1_put` uses `x * rcp(d)` like the fast-math `native_quantize_q8_1`. The two-GPU tensor-parallel (`tp_sync.cuh`, `tp_allreduce`, `tp_head`) and Mistral 5 peer-exchange code compiles on HIP now (atomics at system/agent scope, `wall_clock64` timers) but is untested: this machine has one card. `NVFP4` window GEMM, `fp4_dense` TMA kernels and the `__grid_constant__` tensor-map kernels stay unported (stubs / empty qualifier).  Compile flags do not reproduce the three (2026-12-24): `-ffp-contract=off` on `ops/streams/gdp_scan_tc` fails 8 checks; `=on` keeps `stream_step`, `latent_combine` and `gdp_commit` passing but the taps==4 hashes still differ and `gdp_gate_norm` / `gdp_scan_prompt` break.
 - [ ] [perf][prefill] `mul_mat_q` (src/prefill/mmq), what is left after 2026-12-24 (see DONE).  Dense 5120x2816x4096 is ~50 TOPS
   against ~92 raw int8 WMMA and ~78 with a scale epilogue; weight-tile loads are ~0.4-0.5 ms of ~2.5.  The inner loop is 12
   WMMAs against ~48 cvt + ~50 mul/fma (the D4 scales, one per 32 values), so what remains is mostly the epilogue and the
@@ -89,10 +75,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [perf][prefill][kv][qwen4] `--kv nvfp4` reads prompts ~35% slower than int8 (26k prompt: ~2300 vs ~3500 tok/s, 2026-12-24):
   `prompt_attn_warp_kernel<2, true>` (emulated MMA) takes 3.5x the INT8 `union_attn_kernel_wmma`'s time.  Give the union kernel
   an NVFP4 decode stage, as `verify_attn` got.  Only matters if nvfp4 is used (opt-in; int8 is the recommended format).
-- [ ] [perf][prefill][mxfp8] `prefill::mxfp8` (gfx1100, `src/prefill/moe_mxfp8.cu`) is correct but slow (~1 TOP/s on the MXFP4 products, measured before c7f946a39; `kNS = 1` still at moe_mxfp8.cu:25 on 2026-12-23, re-measure first): double-buffer the W8 weights (kNS=1 now) and drop the per-MMA scale shuffles (hoist them out of the k32 loop).
-- [ ] [feat][perf][mxfp8][mistral5][glimmer] `mx8_dense` (TMA + block-scaled MXFP8 MMA dense product): stubs on HIP (`*_fits` false, callers fall back to `native_mxfp8_mmvq`).  Potential: fp16 WMMA over the
-      MXFP8 blocks like `moe_mxfp8.cu` (e4m3 codes -> fp16 exactly, scale per 32 block).
-- [ ] [feat][perf][mxfp8][mistral5] `native_mxfp8_full32` (declines on HIP) and the integrated-GPU `mx_mmvq_cpasync*` kernels (`kCpAsyncOk` false): plain MMVQ runs.  Low value on a discrete card.
 - [ ] [feat][qwen4] `gdn_window` `rec_tree32`, `dec_gdnf` fused recurrences and the qsa cluster top-k (`query_active_clusters` -> `kUnsupported`): thread-block clusters, no RDNA3 form (no DSMEM); the unfused path runs.
 - [ ] [feat][mistral5] `--gpu-mode tensor` two-card TP2 (`plan_tp2`, `gdp_scan_tc`, `prefill_tp2_ops`, `tp_ops`, `tp_ar_wire`): refused with an error on HIP; every `asm` there is `BASALT_HIP_BODY_UNPORTED`.  Single-card box, so low.
 - [ ] [perf][decode][qwen4] native packs (thin, spliced, trellis) never have the GPU read missed experts over PCIe:
@@ -123,6 +105,25 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Deferred (parked on purpose)
 
+- [ ] [deferred][feat][mistral5] kv streaming (`--kv-resident`): low need (deferred 2026-12-24).  Not in basalt's mistral5
+      (`--kv fp8|int8` only); the pool is ~6.4 KB a position (docs/models/mistral5.md), ~0.8 GiB at 128K, ~6.4 GiB at 1M.
+      If wanted it is the Glimmer kv-resident work (a far-cells view in the sparse attention, a pinned alloc beside the
+      pool, `kv_back`/`kv_trim` learning the far range).  Strata's NemoChonk has none either; its `--kv-resident` for
+      Inkling (docs/BATCHING.md: a 32K window in VRAM, each slot's whole K/V pinned in RAM) is the design reference.
+- [ ] [deferred][correctness][mistral5] three NVIDIA-frozen hash checks skipped on HIP in `mistral5_kernels_parity` (the
+      second `stream_step` read `a1` and its q8_1 codes, and the taps==4 hashes of `gdp_conv` / `gdp_prep`); their FP64 and
+      GPU-vs-GPU checks hold, no user-visible effect.  Compile flags do not reproduce them (`-ffp-contract=off` fails 8
+      checks, `=on` breaks `gdp_gate_norm` / `gdp_scan_prompt`).  The taps==4 paths call `expf` (and `gdp_prep` a
+      `1/sqrtf`), which nvcc's fast math builds on NVIDIA's approximation units, so I think no AMD contraction setting can
+      give those bits (not verified on CUDA hardware); why `a1` differs is not known.
+- [ ] [deferred][mxfp8][mistral5] the MXFP8 paths: `prefill::mxfp8` slow (~1 TOP/s, `kNS = 1`, measured before
+      c7f946a39, not re-measured), `mx8_dense` stubbed (fp16 WMMA over MXFP8 blocks would be the port), `native_mxfp8_full32`
+      and `mx_mmvq_cpasync*` decline.  Deferred 2026-12-24: no MXFP8 / NVFP4-weight pack that runs on this card is on disk
+      (NemoChonk is a thin GGUF K-quant pack; qwen4 / inkling2 / deepseek packs are GGUF quants), so none of it can be
+      measured served.  `prefill::mxfp8` is used by gemma4, inkling2's MXFP8 packs and qwen4exp's MXFP8 experts.
+- [ ] [deferred][perf][prefill][mistral5] `gdp_scan_prompt_kernel` is 9.4% of NemoChonk prefill (CLI, 16.7k tokens,
+      2026-12-24), after `mul_mat_q` ~42% (its own item) and before BF16 GEMM (hipBLASLt) 5.3%, `attend_rows` 5.3%,
+      `idx_panel_scores` 4.5%.  Only a 2x faster scan reaches ~5%.
 - [ ] [perf][decode][dsv4] Decode CPU experts (~28% of the 2026-12-21 window is the GPU waiting): no lever left without a trade the user picks.
   The VRAM tier cannot grow (peak 19.4-19.9 of 20.0 GiB, with the display on the card); a smaller `max-context` would free ~1.5 GiB of KV at most
   in proportion.  The pool picks 13 workers itself (13: 19-20 ms/GB, 19: 25-31) and does ~55 GB/s of the 75-79 a raw read gets; what the workers do
