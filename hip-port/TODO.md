@@ -129,7 +129,9 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   in proportion.  The pool picks 13 workers itself (13: 19-20 ms/GB, 19: 25-31) and does ~55 GB/s of the 75-79 a raw read gets; what the workers do
   with the rest needs `perf`.
 - [ ] [perf][decode][dsv4][exl3] **NEEDS USER (download)**: would EXL3 be a free win (decode cost absorbed by idle GPU time)?  There is no DeepSeek EXL3
-  source on this machine (2026-12-24: models folders and the download log; the only EXL3 4.17 there is Qwen4), so it cannot be tried.
+  source on this machine (2026-12-24: models folders and the download log; the only EXL3 4.17 there is Qwen4), so it cannot be tried.  Also, basalt has no EXL3 pack path for deepseek41 (upstream issue 2697, closed as not planned); STQ is its only
+  trellis option there (1.75bpw: 122 GiB loaded), never run on HIP.  Public EXL3 quants exist (turboderp 1.68 and 2.25bpw), which Maya runs.
+  Disk is short for any of them (2026-12-24: 37 GB free on home, 11 GB on S980).
 - [ ] [perf][dsv4] **NEEDS USER (`perf`)**: per-function CPU profile (are the CPU expert workers spinning or computing?).  `perf` is not installed and
   this box cannot `dnf install`; a brew or container perf needs your go-ahead.
 - [ ] [perf][dsv4] `dspark_moe` / ds41 attention on HIP use the compat cp.async helpers (synchronous loads: they work).  Below the 5% bar as far as the
