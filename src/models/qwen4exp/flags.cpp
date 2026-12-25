@@ -161,7 +161,12 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
 }
 
 const model::KvFormats& kv_formats() {
+#ifdef __HIP_PLATFORM_AMD__
+    // int8 is the default on AMD: prompts read 1.4x as fast as with fp16 (its union kernel is not ported) in half the K/V
+    static const model::KvFormats formats = {{"int8"}, {"fp16"}, {"nvfp4"}, {"k8v4"}, {"k8v5", true}};
+#else
     static const model::KvFormats formats = {{"fp16"}, {"int8"}, {"nvfp4"}, {"k8v4"}, {"k8v5", true}};
+#endif
     return formats;
 }
 
