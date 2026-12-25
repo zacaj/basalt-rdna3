@@ -88,7 +88,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     g.rope_base = (float) num("rope.freq_base");
     g.out_mult = (float) num("output_multiplier");
     g.softcap = (float) num("final_logit_softcapping");
-    g.image_token = g.q4k ? -1 : (int) num("image_token_id");   // (a Q4_K pack is text only)
+    // a GGUF pack is text only until museglimmer_vision_graft.py adds a tower and names the image token
+    g.image_token = g.q4k && !kv->get("museglimmer.image_token_id") ? -1 : (int) num("image_token_id");
     g.context_length = (int64_t) num("context_length");
     if (const Json* t = kv->get("tokenizer.ggml.tokens")) g.n_vocab = (int) t->count;
     if (!missing.empty()) {

@@ -239,7 +239,7 @@ static std::vector<Want> lay_out(ImageEncoder::Impl& m) {
     ls.qkv_b = slice((uint64_t) 3 * W * 4);
     ls.out = slice(mx8_bytes(W, W));
     ls.out_b = slice((uint64_t) W * 4);
-    ls.up = slice(planes_bytes(F, W));
+    ls.up = slice(g.up_bf16 ? (uint64_t) F * W * 2 : planes_bytes(F, W));
     ls.up_b = slice((uint64_t) F * 4);
     ls.down = slice(mx8_bytes(W, F));
     ls.down_b = slice((uint64_t) W * 4);
@@ -288,7 +288,7 @@ static bool read_weights(ImageEncoder::Impl* m, int fd, const TensorFind& find,
     for (int l = 0; l < g.layers; ++l) {
         uint8_t* b = m->host + m->g_bytes + (uint64_t) l * ls.bytes;
         const std::string p = "v.blk." + std::to_string(l) + ".";
-        float s2 = 0.f;
+        float s2 = g.up_bf16 ? 1.f : 0.f;
         if (!read(p + "ln1.weight", kTypeBF16, (uint64_t) W * 2, b + ls.ln1w, true) ||
             !read(p + "ln1.bias", kTypeBF16, (uint64_t) W * 2, b + ls.ln1b, true) ||
             !read(p + "ln2.weight", kTypeBF16, (uint64_t) W * 2, b + ls.ln2w, true) ||
@@ -297,8 +297,9 @@ static bool read_weights(ImageEncoder::Impl* m, int fd, const TensorFind& find,
             !read(p + "attn_qkv.bias", kTypeBF16, (uint64_t) 3 * W * 2, b + ls.qkv_b, true) ||
             !read(p + "attn_out.weight", kTypeMxfp8, mx8_bytes(W, W), b + ls.out, false) ||
             !read(p + "attn_out.bias", kTypeBF16, (uint64_t) W * 2, b + ls.out_b, true) ||
-            !read(p + "ffn_up.weight", kTypeNvfp4, planes_bytes(F, W), b + ls.up, false) ||
-            !read(p + "ffn_up.scale", kTypeF32, 4, (uint8_t*) &s2, false) ||
+            !(g.up_bf16 ? read(p + "ffn_up.weight", kTypeBF16, (uint64_t) F * W * 2, b + ls.up, false)
+                        : read(p + "ffn_up.weight", kTypeNvfp4, planes_bytes(F, W), b + ls.up, false) &&
+                              read(p + "ffn_up.scale", kTypeF32, 4, (uint8_t*) &s2, false)) ||
             !read(p + "ffn_up.bias", kTypeBF16, (uint64_t) F * 2, b + ls.up_b, true) ||
             !read(p + "ffn_down.weight", kTypeMxfp8, mx8_bytes(W, F), b + ls.down, false) ||
             !read(p + "ffn_down.bias", kTypeBF16, (uint64_t) W * 2, b + ls.down_b, true))
@@ -542,7 +543,8 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
             launch_bias_residual(r.x + (size_t) r0 * W, r.cbuf, F32(m.ls.out_b), rc, W, s);
         }
         // the MLP: fc1's codes widened to BF16 once (exact), BF16 rows; GELU into MXFP8 rows for fc2
-        launch_nvfp4_bf16(L + m.ls.up, F, W, r.fc1w, s);
+        if (g.up_bf16) ok = ok && cuda_ok(cudaMemcpyAsync(r.fc1w, L + m.ls.up, (size_t) F * W * 2, cudaMemcpyDeviceToDevice, s), "the image encoder's MLP matrix", err);
+        else launch_nvfp4_bf16(L + m.ls.up, F, W, r.fc1w, s);
         for (int r0 = 0; ok && r0 < n; r0 += kChunk) {
             const int rc = std::min(kChunk, n - r0);
             launch_ln_bf16(r.x + (size_t) r0 * W, F32(m.ls.ln2w), F32(m.ls.ln2b), rc, W, g.eps, r.hb, s);

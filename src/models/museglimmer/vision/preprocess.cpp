@@ -142,6 +142,8 @@ bool read_geometry(const core::Json& kv, int text_width, float text_eps, Geometr
     g.video_max_frames = (int) num("video_max_frames");
     const int ratio = (int) num("video_compression_ratio");
     for (g.video_pool = 1; (g.video_pool + 1) * (g.video_pool + 1) <= ratio; ++g.video_pool) {}
+    const core::Json* up = kv.get(A + "mlp_up_bf16");
+    g.up_bf16 = up && up->type == core::Json::Type::Bool && up->b;
     const core::Json* f = kv.get(A + "full_attention_pattern");
     g.full = model::pack_json::bools(f);
     if ((!f || !f->is_array()) && missing.empty()) missing = A + "full_attention_pattern";

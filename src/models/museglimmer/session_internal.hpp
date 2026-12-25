@@ -59,6 +59,7 @@ constexpr int kStage = 4;   // pinned staging slots for a call's tokens and posi
 // it has neither `side` nor the batch logits.
 struct Shared {
     int R = kRows;
+    const float* img_rows = nullptr;   // a GGUF pack's picture rows for the next window, in place of its tokens' embeddings
     float *x = nullptr, *tmp = nullptr, *mlp = nullptr, *xn = nullptr;   // [R][E]
     float *qg = nullptr, *qp = nullptr;                                  // [R][qgkv rows], [R][n_head hd]
     void* act = nullptr;                                                 // wgemm activations

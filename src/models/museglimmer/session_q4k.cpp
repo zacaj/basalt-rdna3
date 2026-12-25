@@ -59,8 +59,13 @@ void Session::body_q4k(int rows, int head, float* logits, bool tree) {
         p.dst = y, p.ld_dst = m.rows;
         mmq_->run(p, st);
     };
-    const Q4Mat& em = m_.embedding_q4();
-    embed_rows_q4k(em.w, em.rows, tok, rows, E, g_.rms_eps, x.x, st);
+    if (x.img_rows) {   // [vision] a picture's rows, read in place of the embeddings after their norm
+        cudaMemcpyAsync(x.x, x.img_rows, (size_t) rows * E * 4, cudaMemcpyHostToDevice, st);
+        cudaStreamSynchronize(st);   // `img_rows` may be pageable and go away after the call
+    } else {
+        const Q4Mat& em = m_.embedding_q4();
+        embed_rows_q4k(em.w, em.rows, tok, rows, E, g_.rms_eps, x.x, st);
+    }
     rms_norm_rows(x.x, m_.layer(0).attn_norm, g_.rms_eps, rows, E, x.xn, st);   // layer 0's attention input
     // the projections' outputs side by side in x.qg: q, the output gate, k, v ([rows][width] each)
     float* const yq = x.qg;

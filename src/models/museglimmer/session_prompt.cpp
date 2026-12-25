@@ -162,9 +162,17 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     const int E = g_.n_embd;
     for (int t0 = 0; t0 < n_rows;) {   // pieces of the canonical grid, as prefill_chunk reads a prompt
         const int64_t at = pos + t0;
-        const int n = (int) std::min<int64_t>(n_rows - t0, (at / kChunk + 1) * kChunk - at);
+        int n = (int) std::min<int64_t>(n_rows - t0, (at / kChunk + 1) * kChunk - at);
+        if (g_.q4k) n = std::min(n, kQ4Rows);   // no prompt path: windows, as the text's pieces run
         try {
-            if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at);
+            if (g_.q4k) {
+                const std::vector<int32_t> ids((size_t) n, g_.image_token);
+                stage(ids.data(), n, at, nullptr);
+                x_->img_rows = rows + (size_t) t0 * E;
+                body(n, 0, logits_);   // direct: a captured graph would hold the tokens' embedding
+                x_->img_rows = nullptr;
+                draft_commit(x_->draft.dacc, n, at, stream_);
+            } else if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at);
             else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_);
         } catch (const std::exception& e) {
             return {model::Status::Error, std::string("museglimmer: the picture: ") + e.what()};
