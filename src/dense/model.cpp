@@ -161,12 +161,19 @@ size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_conte
     return f * 4 + 2 * act_slot(g, rows) + q8_slot(g, rows) + (wp + wt + 1) * 4 + W * 4 * 6 + 78 * 256;
 }
 
+// cs.xq: a prompt chunk's activations of the widest product input, as MMQ's blocks, E4M3, or (HIP, dense models) the
+// FP16 rows of the 16-bit GEMM
+static size_t chunk_xq_bytes(const Geometry& g, size_t T, size_t widest) {
+    size_t n = std::max(prefill::mmq::q8_bytes(T, (int64_t) widest), prefill::fp8::act_bytes(T, (int64_t) widest));
+    if (prompt16_on(g)) n = std::max(n, T * widest * sizeof(uint16_t));
+    return n;
+}
+
 size_t chunk_bytes(const Geometry& g, size_t T = kChunk) {
     const size_t H = (size_t) g.n_embd, AQ = (size_t) g.n_head * g.head_dim, C = (size_t) g.conv_channels();
     const size_t VD = (size_t) g.value_width(), HV = (size_t) g.gdn_v_heads;
     const size_t widest = std::max<size_t>({H, (size_t) g.n_ff, VD, AQ});
-    const size_t keep = 6 * T * H * 4 + H * 4 +
-                        std::max(prefill::mmq::q8_bytes(T, (int64_t) widest), prefill::fp8::act_bytes(T, (int64_t) widest)) +
+    const size_t keep = 6 * T * H * 4 + H * 4 + chunk_xq_bytes(g, T, widest) + (prompt16_on(g) ? kW16Bytes : 0) +
                         prefill::fp4_dense::act_bytes((int64_t) T, (int64_t) widest) + 2 * T * 4 + 5 * 256;
     const size_t gdn = g.gdn_layers() ? (T * C + 3 * T * VD + 4 * T * HV) * 4 + kernels::gdn_work_bytes(T, HV) : 0;
     const size_t attn = g.attn_layers() ? T * (2 * AQ + 2 * (size_t) g.n_kv * g.head_dim + 3 * AQ) * 4 +
@@ -386,7 +393,8 @@ bool Model::ensure_chunk(std::string& err) {
     b.x = pre_arena.take<float>(T * H);
     b.xn = pre_arena.take<float>(T * H);
     b.tmp = pre_arena.take<float>(T * H);
-    b.xq = pre_arena.take_bytes(std::max(prefill::mmq::q8_bytes(T, (int64_t) widest), prefill::fp8::act_bytes(T, (int64_t) widest)));
+    b.xq = pre_arena.take_bytes(chunk_xq_bytes(gg, T, widest));
+    if (prompt16_on(gg)) b.w16 = static_cast<uint16_t*>(static_cast<void*>(pre_arena.take_bytes(kW16Bytes)));
     b.tok = pre_arena.take<int32_t>(T);
     b.pos = pre_arena.take<int32_t>(3 * T);
     b.iota = pre_arena.take<int32_t>(T);

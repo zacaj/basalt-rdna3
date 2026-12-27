@@ -35,6 +35,8 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   `data/bench/prefill.ids` differs between a 16384 and a 4096 chunk (2026-12-26, repeatable per length, also on a binary
   from before the 16-bit dense products).  Not localized; see the output identity notes in CLAUDE.md.  A cached prefix
   splits a prompt into other lengths, so cold and cached replies may differ too (not checked).
+- [ ] [perf][prefill][qwen27] 16-bit prompt products below 2500 rows: they would need the weights converted inside the
+  GEMM's tile loads (a chunk now converts all of them).  See [plan-dense-gemm16.md](plan-dense-gemm16.md) (2026-12-26).
 
 ## Deferred (parked on purpose)
 

@@ -158,6 +158,7 @@ These environment variables are for diagnostics or for falling back to an older 
 | `BASALT_GLIMMER_MMQ=0` | Runs the Glimmer prompt read on the older GEMM. |
 | `BASALT_UNION_EMU=1` | Uses the older union prompt-attention kernel (Qwen4). |
 | `BASALT_M5_DENSE_MMQ=1` | gfx11, NemoChonk thin packs: the prompt read's dense K-quant products on MMQ, not the 16-bit GEMM. |
+| `BASALT_DENSE_PROMPT16_ROWS=N` | gfx11, dense engine (qwen35): prompt chunks of N rows or more run their GGUF-quant products on the 16-bit GEMM (default 2500; 0: none). Shorter chunks are faster on MMQ. The two round differently, so a reply can depend on how much of the prompt was cached. |
 | `BASALT_DENSE_MMVQ=0` | Dense engine (qwen35): decode windows use the matrix-matrix kernels for GGUF quants, not the matrix-vector ones. |
 | `BASALT_GQA_EMU=1` | int8 prompt attention and causal decode attention on the older emulated kernels (the dense engine and other users of `gqa_attn.cu`). |
 | `BASALT_WGEMM_EMU=1` | gfx11: window products against Q8_0 and BF16 matrices (mostly the block drafters') on the older emulated-MMA kernels. |

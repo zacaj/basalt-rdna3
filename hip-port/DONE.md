@@ -4,6 +4,9 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [perf][prefill][qwen27] the dense engine's prompt products on the 16-bit GEMM for chunks of 2500 rows or more
+  (2026-12-26; `BASALT_DENSE_PROMPT16_ROWS`, 0: off).  `code-25k` prompt +11.6%.  Shorter chunks stay on MMQ: each
+  16-bit chunk converts all the weights.  See [plan-dense-gemm16.md](plan-dense-gemm16.md).
 - [x] [perf][prefill][fmt] FP16 converters for every weight format, and each timed against MMQ (2026-12-26).
   `dequant_f16` now also reaches Q2_K, IQ1_S, MXFP4, NVFP4, MXFP8 and the trellis types through the decode kernels'
   unpackers; `dequant_f16_parity` checks all 28 formats (ggml reference except Q4_0 and trellis) and is in ctest.

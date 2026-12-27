@@ -17,6 +17,7 @@
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/fp8_gemm.hpp"
+#include "basalt/prefill/gemm16.hpp"
 #include "basalt/spec/dflash2_block.hpp"
 
 #include "basalt/core/on_device.hpp"
@@ -227,7 +228,15 @@ static inline void prod_swiglu(Model& m, const Linear& gate, const Linear& up, c
     if (h16) wg::pack(out, gate.rows, gate.rows, T, h16, s);
 }
 
-// y [T][rows] = W . x from chunk_act's activations: on MMQ, or for F8 and NVFP4 planes on the FP8 / FP4 tensor cores with
+// Whether a prompt chunk's product runs on the 16-bit GEMM (RDNA3): the GGUF blocks dequantized to FP16 a slice at a
+// time against FP16 rows.  By the weight's type and width, and the chunk's rows (prompt16_rows).  The two paths round
+// differently, so a row's bits depend on the length of the chunk it was read in: a prompt read partly from the cache
+// may get another reply than the same prompt read cold.
+static inline bool chunk16(const Model& m, int type, int64_t cols, int T) {
+    return prompt16_on(m.g) && T >= prompt16_rows() && cols % 256 == 0 && mmvq_type(type);
+}
+
+// y [T][rows] = W . x from chunk_act's activations: on MMQ or the 16-bit GEMM (chunk16), or for F8 and NVFP4 planes on the FP8 / FP4 tensor cores with
 // the tensor scale applied
 static inline void gemm(Model& m, const Linear& l, float* y, int T, cudaStream_t s) {
     const void* xq = m.cs.xq;
@@ -237,6 +246,13 @@ static inline void gemm(Model& m, const Linear& l, float* y, int T, cudaStream_t
     }
     if (l.type == kTypeNvfp4Planes) {
         prefill::fp4_dense::product(l.w, l.scale, l.rows, l.cols, m.cs.a4, m.cs.gs, T, y, l.rows, false, s);
+        return;
+    }
+    if (chunk16(m, l.type, l.cols, T)) {
+        if (!prefill::gemm16_blocks(l.type, l.w, static_cast<const uint16_t*>(xq), y, T, l.rows, l.cols, l.rows, m.cs.w16,
+                                    kW16Bytes / sizeof(uint16_t), s))
+            throw std::runtime_error("dense prompt: a product did not run on the 16-bit GEMM");
+        if (l.scale) throw std::logic_error("dense prompt: a scaled matrix on the 16-bit GEMM");
         return;
     }
     prefill::mmq::Product p;
@@ -262,6 +278,7 @@ static inline void chunk_act(Model& m, const float* x, int type, int64_t cols, i
     ChunkScratch& b = m.cs;
     if (type == kTypeF8) prefill::fp8::quantize(x, T, cols, cols, b.xq, s);
     else if (type == kTypeNvfp4Planes) prefill::fp4_dense::quantize(x, T, cols, cols, b.a4, b.gs, s);
+    else if (chunk16(m, type, cols, T)) kernels::f32_to_f16_bulk(x, static_cast<uint16_t*>(b.xq), (int64_t) T * cols, s);
     else prefill::mmq::quantize(x, nullptr, b.xq, type, cols, cols, T, s);
 }
 
