@@ -17,7 +17,9 @@ bool dequant_bf16_supported(int ggml_type) noexcept;
 void dequant_bf16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
                   void* stream);
 
-/// The same into FP16 bits (the prompt path's quantized-weight GEMMs: Q2_0 values are exact in FP16).
+/// The same into FP16 bits (the prompt path's quantized-weight GEMMs: Q2_0 values are exact in FP16).  Also every
+/// format the decode kernels unpack (iq_kernels.cu, trellis included): there `cols` is a whole number of the format's
+/// blocks and `rows` x `cols` of 256 values (trellis: `cols` of 128).
 void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
                  void* stream);
 

@@ -4,6 +4,11 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [perf][prefill][fmt] FP16 converters for every weight format, and each timed against MMQ (2026-12-26).
+  `dequant_f16` now also reaches Q2_K, IQ1_S, MXFP4, NVFP4, MXFP8 and the trellis types through the decode kernels'
+  unpackers; `dequant_f16_parity` checks all 28 formats (ggml reference except Q4_0 and trellis) and is in ctest.
+  W 12288 x K 3072, random weights, `gemm16_blocks` with 8 MiB slices against MMQ (MMQ's time includes its activation
+  quantize; the 16-bit side does not include f32 -> f16).  MMQ ms / 16-bit ms:
 - [x] [perf][prefill][mistral5] NemoChonk dense prompt products on the 16-bit GEMM (2026-12-26): K-quant weights are
   dequantized to FP16 in 8 MiB slices and run on `gemm16` (moved out of qwen4exp to `src/prefill/gemm16.cu`, with
   `gemm16_parity`).  code-25k prompt read 1918 -> 2098 tok/s (+9.4%), expert placement unchanged.
