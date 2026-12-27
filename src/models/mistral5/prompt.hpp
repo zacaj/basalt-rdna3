@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "basalt/prefill/gemm.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 
@@ -154,8 +155,7 @@ private:
     static constexpr size_t kDenseScratch = 8u << 20;   // a slice of a dense weight in FP16
     static size_t thin_bytes(const Geometry& g, int rows);
     static size_t dense_x_bytes(const Geometry& g, int rows);
-    bool dense16(int type, int64_t K) const;
-    // y [rows][n_out] = x [rows][K] . w^T, w GGUF blocks: the 16-bit GEMM (dense16) or MMQ
+    // y [rows][n_out] = x [rows][K] . w^T, w GGUF blocks: the 16-bit GEMM or MMQ (dense_)
     void mmq_dense(const uint8_t* w, int type, int64_t n_out, int64_t K, const float* x, int rows, float* y, cudaStream_t st);
     void experts_thin(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
     void issue(int l, int rows);
@@ -166,6 +166,7 @@ private:
 
     Mistral5Model& m_;
     std::unique_ptr<prefill::mmq::Context> mmq_;
+    prefill::DenseGemm dense_;   // the dense products: mmq_ or the 16-bit GEMM (bound by alloc_all)
     void *tq_ = nullptr, *tl_ = nullptr, *tls_ = nullptr, *teq_ = nullptr;   // q8: dense inputs, latent rows, sorted latent, expert H
     uint16_t* w16_ = nullptr;   // the dense weight slice of the 16-bit GEMM
     float *tf_ = nullptr, *th_ = nullptr, *te_ = nullptr;   // gated norm's rows, MLP H, experts' H

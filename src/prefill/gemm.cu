@@ -637,7 +637,8 @@ size_t DenseGemm::block_input_bytes(int64_t rows, int64_t cols, bool converting)
 
 bool DenseGemm::converts(int ggml_type, int64_t K, int64_t T) const {
 #if defined(__HIP_PLATFORM_AMD__)
-    return T >= blocks_.from_rows && K % 256 == 0 && block_type(ggml_type);
+    if (T < blocks_.from_rows) return false;
+    return blocks_.admits ? blocks_.admits(ggml_type, K) : K % 256 == 0 && block_type(ggml_type);
 #else
     (void) ggml_type, (void) K, (void) T;
     return false;

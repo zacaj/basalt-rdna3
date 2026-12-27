@@ -12,7 +12,6 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
-#include "basalt/prefill/gemm16.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
 #include "models/mistral5/experts.hpp"
@@ -162,26 +161,12 @@ size_t PromptPath::thin_bytes(const Geometry& g, int rows) {
            (size_t) std::max(rows, kThinPairs) * 4 + 12 * 256;
 }
 
-// The dense products' X: MMQ's int8 planes, or (dense16) its FP16 rows.
+// The dense products' X: MMQ's int8 planes, or its FP16 rows.
 size_t PromptPath::dense_x_bytes(const Geometry& g, int rows) {
     const int64_t wide = std::max<int64_t>({(int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd, g.gdp.out_cols()});
     const int64_t full = (int64_t) rows * std::max<int64_t>(g.n_embd, (int64_t) g.n_head * g.head_dim);
     const int64_t slice = (int64_t) std::min(rows, kThinSlice) * g.n_ff;
     return std::max(prefill::mmq::q8_bytes(rows, wide), (size_t) std::max(full, slice) * sizeof(uint16_t));
-}
-
-// Whether a dense product runs on the 16-bit GEMM (RDNA3): the weight's K-quant blocks dequantized to FP16 a slice
-// at a time, against X in FP16.  By the weight's shape alone, so a row's bits do not depend on the chunk it is read in.
-bool PromptPath::dense16(int type, int64_t K) const {
-#if defined(__HIP_PLATFORM_AMD__)
-    static const bool off = std::getenv("BASALT_M5_DENSE_MMQ") != nullptr;
-    const Geometry& g = m_.geo();
-    const bool fits = K <= std::max<int64_t>(g.n_embd, (int64_t) g.n_head * g.head_dim) || K == g.n_ff;
-    return !off && fits && K % 64 == 0 && type >= 11 && type <= 14;   // Q3_K .. Q6_K
-#else
-    (void) type, (void) K;
-    return false;
-#endif
 }
 
 uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context) {
@@ -255,7 +240,17 @@ cudaError_t PromptPath::alloc_all() {
         return status == cudaSuccess ? cudaErrorUnknown : status;
     }
     plan_rows_ = 0;
-    if (g.thin) prefill::mmq::iota(ti_, std::max<int64_t>(R, kThinPairs), copy_);
+    if (g.thin) {
+        prefill::mmq::iota(ti_, std::max<int64_t>(R, kThinPairs), copy_);
+        // The dense products' K-quant weights of the model's own widths on the 16-bit GEMM, from the first row: by the
+        // weight's shape alone, so a row's bits do not depend on the chunk it is read in.  BASALT_M5_DENSE_MMQ: MMQ.
+        static const bool mmq_only = std::getenv("BASALT_M5_DENSE_MMQ") != nullptr;
+        const int64_t wide = std::max<int64_t>(g.n_embd, (int64_t) g.n_head * g.head_dim), ff = g.n_ff;
+        dense_.bind_blocks({mmq_.get(), ti_, tb_, w16_, (int64_t) (kDenseScratch / sizeof(uint16_t)),
+                            mmq_only ? prefill::DenseGemm::kNever : 0, [wide, ff](int type, int64_t K) {
+                                return type >= 11 && type <= 14 && K % 64 == 0 && (K <= wide || K == ff);   // Q3_K .. Q6_K
+                            }});
+    }
     return staging_ ? cudaMemsetAsync(staging_, 0, bytes, copy_) : cudaSuccess;
 }
 
@@ -708,21 +703,13 @@ mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
 
 void PromptPath::mmq_dense(const uint8_t* w, int type, int64_t n_out, int64_t K, const float* x, int rows, float* y,
                            cudaStream_t st) {
-    if (dense16(type, K)) {
-        uint16_t* x16 = static_cast<uint16_t*>(tq_);
-        bk::f32_to_f16_bulk(x, x16, (int64_t) rows * K, st);
-        if (!prefill::gemm16_blocks(type, w, x16, y, rows, n_out, K, n_out, w16_, kDenseScratch / sizeof(uint16_t), st))
-            throw std::runtime_error("mistral5 prompt: a dense product did not run on the 16-bit GEMM");
-        return;
+    if (!dense_.converts(type, K, rows)) {   // MMQ's rows of this chunk
+        const int32_t b[2] = {0, rows};
+        cudaMemcpyAsync(tb_, b, 8, cudaMemcpyHostToDevice, st);
     }
-    namespace mmq = prefill::mmq;
-    mmq::quantize(x, nullptr, tq_, type, K, K, rows, st);
-    const int32_t b[2] = {0, rows};
-    cudaMemcpyAsync(tb_, b, 8, cudaMemcpyHostToDevice, st);
-    mmq::Product p;
-    p.w = w, p.type = type, p.w_rows = n_out, p.w_cols = K, p.expert_bytes = mmq::matrix_bytes(type, n_out, K);
-    p.n = 1, p.xq = tq_, p.bounds = tb_, p.ids = ti_, p.total_rows = rows, p.max_rows = rows, p.dst = y, p.ld_dst = n_out;
-    mmq_->run(p, st);
+    dense_.block_input(x, type, K, rows, tq_, st);
+    if (!dense_.block_product(type, w, tq_, y, rows, n_out, K, st))
+        throw std::runtime_error("mistral5 prompt: a dense product did not run on the 16-bit GEMM");
 }
 
 void PromptPath::mlp_thin(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st) {

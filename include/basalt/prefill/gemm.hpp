@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 
 #include "basalt/prefill/i8_gemm.hpp"
@@ -108,6 +109,9 @@ public:
         uint16_t* w16 = nullptr;           ///< one slice of a weight in FP16; only when converting
         int64_t w16_elems = 0;
         int64_t from_rows = kNever;        ///< convert chunks of at least this many rows
+        /// The weights the caller converts, by ggml type and width (empty: every `block_type` whose K is a multiple of
+        /// 256).  Only a type dequant_f16 takes and a K the 16-bit GEMM takes (a multiple of 64).
+        std::function<bool(int ggml_type, int64_t K)> admits;
     };
     static constexpr int64_t kNever = INT64_MAX;
     void bind_blocks(const BlockBuffers& b) { blocks_ = b; }
@@ -115,7 +119,7 @@ public:
     static bool block_type(int ggml_type);
     /// Bytes the prepared activations of `rows` x `cols` need.
     static size_t block_input_bytes(int64_t rows, int64_t cols, bool converting);
-    /// By the weight's type and width, and the chunk's rows.  The two paths round differently, so a row's bits depend
+    /// By the weight's type and width (BlockBuffers::admits), and the chunk's rows.  The two paths round differently, so a row's bits depend
     /// on the length of the chunk it was read in: a prompt read partly from the cache may get another reply than the
     /// same prompt read cold.
     bool converts(int ggml_type, int64_t K, int64_t T) const;

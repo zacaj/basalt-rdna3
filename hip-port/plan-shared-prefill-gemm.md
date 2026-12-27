@@ -1,6 +1,6 @@
 # Plan: one dense prompt product for Flash-Next, qwen35, mistral5 and Glimmer
 
-Status: steps 1 and 2 built and checked, 2026-12-26.
+Status: steps 1-3 built and checked, 2026-12-26.
 
 ## Why
 
@@ -50,6 +50,11 @@ with no BLAS handle.  The converted path calls `gemm16_blocks`, not `native()`, 
 sums in another order; step 3 has to settle that before dropping `gemm16_blocks`.  Checked on the 27B: identical on the
 same 15 prompts at the default cutoff and with every chunk converted, `code-25k` read 848/833 -> 841/837 tok/s, same
 free VRAM, ctest as in step 1.
+
+Step 3 as built: mistral5 binds its own `BlockBuffers::admits` (Q3_K-Q6_K, K a multiple of 64, the model's widths, from
+the first row).  `dense16` and `mmq_dense`'s two branches are gone; `gemm16_blocks` stays (see step 2; `gemm16_parity`
+uses it too).  Checked on NemoChonk: identical on the 15 prompts as run and with `BASALT_M5_DENSE_MMQ=1`, `code-25k`
+read 2119/2109 -> 2098/2115 tok/s, same free VRAM, ctest as in step 1.
 
 1. **Move.**  The class to common code, qwen4exp the only user.  No behaviour change.
 2. **MMQ choice and FP32 input.**  Add both; move the dense engine onto it and drop `chunk16`.
