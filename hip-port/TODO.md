@@ -27,16 +27,56 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   prompts (RTX 5060 Ti, CUDA, 2026-12-24).  STQ 4.0 (one rate everywhere) behaves like the others.  Cause not found:
   `--prefill 256`, which more than halves the slots the prompt path borrows, left the first requests' hit rate as it
   was.  Unchecked suspects, from reading code: per-expert layers skip the tail trades (`serve/kv.cpp`) and swap an expert
-  in only where its blob fits the slot (`serve/tiers.cpp`).  Not checked on HIP.
+  in only where its blob fits the slot (`serve/tiers.cpp`).
+  On HIP (7900 XT + 265K, 2026-12-25, the NAS's packs, configs and prompts) the hit rate is as low (78% and 80% against
+  93% with 5,900 experts asked into VRAM, 42% and 49% against 58% with 1,024) but costs far less speed: STQ 2.0 code
+  132 tok/s against EXL3 2.0's 154 (NAS: 53 against 126).  Results: `~/tmp/llama-ab/trellis-1225/results.txt`.  Gyro
+  thin packs read misses from the mapped GGUF: with it not in page cache they ran at half speed.
 - [ ] [bug][fmt][exl3] `convert.py --sections-from BASE --exl3 DIR` crashes with a thin BASE (`ValueError: 'experts' is
   not in list`, `from_exl3` writes `experts` and `gguf` only where BASE has them), after writing the other sections.  A
   full pack as BASE works.  Make it work or refuse at the start.
+- [ ] [perf][decode][mistral5][serve] NemoChonk slot investigation (the user wants to use several slots if they are fast
+  enough).  Measure 1, 2 and 4 slots, MTP and `spec 0`, with per-request speed, VRAM and squint's health; 4 slots will
+  likely need a smaller `max-context` (~64k; it is per slot).  Known, 2 slots, `max-context 150000`, 2026-12-24, total
+  tok/s from 1 -> 2 slots: MTP 116 -> 151 code, 113 -> 140 prose; `spec 0` 94 -> 138, 94 -> 137 (DONE).  4 slots passes
+  `--diag-batch-check`; its speed was never measured.  The card ran nearly full and squint crashed once.
+- [ ] [perf][decode][mistral5] Better multi-slot throughput, after the investigation.  Leads, none profiled: MTP's gain
+  falls from ~1.2x to 1.02-1.09x at 2 slots (narrow or drop drafts when several slots decode, if that measures faster);
+  long prompts gain nothing (two 25k prompts: 38 s together against 39 s one after the other, the first decoding at ~29
+  tok/s while the second is read); each slot reserves the full `max-context`.  Comparison, not like for like: Carnelian
+  v2026.12.14 claims 2.1x at 4 slots, 2.9x at 8, 3.7x at 16 (7900 XTX, IQ3_XXS); basalt's `spec 0` gets 1.46x at 2.
+- [ ] [perf][decode][glimmer] Port Strata's `k_hip_wmma_q256` (`engine/src/glimmer/hip/glimmer_hip_wmma.cuh`) for drafted
+  windows: one WMMA core with a per-type unpack (`Quant256Traits`: Q2_K..Q6_K, IQ1, IQ2, IQ3, IQ4_XS).  Today only Q4_K
+  has a window kernel; `q4_product` (session_q4k.cpp) multiplies the other types 8 columns a `iq_mmvq` / `native_mmvq`
+  call, and IQ3_XXS drafted code runs 50 tok/s against Q4_K's 79-80 at about the same acceptance (2026-12-25; the gap
+  is not profiled).  Needs a parity test per type, and drafted against `spec 0` bits (a WMMA sums in another order than
+  the one-column kernel: see the Glimmer chat item).  Check which other models' windows reach the same kernels.
+- [ ] [perf][prefill][mistral5] NemoChonk prompt scan: `gdp_scan_prompt_kernel` is 9.4% of prefill kernel time (CLI,
+      16.7k tokens, 2026-12-24).  The window path's `gdp_scan` measured 2.2 ms against its 3.3 (2048 rows x 24 heads,
+      2026-12-20): give `gdp_scan` a conv row stride and use it on the HIP prompt path in place of `gdp_gram` +
+      `gdp_scan_prompt`.  Expected ~3% (under the 5% bar, small change).  Strata's wave kernel only if the scan is still
+      over 5% after that.  Nothing built or measured yet: see [plan-nemo-scan.md](plan-nemo-scan.md).
+- [ ] [perf][decode][stq][exl3][qwen4] Small, output unchanged: the STQ / Gyro-L grouped down kernel reads its codebook
+  from global memory; stage it in LDS.  Estimated ~2% of decode on those packs (33 vs 24 us a launch against IQ3's,
+  DONE).  Watch the 64 KiB LDS limit and load every option of that path.
 - [ ] [correctness][mistral5] the prompt read is not bit-identical across chunk lengths: greedy `spec 0` output on
   `data/bench/prefill.ids` differs between a 16384 and a 4096 chunk (2026-12-26, repeatable per length, also on a binary
   from before the 16-bit dense products).  Not localized; see the output identity notes in CLAUDE.md.  A cached prefix
   splits a prompt into other lengths, so cold and cached replies may differ too (not checked).
-- [ ] [perf][prefill][qwen27] 16-bit prompt products below 2500 rows: they would need the weights converted inside the
-  GEMM's tile loads (a chunk now converts all of them).  See [plan-dense-gemm16.md](plan-dense-gemm16.md) (2026-12-26).
+- [ ] [perf][mistral5][glimmer][inkling2] Small, output unchanged: the LDS bank-conflict remap that helped Qwen4 and
+  qwen3.6-27B (52619bd48) was left out of three attention kernels: mistral5 `sdsa_attend_wmma.cuh` (under 2% of its
+  prefill), Glimmer `attn_flash_kernel` (-6% of the kernel, ~1% of decode), Inkling-2 `attn_prompt_wmma_kernel` (-3% of
+  the kernel, ~0.3% of prefill).  See DONE 2026-12-25.
+- [ ] [perf][dsv4] Small, output unchanged, gain not measured: `dspark_moe` / ds41 attention on HIP use the compat
+  cp.async helpers (synchronous loads: they work).  Give them native vector loads.  The drafter is a small share of a
+  round (2026-12-21 profile).
+- [ ] [perf][prefill] Small, output unchanged: unpack Q3_K / Q6_K weights with `vsub4_nosat` (dp4a.hpp) in the MMQ
+  prefill tile loads too, as the decode kernels do: 1-4% on the kernel, under 1% served (DONE 2026-12-24).
+- [ ] [perf][mtp][mistral5] Tree drafting (Carnelian v2026.12.14: multi-branch draft trees, `T <= 8`, from the MTP top-8
+  logits).  Low expected gain by their own README: IQ3_XXS 115.5 -> 180.6 tok/s with the linear chain, 116.9 -> 184.4
+  with trees (~2%), nothing on IQ3_S.  The larger lead may be the drafted round's cost: ~2.1 tokens a round here for a
+  1.2x gain, against their ~2.25 for 1.56x, so a round costs ~1.7 plain tokens' time against ~1.45 (other card, quant
+  and prompts: rough).
 - [ ] [perf][prefill][mistral5] CPU experts during the prompt read, as qwen4exp has (`prefill/cpu_experts.cpp`): the
   CPU takes cold experts outside VRAM, sized to finish with the GPU's streaming.  mistral5's prompt path copies them
   all to the card.  Try NemoChonk first (42% of experts on the card).  Gain not measured; the CPU rounds an expert
@@ -50,6 +90,8 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [perf][decode][prefill] Kernel fusions like qwen4exp's (gated residual, GDN, attention) in the other engines: the
   kernels fit that architecture and do not carry over, so look for launch chains in each engine's own trace.  Its MoE
   gate/up fusion was judged under 1% (DONE 2026-12-24) (2026-12-26).
+- [ ] [perf][prefill][qwen27] 16-bit prompt products below 2500 rows: they would need the weights converted inside the
+  GEMM's tile loads (a chunk now converts all of them).  See [plan-dense-gemm16.md](plan-dense-gemm16.md) (2026-12-26).
 - [ ] [perf][prefill][swift][serve] Flash-Next: the short-read path was slower than the prompt path it replaces.
   Fresh prompts sent straight to the engine (2026-12-26, IQ3_XXS thin pack, 7900 XT, two reads each): with drafting on,
   64 tokens (`--short-read 64`, decode windows) 0.52-0.58 s against 0.32-0.37 s for 66 tokens (prompt path); 32 tokens
@@ -63,6 +105,8 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   part of `prefill::Gemm` (`f16`, `bf16`: `prefill_width_test`, `prefill_mmq_kq_test`; `native_bf16`:
   `prefill_native_bf16_test`; `bf16_w`: `prefill_hc_up_mix_test`, `hc8_parity`), and none compares with the bits from
   before the move.  Not covered through the class: `native`, `q8_multi`, `i8` / `i8_multi`, `bf16_multi`: add a test.
+- [ ] [feat][kv][glimmer] KV streaming (`--kv-resident`) for Muse Glimmer on HIP (user, 2026-12-27: saving ~1 GiB of
+  VRAM is worth it; upstream has added it).  Plan: [plan-glimmer-kv-stream.md](plan-glimmer-kv-stream.md).
 
 ## Deferred (parked on purpose)
 
@@ -80,8 +124,12 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   attention 10.2%, `ctrl_down_prompt_kernel` 5.3% (emulated tf32 MMA: a WMMA rewrite cannot reach +5% overall), projections
   4.2%.  Decode: `native_q8p_chain_gemv` ~3.8 ms a token, and 16-byte loads in the same chain order gave no speed.  Why not
   now: no part clears 5% without MMQ-class work.
-- [ ] [deferred][feat][inkling2] **NEEDS USER**: graft DFlash2 into the S980 Inkling pack?  It is slightly faster than the
-  pack's DSpark drafter (DONE).  `tools/convert/dspark_graft.py --dflash2 ... --replace`, README "Models".
+- [ ] [perf][inkling2] at `max-running 2` both drafters lose to drafting off on prose (total tok/s: DFlash2 94, DSpark
+  88, off 118; 2026-12-25, `bench.py -j 2`), while code gains (136 / 131 / 115).  A drafting threshold or shorter window
+  for low acceptance might keep both.
+- [ ] [correctness][inkling2] the long prompt (4k tokens) gets different greedy logits at `max-running 2` than at 1 (up to
+  0.67 in logprob at token 1, different reply), one request at a time or two at once, drafting or not (2026-12-25).
+  Short prompts match.  Not looked into.
 - [ ] [deferred][feat][inkling2] not covered on HIP: the nvfp4 KV cache, vision (mmproj), the NVFP4 pack the NAS runs,
   `experts.cu`'s tile kernels (fault; only all-NVFP4 / all-MXFP8 packs).
 - [ ] [deferred][perf][prefill][kv][qwen4] `--kv nvfp4` reads prompts ~40% slower than int8 (code-25k 2440 vs 4150 tok/s,
@@ -92,10 +140,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   engine runs, is fine.)
 - [ ] [deferred][perf][prefill][kv][qwen4] `--kv fp16` reads prompts at ~0.72x int8: its union kernel is not ported
   (warp-pair barriers are PTX only), so the FP32 decode chunk kernel reads them.  Why not now: int8 is the format to use.
-- [ ] [deferred][feat][kv][glimmer] kv-resident streaming for Muse Glimmer (deferred 2026-12-25: low value).  qwen4exp
-  (`kv_stream.cu`) and the dense engine (`KvFar`, `src/dense/session.cpp`) have it; museglimmer's session and `kv_segs()`
-  kernels assume resident cells, as do `kv_back`/`kv_trim` and split mode.  int8 KV is ~0.95 GiB at 128K and ~7.6 GiB at
-  1M (docs/models/museglimmer.md), and `--gpu-mode split` already covers 1M: worth it only for long context on one 12 GB card.
 - [ ] [deferred][feat][qwen4] `gdn_window` `rec_tree32`, `dec_gdnf` fused recurrences and the qsa cluster top-k
   (`query_active_clusters` -> `kUnsupported`): no RDNA3 form (checked 2026-12-25: they need thread-block clusters / DSMEM,
   and `dec_gdnf` also needs `dense_tc`'s wgmma).  The unfused and non-cluster paths run.
@@ -124,9 +168,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
       and `mx_mmvq_cpasync*` decline.  Deferred 2026-12-24: no MXFP8 / NVFP4-weight pack that runs on this card is on disk
       (NemoChonk is a thin GGUF K-quant pack; qwen4 / inkling2 / deepseek packs are GGUF quants), so none of it can be
       measured served.  `prefill::mxfp8` is used by gemma4, inkling2's MXFP8 packs and qwen4exp's MXFP8 experts.
-- [ ] [deferred][perf][prefill][mistral5] `gdp_scan_prompt_kernel` is 9.4% of NemoChonk prefill (CLI, 16.7k tokens,
-      2026-12-24), after `mul_mat_q` ~42% (its own item) and before BF16 GEMM (hipBLASLt) 5.3%, `attend_rows` 5.3%,
-      `idx_panel_scores` 4.5%.  Only a 2x faster scan reaches ~5%.
 - [ ] [perf][decode][dsv4] Decode CPU experts (~28% of the 2026-12-21 window is the GPU waiting): no lever left without a trade the user picks.
   The VRAM tier cannot grow (peak 19.4-19.9 of 20.0 GiB, with the display on the card); a smaller `max-context` would free ~1.5 GiB of KV at most
   in proportion.  The pool picks 13 workers itself (13: 19-20 ms/GB, 19: 25-31) and does ~55 GB/s of the 75-79 a raw read gets; what the workers do
@@ -137,8 +178,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   Disk is short for any of them (2026-12-24: 37 GB free on home, 11 GB on S980).
 - [ ] [perf][dsv4] **NEEDS USER (`perf`)**: per-function CPU profile (are the CPU expert workers spinning or computing?).  `perf` is not installed and
   this box cannot `dnf install`; a brew or container perf needs your go-ahead.
-- [ ] [perf][dsv4] `dspark_moe` / ds41 attention on HIP use the compat cp.async helpers (synchronous loads: they work).  Below the 5% bar as far as the
-  2026-12-21 profile shows (the drafter is a small share of a round); revisit only if a kernel trace puts them near the top.
 - [ ] [deferred][perf][kv][qwen4][nas] `--max-context` costs decode speed even with `--kv-resident` (found 2026-12-16, MTP pack, `--spec 3`, sampled, 3 seeds): code on the NAS 5060 Ti
   135 tok/s with no context flags, ~125 at max-context 300000, ~108-113 at 400000 (kv-resident 20480 or 32768 makes no difference in that range);
   prose is unaffected.  `--max-context 400000` alone (no kv-resident) is worse: NAS 80 code, 7900 XT 110 code (-23%), 95 prose (-13%).  On the 7900 XT
@@ -177,9 +216,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   2026-12-26: the ~7% was too low (the saving per row only appears from ~1024 rows): 2048-row chunks estimate +25% on
   MMQ, +35-40% with 16-bit products where faster, and fit at max-context 50000.  See
   [plan-shared-prefill-gemm.md](plan-shared-prefill-gemm.md) step 4.
-- [ ] [deferred][perf][glimmer] IQ3_XXS drafted windows run at ~2/3 of Q4_K's speed (code 50 against 79 tok/s,
-  2026-12-25): `q4_product` multiplies 8 columns a `iq_mmvq` / `native_mmvq` call, Q4_K has a WMMA kernel for the
-  window.  A gain needs a window GEMM for IQ3 types.  Why not now: IQ3_XXS only buys 2.4 GiB on a model that fits.
 - [ ] [correctness][glimmer] greedy chat replies differ between `spec 12` and `spec 0` from the first token (up to 0.17
   in logprob; same at a4e264be1, so older than the IQ work).  With `BASALT_Q4K_WMMA=0` only one prompt's first-token
   logprob still differs (0.013, same text): mostly the Q4_K window WMMA kernel, which is not bit-identical to the

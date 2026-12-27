@@ -934,4 +934,9 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
   new / old (40177097a) / old / new, same pack and config, medians: code 38.1 | 37.5, prose 34.3 | 34.3, code-25k
   37.5 | 35.3, accepted .75 both.  The 12-22 build no longer reaches 43 either; what changed on the machine is not known.
   Logs: `~/tmp/llama-ab/ds41-rerun-1225/`.
+- [x] [perf][inkling2] DFlash2 against DSpark with two requests (`max-running 2`, `bench.py -j 2 -n 3`, arms A B C C B A,
+  total tok/s, DFlash2 | DSpark | off): code 136 | 131 | 115, prose 94 | 88 | 118, code-25k 96 | 92 | 88.  Replies are
+  identical across the three.  DFlash2 is now in the S980 pack (`dspark_graft.py --replace`; `--roll-back` with
+  `--undo-dir ~/models/undo-df2-inkling` restores the DSpark pack bit for bit).  Through `basalt-inkling2-mini` after the
+  graft: greedy tokens and logprobs equal undrafted; code 114, prose 89, code-25k 89.
 

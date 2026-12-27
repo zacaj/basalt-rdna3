@@ -15,7 +15,7 @@ Speeds in tok/s, measured 2026-12-25 (265K CPU): 600 generated tokens on the `co
 | DeepSeek V4.1 Flash | `deepseek41` | 128G packs | | 38 | 640 | | |
 | Mistral 5 Nano | `mistral5` | APEX-I-Mini (K-quant trunk, IQ3 experts) + MTP | no KV streaming (same as upstream); 2 slots work | 120 | 1900 | | |
 | Muse Glimmer 1.5 (30B dense) | `museglimmer` | meta's INT4-Q4_K GGUF + DFlash 2 | slow prefill; vision by graft; IQ3_XXS is 2.4 GiB smaller but slower; drafted replies differ from undrafted | 80 | 570 | 65 | 550 |
-| Inkling 2 Mini | `inkling2` | unsloth UD-IQ3_XXS GGUF + DSpark drafter | DFlash2 also runs (slightly faster); vision, two slots and NVFP4 / FP8 K/V untested | 105 | 2100 | 105 (SQ-15) | 2100 |
+| Inkling 2 Mini | `inkling2` | unsloth UD-IQ3_XXS GGUF + DFlash2 drafter | vision and NVFP4 / FP8 K/V untested | 114 | 2100 | 105 (SQ-15) | 2100 |
 | Qwen3.8-27B (dense) | `qwen35` | unsloth IQ4_XS GGUF + DFlash2 (`llm basalt qwen38-27b`) | 33 without drafting (llama.cpp 35); no MTP; 2 slots work | 72 | 740 | | |
 
 Other architectures (`hy4flash`, `ernie55`, `gemma4`, `glm5next`) are untested.
@@ -96,7 +96,7 @@ python3 tools/convert/museglimmer_vision_graft.py --mmproj mmproj-Muse-Glimmer-1
 
 IQ3_XXS takes 2.4 GiB less VRAM than Q4_K (13.0 against 15.4 GiB at 32k context) and matches llama.cpp as closely, but drafts at about two thirds of the speed (50 against 79 tok/s on `code`, 38 against 57 on prose): its drafted windows multiply eight columns a kernel call, where Q4_K has one kernel for the window. Without drafting it is slightly faster (35 against 32 tok/s); prompts read at the same speed.
 
-Inkling 2 Mini can use incoai's DFlash2 drafter in place of the DSpark drafter. It measured slightly faster (116 against 114 tok/s on `code`, 88 against 85 on prose):
+Inkling 2 Mini runs best with incoai's DFlash2 drafter in place of the DSpark drafter: one request at a time, 116 against 114 tok/s on `code` and 88 against 85 on prose; two at once (`max-running` 2), 136 against 131 and 94 against 88 in total. With two requests on prose, drafting off is faster still (118):
 
 ```bash
 python3 tools/convert/dspark_graft.py --dflash2 Inkling-2-Mini-DFlash2 --config config.json \

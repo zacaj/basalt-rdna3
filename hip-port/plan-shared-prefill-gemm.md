@@ -82,6 +82,23 @@ Passes.  The plan's 4096 rows is wrong for Glimmer: its KV ring holds `kChunk` =
 
 So step 5 is worth doing on MMQ alone; conversion is a second, smaller gain on top.
 
+## Step 5 experiment (2026-12-27): widen the Q4_K window instead of porting `PromptPath`
+
+`body_q4k` already reads any number of rows (MMQ, attention in groups, drafter taps).  Temporary builds with `kQ4Rows`
+raised and the q8_1 buffer's size capped at 320 rows (CLI, 16541 tokens, max-context 50000):
+
+| `kQ4Rows` | 128 | 512 | 1024 | 2048 |
+|---|---|---|---|---|
+| read, s | 25.7 | 23.7 | 21.8 | 21.8 |
+
+Same first tokens.  At 2048 the MMQ kernels take 17.5 s against 21.0 (attention unchanged at 2.6 s), less than step 4
+estimated.  Converting the faster matrices is estimated at another ~2 s on top (not built).
+
+- VRAM at 1024 rows: about 400 MiB more (50k: 2900 -> 2492 MiB free).  **At max-context 180000, the user's config, the
+  load is refused** (needs 3204 MiB of 3118 available).  Every `Shared` buffer grew with the constant, so a prompt-only
+  set would be smaller; by how much is not measured.
+- The served engine aborts on another q8_1 quantize of 1024 rows (the CLI did not reach it); not localized.
+
 ## Checks
 
 - `ctest` for the prefill, gemm, dense, mistral5 and qwen4exp kernels, against `KNOWN_FAILING_TESTS.md`.
