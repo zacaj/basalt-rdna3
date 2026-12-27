@@ -1,6 +1,6 @@
 # Plan: one dense prompt product for Flash-Next, qwen35, mistral5 and Glimmer
 
-Status: steps 1-3 built and checked, 2026-12-26.
+Status: steps 1-3 built and checked, step 4 measured (passes), 2026-12-26.
 
 ## Why
 
@@ -66,6 +66,21 @@ read 2119/2109 -> 2098/2115 tok/s, same free VRAM, ctest as in step 1.
    4, the drafter's taps.  No product code of its own for any quant.
 
 Steps 1-3 are worth doing whatever step 4 says.
+
+## Step 4 result (2026-12-26)
+
+Passes.  The plan's 4096 rows is wrong for Glimmer: its KV ring holds `kChunk` = 2048 rows past a checkpoint.
+
+- Trace (CLI, 16.5k tokens, 128-row windows): MMQ and its split-K fixup 21.0 of 24.9 s, attention 2.6 s.
+- Products alone, back to back, ms per layer per 2048 rows: MMQ at 128 / 256 / 1024 / 2048 rows 59.0 / 57.6 / 47.0 /
+  44.6; converting at 2048 47.4, and 39.2 taking the faster of the two per matrix (FFN down, K 19968, stays on MMQ).
+  The real 128-row windows run at 49.6, so the benchmark is good for ratios only.
+- Estimate for `code-25k` (611 tok/s served now): 2048-row chunks on MMQ about +25%, with conversion where faster
+  about +35-40%.  The attention's time is taken as unchanged (not measured at 2048).
+- VRAM at `max-context 50000` with the drafter: 2900 MiB free with everything loaded; chunk buffers about 0.7 GB
+  (from the shapes, not built).
+
+So step 5 is worth doing on MMQ alone; conversion is a second, smaller gain on top.
 
 ## Checks
 

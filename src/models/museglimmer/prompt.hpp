@@ -80,6 +80,8 @@ public:
     float* gs_rows() const { return gs_; }     ///< and their token scales [kChunk]
 
 private:
+    /// Throws when a chunk of `rows` rows is past kChunk (the buffers would overrun), naming the constant.
+    static void check_rows(int rows);
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
     void project_tap(int j, int rows, float* sum, cudaStream_t st);
     void* saved_tap(int j) const;

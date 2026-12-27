@@ -196,6 +196,7 @@ bool PromptPath::unpark(std::string& err) {
 }
 
 const int32_t* PromptPath::positions(int rows, int64_t pos0, cudaStream_t st) {
+    check_rows(rows);
     cudaEventSynchronize(staged_);
     for (int i = 0; i < rows; ++i) io_h_[kChunk + i] = (int32_t) (pos0 + i);
     cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
@@ -211,8 +212,16 @@ void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vect
     forward(0, l1 < 0 ? m_->geo().n_layers : l1, n, pos0, pos, caches, st, false);
 }
 
+void PromptPath::check_rows(int rows) {
+    if (rows > kChunk)
+        throw std::runtime_error("museglimmer prompt: a chunk of " + std::to_string(rows) + " rows was asked for, the most is " +
+                                 std::to_string(kChunk) + " (kChunk, src/models/museglimmer/model.hpp: it sizes the chunk "
+                                 "buffers and, with the window, the KV rings)");
+}
+
 void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced,
                        int l1) {
+    check_rows(rows);
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     cudaEventSynchronize(staged_);

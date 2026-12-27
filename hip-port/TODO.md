@@ -174,6 +174,9 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   +3.4% (637 vs 616 tok/s, cold code-25k), so a 2048-row path is worth at most ~7% and needs `attn_prompt` on HIP, Q4_K
   products and the drafter commit in `PromptPath`, and ~400 MB of chunk buffers.  256 rows alone is not worth its VRAM
   (2026-12-22: no longer fits max-context 180000); 512 fails the load probe (q8_1 quantize takes 320 columns).
+  2026-12-26: the ~7% was too low (the saving per row only appears from ~1024 rows): 2048-row chunks estimate +25% on
+  MMQ, +35-40% with 16-bit products where faster, and fit at max-context 50000.  See
+  [plan-shared-prefill-gemm.md](plan-shared-prefill-gemm.md) step 4.
 - [ ] [deferred][perf][glimmer] IQ3_XXS drafted windows run at ~2/3 of Q4_K's speed (code 50 against 79 tok/s,
   2026-12-25): `q4_product` multiplies 8 columns a `iq_mmvq` / `native_mmvq` call, Q4_K has a WMMA kernel for the
   window.  A gain needs a window GEMM for IQ3 types.  Why not now: IQ3_XXS only buys 2.4 GiB on a model that fits.
