@@ -651,7 +651,7 @@ class CancelledRead(unittest.TestCase):
     """A request cancelled mid-read is recorded with the tokens the engine read, not the whole prompt."""
 
     def test_parse_done_read_field(self):
-        e = SimpleNamespace()
+        e = SimpleNamespace(_take_drafts=lambda _done: None)
         ProcessEngine._parse_done(e, "DONE 0 98179 17565.0 0.0 cancel 0 0 0 0 0 0 0 0.0 12288")
         self.assertEqual((e.last["prompt_tokens"], e.last["prompt_read"], e.last["finish"]), (98179, 12288, "cancel"))
         ProcessEngine._parse_done(e, "DONE 0 98179 17565.0 0.0 cancel 0 0 0 0 0 0 0 0.0")

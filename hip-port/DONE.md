@@ -26,6 +26,10 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
   dequantized to FP16 in 8 MiB slices and run on `gemm16` (moved out of qwen4exp to `src/prefill/gemm16.cu`, with
   `gemm16_parity`).  code-25k prompt read 1918 -> 2098 tok/s (+9.4%), expert placement unchanged.
   `BASALT_M5_DENSE_MMQ=1` goes back.  Details: [plan-nemo-gemm16.md](plan-nemo-gemm16.md).
+- [x] [ci] lint and tests in `hip.yml` (2026-12-26): upstream's checks minus the file length limit. Debug traces and
+  the fork/exec test are in the two `.allow` files. Run in an Ubuntu 24.04 container without a GPU: Python 3983 passed,
+  CPU C++ 223 of 225 (the two excluded are in `KNOWN_FAILING_TESTS.md`). `inkling2/kernels/tp2_comm.cu` is in no build
+  target and does not compile under HIP.
 - [x] [correctness][batch][qwen4] two concurrent requests gave different greedy replies from the same requests alone
   (2026-12-25): a kernel path difference, not a leak between slots; fixed.  Drafting on and off both showed it (served,
   spec 0: 0 of 3 rounds matched).  On AMD a solo window runs the unfused GDN chain (no thread-block clusters), while a
@@ -92,7 +96,8 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [ci] HIP build and release workflow (2026-12-24): `.github/workflows/hip.yml`, plan in `plan-release-ci.md`.
   AMD's ROCm 10.2 apt repo has no rocWMMA, rocPRIM or hipCUB package; `tools/hip_rocm_apt.sh` takes the headers from
   `rocm-libraries` tag therock-10.2. Checked in containers: clean build (471 s on 4 cores), the archive on a runtime-only
-  Ubuntu 24.04, Qwen3.8-27B served on the 7900 XT at 33.1 t/s. Not yet run on GitHub.
+  Ubuntu 24.04, Qwen3.8-27B served on the 7900 XT at 33.1 t/s. First release `v0.11.0-hip.1` (2026-12-25) tested the
+  same way from its public download: 33.4 t/s.
 - [x] [perf][mtp][qwen4] the MTP draft head was an exact pass over the whole vocabulary (2026-12-24).  Not a kernel
   problem: none of the local qwen4 packs carries `mtp/draft_vocab` (the GGUF and `--sections-from` routes do not add it;
   only `--checkpoint` conversion does), so the shipped `data/draft-vocab/qwen4-mtp.txt` (24,000 ids) was never used.  An

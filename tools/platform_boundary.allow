@@ -1,1 +1,2 @@
 # Legacy raw OS/platform hits outside src/platform: <count> <path>. Counts only go down; new code uses src/platform.
+3 tests/kernels/hip_unported_fault_test.cu

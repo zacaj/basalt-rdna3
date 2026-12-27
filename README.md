@@ -47,7 +47,7 @@ The archive includes the converter (`tools/convert/`; see [Models and packs](#mo
 
 On other distros, install ROCm 10.2 with its hipBLAS and hipBLASLt libraries and set `LD_LIBRARY_PATH` to its `lib` folder. The system needs glibc 2.39 or newer.
 
-A `v*-hip.*` tag (e.g. `v0.11.0-hip.1`, matching the version in `CMakeLists.txt`) publishes a release through `.github/workflows/hip.yml`.
+A `v*-hip.*` tag (e.g. `v0.11.0-hip.1`, matching the version in `CMakeLists.txt`) publishes a release through `.github/workflows/hip.yml`, after its lint and CPU test jobs pass.
 
 ## Requirements
 
