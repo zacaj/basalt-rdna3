@@ -665,6 +665,10 @@ bool FileExpertSource::finish_complement(bool unbuffered, std::string& err) {
                  (double) resident_bytes() / 1073741824.0, (double) pinned_bytes() / 1073741824.0,
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - pc.pin_t0).count(),
                  note.empty() ? "" : "; ", note.c_str());
+    if (pin && pinned_bytes() < resident_bytes())
+        basalt::log::warn("basalt", "not all experts could be page-locked (%.1f of %.1f GiB kept in RAM): the others "
+                     "are never read over PCIe, so their cache misses all run on the CPU",
+                     (double) pinned_bytes() / 1073741824.0, (double) resident_bytes() / 1073741824.0);
     if (lend) {
         std::string why;
         if (complement_lent_slots_ < n_slots - lend_from_slot)

@@ -47,7 +47,7 @@ PinnedArena::PinnedArena(uint64_t bytes, uint64_t slice) : PinnedArena(bytes, un
 }
 
 PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
-                         const std::string& shared_file, uint64_t shared_hash) : capacity(bytes) {
+                         const std::string& shared_file, uint64_t shared_hash, bool register_now) : capacity(bytes) {
     if (bytes == 0) return;
     basalt::platform::RegionBacking region_backing = basalt::platform::RegionBacking::NormalPages;
     base = basalt::platform::alloc_region(bytes, region_backing, note, shared_file, shared_hash, mapping_base,
@@ -57,7 +57,7 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
 
     // Register with CUDA BEFORE any page is touched: cudaHostRegister pins what is resident now, and a region
     // that has already been faulted in page by page is far more expensive to register and may fail outright.
-    if (base) {
+    if (base && register_now) {
         const RamPin p = pin_ram(base, bytes, bytes, bounds, /*mapped=*/true);
         registered_bytes = p.registered_bytes;
         locked_bytes = p.locked_bytes;

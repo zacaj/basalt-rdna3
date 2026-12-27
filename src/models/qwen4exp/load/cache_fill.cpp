@@ -683,6 +683,28 @@ int cache_fill(Context& context) {
     context.cache_fill_bytes = &cache_fill_bytes;
     context.peer_split_bytes = peer_split_bytes;
     context.peer_expert_room = peer_expert_room;
+    // An arena over the page-lock budget: page-lock what decode reads over PCIe - the experts outside VRAM, hottest
+    // first, then the VRAM residents, coldest first (the ones a swap is most likely to put out)
+    if (context.arena_src->pin_deferred()) {
+        const auto& lay = basalt::kernels::cpu::expert_layout();
+        std::vector<std::pair<int32_t, int32_t>> order = profile;
+        std::vector<char> seen((size_t) (g.n_layers * g.n_expert), 0);
+        for (const auto& p : order) seen[(size_t) (p.first * g.n_expert + p.second)] = 1;
+        for (int64_t e = 0; e < g.n_expert; ++e)   // unranked ones, every layer in turn
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                if (!seen[(size_t) (l * g.n_expert + e)]) order.emplace_back((int32_t) l, (int32_t) e);
+        std::vector<std::pair<int32_t, int32_t>> priority, resident;
+        for (const auto& p : order) (xcache.slot_of(p.first, p.second) >= 0 ? resident : priority).push_back(p);
+        const int64_t n_outside = (int64_t) priority.size();
+        priority.insert(priority.end(), resident.rbegin(), resident.rend());
+        std::string note;
+        const int64_t done = context.arena_src->pin_experts(priority, note);
+        const double gib = 1073741824.0;
+        basalt::log::warn("basalt generate", "not all experts could be page-locked (%.1f of %.1f GiB; %s): %lld of the "
+                          "%lld outside VRAM can be read over PCIe, the other experts' cache misses run on the CPU",
+                          (double) context.arena_src->pinned_bytes() / gib, (double) lay.total / gib, note.c_str(),
+                          (long long) std::min(done, n_outside), (long long) n_outside);
+    }
     return token_path(context);
 }
 

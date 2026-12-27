@@ -119,7 +119,8 @@ ArenaExpertSource::~ArenaExpertSource() { close(); }
 
 bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int64_t n_expert, int threads,
                              std::string& err,
-                             const std::string& shared_arena_file) {
+                             const std::string& shared_arena_file,
+                             const std::vector<std::pair<int32_t, int32_t>>* rank) {
     close();
     const bool thin = !files_in.gather.empty();
     const std::string path = thin ? std::string("the source GGUF (thin pack)") : files_in.experts.path;
@@ -222,8 +223,59 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
         hash_u64(fill_id, files_in.experts.offset);
         if (!fill_id) fill_id = 1;
     }
-    PinnedArena* a = new PinnedArena(want + (uint64_t) blob, bounds, shared_arena_file,
-                                     arena_hash);
+    // Over the page-lock budget, only part of the arena can be read over PCIe.  Which part is chosen after the VRAM
+    // cache is filled (pin_experts); here each layer's experts are placed hottest first, so that what is chosen is a
+    // few long runs a layer rather than thousands of single experts.
+    {
+        uint64_t allowance = 0;
+        std::string why;
+        deferred_ = basalt::platform::kBoundHostRegistration && shared_arena_file.empty() && host_pin_budget(allowance, why) &&
+                    want + (uint64_t) blob > allowance;
+    }
+    // Deferred: every expert starts on a page of its own, so that a registration never ends inside one (CUDA refuses a
+    // copy that is only partly in a registered range)
+    const uint64_t page = basalt::platform::system_page_size();
+    const auto whole_pages = [page](uint64_t n) { return (n + page - 1) / page * page; };
+    uint64_t arena_want = want;
+    if (deferred_) {
+        std::vector<int64_t> place((size_t) (n_layers * n_expert), INT64_MAX);
+        if (rank)
+            for (size_t i = 0; i < rank->size(); ++i) {
+                const int64_t l = (*rank)[i].first, e = (*rank)[i].second;
+                if (l >= 0 && l < n_layers && e >= 0 && e < n_expert) place[(size_t) (l * n_expert + e)] = (int64_t) i;
+            }
+        at_.assign((size_t) (n_layers * n_expert), 0);
+        std::vector<int64_t> order((size_t) n_expert);
+        uint64_t off = 0;
+        for (int64_t l = 0; l < n_layers; ++l) {
+            for (int64_t e = 0; e < n_expert; ++e) order[(size_t) e] = e;
+            std::stable_sort(order.begin(), order.end(), [&](int64_t x, int64_t y) {
+                return place[(size_t) (l * n_expert + x)] < place[(size_t) (l * n_expert + y)];
+            });
+            for (int64_t e : order) {
+                at_[(size_t) (l * n_expert + e)] = off;
+                off += whole_pages(lay.blob_size(l, e));
+            }
+        }
+        arena_want = off;
+        // the gather's destinations are in the layout's order: move each to its expert's place
+        if (thin) {
+            std::vector<std::pair<uint64_t, uint64_t>> moved;   // (layout offset, arena offset)
+            moved.reserve((size_t) (n_layers * n_expert));
+            for (int64_t l = 0; l < n_layers; ++l)
+                for (int64_t e = 0; e < n_expert; ++e)
+                    moved.emplace_back(lay.blob_offset(l, e), at_[(size_t) (l * n_expert + e)]);
+            std::sort(moved.begin(), moved.end());
+            for (ExpertGatherCopy& c : gather_copies) {
+                auto it = std::upper_bound(moved.begin(), moved.end(), std::make_pair((uint64_t) c.dst, UINT64_MAX));
+                if (it == moved.begin()) { err = "ArenaExpertSource: a gathered expert is outside the layout"; return false; }
+                --it;
+                c.dst = it->second + (c.dst - it->first);
+            }
+        }
+    }
+    PinnedArena* a = new PinnedArena(arena_want + (uint64_t) blob, bounds, shared_arena_file,
+                                     arena_hash, !deferred_);
     if (!a->valid()) {
         const std::string why = a->note;
         delete a;
@@ -281,13 +333,25 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
                 return false;
             }
             const int arena_file = arena_plan.file_fd(fd);
-            for (size_t l = 0; l < (size_t) n_layers; ++l) {
-                LoadItem it;
-                it.file = arena_file;
-                it.off = files_in.experts.offset + loff[l];
-                it.bytes = lbytes[l];
-                it.host = a->data() + (size_t) loff[l];
-                arena_plan.add(it);
+            if (at_.empty()) {
+                for (size_t l = 0; l < (size_t) n_layers; ++l) {
+                    LoadItem it;
+                    it.file = arena_file;
+                    it.off = files_in.experts.offset + loff[l];
+                    it.bytes = lbytes[l];
+                    it.host = a->data() + (size_t) loff[l];
+                    arena_plan.add(it);
+                }
+            } else {
+                for (int64_t l = 0; l < n_layers; ++l)
+                    for (int64_t e = 0; e < n_expert; ++e) {
+                        LoadItem it;
+                        it.file = arena_file;
+                        it.off = files_in.experts.offset + lay.blob_offset(l, e);
+                        it.bytes = lay.blob_size(l, e);
+                        it.host = a->data() + (size_t) at_[(size_t) (l * n_expert + e)];
+                        arena_plan.add(it);
+                    }
             }
         }
         Loader arena_loader(std::max(threads, 1));
@@ -332,6 +396,7 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
     n_expert_ = n_expert;
     reads_ = 0;
     note_ = filled ? a->note + "; filled by another engine, nothing read" : a->note;
+    if (deferred_) note_ = "over the page-lock budget: experts are page-locked after the VRAM fill; " + note_;
     gib_per_s_ = arena_s > 0 ? (double) want / 1073741824.0 / arena_s : 0.0;
     return true;
 }
@@ -345,12 +410,92 @@ void ArenaExpertSource::close() {
     base_ = nullptr;
     blobs_ = 0;
     n_expert_ = 0;
+    at_.clear();
+    alias_.clear();
+    layer_pinned_.clear();
+    deferred_ = false;
+}
+
+uint64_t ArenaExpertSource::at(int64_t layer, int64_t expert) const {
+    return at_.empty() ? basalt::kernels::cpu::expert_layout().blob_offset(layer, expert)
+                       : at_[(size_t) (layer * n_expert_ + expert)];
+}
+
+int64_t ArenaExpertSource::pin_experts(const std::vector<std::pair<int32_t, int32_t>>& priority, std::string& note) {
+    note.clear();
+    if (!deferred_ || arena_ == nullptr || !alias_.empty()) return 0;
+    PinnedArena* a = (PinnedArena*) arena_;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const int64_t n_layers = blobs_ / n_expert_;
+    uint64_t allowance = 0;
+    std::string why;
+    if (!host_pin_budget(allowance, why)) allowance = lay.total;
+    const uint64_t page = basalt::platform::system_page_size();
+    const auto whole_pages = [page](uint64_t n) { return (n + page - 1) / page * page; };
+    std::vector<char> want((size_t) blobs_, 0);
+    uint64_t sum = 0;
+    for (const auto& p : priority) {
+        const uint64_t b = whole_pages(lay.blob_size(p.first, p.second));
+        if (sum + b > allowance) break;
+        sum += b;
+        want[(size_t) (p.first * n_expert_ + p.second)] = 1;
+    }
+    alias_.assign((size_t) blobs_, nullptr);
+    layer_pinned_.assign((size_t) n_layers, 0);
+    std::vector<std::pair<uint64_t, int64_t>> in_layer((size_t) n_expert_);
+    bool refused = false;
+    for (int64_t l = 0; l < n_layers && !refused; ++l) {
+        for (int64_t e = 0; e < n_expert_; ++e) in_layer[(size_t) e] = {at(l, e), e};
+        std::sort(in_layer.begin(), in_layer.end());
+        for (size_t i = 0; i < in_layer.size() && !refused;) {
+            if (!want[(size_t) (l * n_expert_ + in_layer[i].second)]) { ++i; continue; }
+            size_t j = i;
+            while (j < in_layer.size() && want[(size_t) (l * n_expert_ + in_layer[j].second)]) ++j;
+            // whole experts on whole pages
+            const uint64_t beg = in_layer[i].first;
+            const uint64_t end = in_layer[j - 1].first + whole_pages(lay.blob_size(l, in_layer[j - 1].second));
+            void* host = (void*) (base_ + beg);
+            void* dev = nullptr;
+            cudaError_t st = cudaHostRegister(host, (size_t) (end - beg),
+                                              cudaHostRegisterPortable | cudaHostRegisterMapped);
+            if (st == cudaSuccess) {
+                st = cudaHostGetDevicePointer(&dev, host, 0);
+                if (st != cudaSuccess) (void) cudaHostUnregister(host);
+            }
+            if (st != cudaSuccess) {
+                (void) cudaGetLastError();
+                note = std::string("cudaHostRegister: ") + cudaGetErrorString(st);
+                refused = true;
+                break;
+            }
+            a->slice_bytes = 1;   // the destructor unregisters each range of slice_starts
+            a->slice_starts.push_back(beg);
+            a->registered_bytes += end - beg;
+            ++a->registered_slices;
+            for (size_t k = i; k < j; ++k)
+                alias_[(size_t) (l * n_expert_ + in_layer[k].second)] = (const uint8_t*) dev + (in_layer[k].first - beg);
+            layer_pinned_[(size_t) l] = 1;
+            i = j;
+        }
+    }
+    pinned_bytes_ = a->registered_bytes;
+    int64_t head = 0;
+    while (head < (int64_t) priority.size() &&
+           alias_[(size_t) (priority[(size_t) head].first * n_expert_ + priority[(size_t) head].second)] != nullptr)
+        ++head;
+    if (note.empty()) note = std::to_string(a->registered_slices) + " ranges, budget " + why;
+    return head;
+}
+
+bool ArenaExpertSource::pcie_layer(int64_t layer) const {
+    if (!deferred_) return ExpertSource::pcie_layer(layer);
+    return layer >= 0 && layer < (int64_t) layer_pinned_.size() && layer_pinned_[(size_t) layer] != 0;
 }
 
 void ArenaExpertSource::prefetch(int64_t layer, int64_t expert) {
     if (!map_ || layer < 0 || expert < 0 || expert >= n_expert_) return;
     const auto& lay = basalt::kernels::cpu::expert_layout();
-    map_.prefetch(lay.blob_offset(layer, expert), lay.blob_size(layer, expert));
+    map_.prefetch(at(layer, expert), lay.blob_size(layer, expert));
 }
 
 // Only the pages wholly inside the blob: a page shared with a neighbour the CPU may still read stays (see
@@ -358,16 +503,18 @@ void ArenaExpertSource::prefetch(int64_t layer, int64_t expert) {
 uint64_t ArenaExpertSource::release(int64_t layer, int64_t expert) {
     if (!map_ || layer < 0 || expert < 0 || expert >= n_expert_) return 0;
     const auto& lay = basalt::kernels::cpu::expert_layout();
-    return map_.release(lay.blob_offset(layer, expert), lay.blob_size(layer, expert));
+    return map_.release(at(layer, expert), lay.blob_size(layer, expert));
 }
 
 bool ArenaExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return false;
+    if (deferred_) return !alias_.empty() && alias_[(size_t) (layer * n_expert_ + expert)] != nullptr;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     return lay.blob_offset(layer, expert) + lay.blob_size(layer, expert) <= pinned_bytes_;
 }
 
 const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) const {
+    if (deferred_) return pinned(layer, expert) ? alias_[(size_t) (layer * n_expert_ + expert)] : nullptr;
     if (dev_slice_.empty() || !pinned(layer, expert)) return nullptr;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     if (slice_bytes_ == 0) return dev_slice_[0] + lay.blob_offset(layer, expert);
@@ -379,7 +526,7 @@ const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) co
 const uint8_t* ArenaExpertSource::resident_blob(int64_t layer, int64_t expert) const {
     if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_ || layer * n_expert_ + expert >= blobs_)
         return nullptr;
-    return base_ + basalt::kernels::cpu::expert_layout().blob_offset(layer, expert);
+    return base_ + at(layer, expert);
 }
 
 const uint8_t* ArenaExpertSource::blob(int64_t layer, int64_t expert) {
@@ -390,7 +537,7 @@ const uint8_t* ArenaExpertSource::blob(int64_t layer, int64_t expert) {
     ++reads_;
     // Pointer arithmetic into resident memory.  No fault, no copy, no mapping - which is the entire point of
     // this class over `FileExpertSource`.
-    return base_ + basalt::kernels::cpu::expert_layout().blob_offset(layer, expert);
+    return base_ + at(layer, expert);
 }
 
 }  // namespace basalt::core

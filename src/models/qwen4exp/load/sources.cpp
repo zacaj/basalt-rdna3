@@ -63,12 +63,27 @@ int sources(Context& context) {
                           o.resident_cpu_experts ? " (resident mode)" : " (--mmap-experts)");
         srcp = &src;
     } else {
-        if (!arena_src.open(expert_files, g.n_layers, g.n_expert, /*threads=*/6, err, o.shared_expert_arena)) {
+        if (!arena_src.open(expert_files, g.n_layers, g.n_expert, /*threads=*/6, err, o.shared_expert_arena,
+                            context.profile)) {
             return fatal_start_error(err);
         }
         if (!arena_src.ram_warning().empty())   // said before the load's numbers, which it explains
             basalt::log::warn("basalt generate", "%s", arena_src.ram_warning().c_str());
         basalt::log::info("basalt generate", "expert arena: %s", arena_src.note().c_str());
+        // The arena is page-locked from its start, a layer at a time: what the driver's limit leaves out is the last layers
+        {
+            const auto& lay = basalt::kernels::cpu::expert_layout();
+            int64_t first = 0;
+            while (first < g.n_layers &&
+                   lay.layer_offset(first) + lay.layer_total_bytes(first) <= arena_src.pinned_bytes())
+                ++first;
+            if (first < g.n_layers && !arena_src.pin_deferred())
+                basalt::log::warn("basalt generate", "not all experts could be page-locked (%.1f of %.1f GiB): those of "
+                                  "layers %lld to %lld are never read over PCIe, so their cache misses all run on the CPU",
+                                  (double) arena_src.pinned_bytes() / (1024.0 * 1024 * 1024),
+                                  (double) lay.total / (1024.0 * 1024 * 1024), (long long) first,
+                                  (long long) g.n_layers - 1);
+        }
         if (arena_src.load_gib_per_second() > 0)   // 0: another engine had filled the shared arena
             basalt::log::info("basalt generate", "loaded %.2f GiB at %.2f GiB/s",
                          (double) basalt::kernels::cpu::expert_layout().total / (1024.0 * 1024 * 1024),

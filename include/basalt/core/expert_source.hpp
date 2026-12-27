@@ -581,9 +581,19 @@ public:
 
     /// Allocates and loads the model's `experts` section.  Prints nothing; the caller reports `note()` and the load
     /// rate, because those are the two numbers that say whether the arena is the one that was asked for.
+    /// `rank` (hottest first; optional): when the arena is over the driver's page-lock budget, each layer's experts are
+    /// stored in this order and nothing is page-locked here - `pin_experts` does it once the VRAM residents are known.
     bool open(const ExpertFiles& files, int64_t n_layers, int64_t n_expert, int threads, std::string& err,
-              const std::string& shared_arena_file = {});
+              const std::string& shared_arena_file = {},
+              const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr);
     void close();
+
+    /// Whether the arena waits for `pin_experts`.
+    bool pin_deferred() const { return deferred_; }
+    /// Page-locks experts in the order of `priority`, as far as the budget reaches.  Returns how many of `priority`'s
+    /// leading experts are page-locked.  Once, before anything asks `pinned`.
+    int64_t pin_experts(const std::vector<std::pair<int32_t, int32_t>>& priority, std::string& note);
+    bool pcie_layer(int64_t layer) const override;
 
     bool mapped() const { return base_ != nullptr; }
     int64_t blobs() const { return blobs_; }
@@ -601,6 +611,9 @@ public:
     /// set by `open` when the RAM available is less than the arena needs (a recommendation; it still loads)
     const std::string& ram_warning() const { return ram_warning_; }
     double load_gib_per_second() const { return gib_per_s_; }
+    /// The bytes of the arena, from its start, that the driver page-locked: only the experts inside it can be read
+    /// over PCIe.
+    uint64_t pinned_bytes() const { return pinned_bytes_; }
 
 private:
     void* arena_ = nullptr;          ///< the PinnedArena, owned
@@ -615,6 +628,11 @@ private:
     std::string ram_warning_;
     double gib_per_s_ = 0.0;
     uint64_t pinned_bytes_ = 0;
+    uint64_t at(int64_t layer, int64_t expert) const;   ///< where the expert is in the arena
+    std::vector<uint64_t> at_;                          ///< per expert; empty: the layout's order
+    bool deferred_ = false;
+    std::vector<const uint8_t*> alias_;                 ///< deferred pinning: per expert, null if not page-locked
+    std::vector<char> layer_pinned_;                    ///< deferred pinning: the layer has a page-locked expert
 };
 
 }  // namespace basalt::core
