@@ -3,8 +3,10 @@
 // src/prefill/gemm.cu - see include/basalt/prefill/gemm.hpp.
 #include "basalt/prefill/gemm.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/prefill/gemm16.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
 
 #include <cublasLt.h>
@@ -617,6 +619,59 @@ bool DenseGemm::thin_multi(const uint16_t* X, const BF16Seg* segs, int n, int64_
         basalt::log::error("basalt", "prefill gemm: thin products: %s", cudaGetErrorString(e));
         std::exit(1);
     }
+    return true;
+}
+
+bool DenseGemm::block_type(int ggml_type) {
+    switch (ggml_type) {
+        case 2: case 6: case 7: case 8: case 10: case 11: case 12: case 13: case 14:   // Q4_0 .. Q6_K
+        case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23: case 29: case 42: return true;
+    }
+    return false;
+}
+
+size_t DenseGemm::block_input_bytes(int64_t rows, int64_t cols, bool converting) {
+    const size_t n = prefill::mmq::q8_bytes(rows, cols);
+    return converting ? std::max(n, (size_t) rows * (size_t) cols * sizeof(uint16_t)) : n;
+}
+
+bool DenseGemm::converts(int ggml_type, int64_t K, int64_t T) const {
+#if defined(__HIP_PLATFORM_AMD__)
+    return T >= blocks_.from_rows && K % 256 == 0 && block_type(ggml_type);
+#else
+    (void) ggml_type, (void) K, (void) T;
+    return false;
+#endif
+}
+
+void DenseGemm::block_input(const float* x, int ggml_type, int64_t K, int64_t T, void* xq, void* stream) {
+    if (converts(ggml_type, K, T))
+        basalt::kernels::f32_to_f16_bulk(x, static_cast<uint16_t*>(xq), T * K, (cudaStream_t) stream);
+    else
+        prefill::mmq::quantize(x, nullptr, xq, ggml_type, K, K, T, (cudaStream_t) stream);
+}
+
+bool DenseGemm::block_product(int ggml_type, const void* W_blocks, const void* xq, float* y, int64_t T, int64_t N, int64_t K,
+                              void* stream) {
+    // gemm16 directly, not native(): that would send a matrix of at most 256 rows to the thin kernel, another sum order
+    if (converts(ggml_type, K, T))
+        return gemm16_blocks(ggml_type, W_blocks, static_cast<const uint16_t*>(xq), y, T, N, K, N, blocks_.w16,
+                             blocks_.w16_elems, stream);
+    prefill::mmq::Product p;
+    p.w = static_cast<const uint8_t*>(W_blocks);
+    p.type = ggml_type;
+    p.w_rows = N;
+    p.w_cols = K;
+    p.expert_bytes = prefill::mmq::matrix_bytes(ggml_type, N, K);
+    p.n = 1;
+    p.xq = xq;
+    p.bounds = blocks_.bounds;
+    p.ids = blocks_.ids;
+    p.total_rows = T;
+    p.max_rows = T;
+    p.dst = y;
+    p.ld_dst = N;
+    blocks_.mmq->run(p, (cudaStream_t) stream);
     return true;
 }
 

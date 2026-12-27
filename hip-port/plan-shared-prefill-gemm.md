@@ -1,6 +1,6 @@
 # Plan: one dense prompt product for Flash-Next, qwen35, mistral5 and Glimmer
 
-Status: step 1 built and checked, 2026-12-26.
+Status: steps 1 and 2 built and checked, 2026-12-26.
 
 ## Why
 
@@ -44,6 +44,12 @@ Step 1 as built: the common class is `prefill::DenseGemm`; qwen4exp's `prefill::
 prompt-kernel warm-ups, 8-bit copies, `swiglu_pair_f16`), so no caller changed.  Steps 2-5 use `DenseGemm`.  Checked:
 Flash-Next and Qwen4-35B logprobs identical on 15 prompts of 40-5000 rows, `code-25k` read 2341/2334 -> 2333/2343
 tok/s, same expert slots and free VRAM, ctest only `museglimmer_stq_dense_parity` (known).
+
+Step 2 as built: `bind_blocks` / `converts` / `block_input` / `block_product` on `DenseGemm`, from the caller's buffers
+with no BLAS handle.  The converted path calls `gemm16_blocks`, not `native()`, whose thin kernel (at most 256 rows)
+sums in another order; step 3 has to settle that before dropping `gemm16_blocks`.  Checked on the 27B: identical on the
+same 15 prompts at the default cutoff and with every chunk converted, `code-25k` read 848/833 -> 841/837 tok/s, same
+free VRAM, ctest as in step 1.
 
 1. **Move.**  The class to common code, qwen4exp the only user.  No behaviour change.
 2. **MMQ choice and FP32 input.**  Add both; move the dense engine onto it and drop `chunk16`.

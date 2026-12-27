@@ -20,6 +20,8 @@
 
 namespace basalt::prefill {
 
+namespace mmq { class Context; }
+
 class DenseGemm {
 public:
     DenseGemm() = default;
@@ -96,6 +98,33 @@ public:
     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);
 
+    // ---- a prompt chunk's products against GGUF-quant blocks, from the caller's buffers: no BLAS handle, no init().
+    // The one place that chooses between converting the weight to FP16 (the 16-bit GEMM, RDNA3) and MMQ.
+
+    struct BlockBuffers {
+        mmq::Context* mmq = nullptr;
+        const int32_t* ids = nullptr;      ///< MMQ's row map (0, 1, ...)
+        const int32_t* bounds = nullptr;   ///< MMQ's {0, T}
+        uint16_t* w16 = nullptr;           ///< one slice of a weight in FP16; only when converting
+        int64_t w16_elems = 0;
+        int64_t from_rows = kNever;        ///< convert chunks of at least this many rows
+    };
+    static constexpr int64_t kNever = INT64_MAX;
+    void bind_blocks(const BlockBuffers& b) { blocks_ = b; }
+    /// Whether `ggml_type` is a GGUF quant this takes.
+    static bool block_type(int ggml_type);
+    /// Bytes the prepared activations of `rows` x `cols` need.
+    static size_t block_input_bytes(int64_t rows, int64_t cols, bool converting);
+    /// By the weight's type and width, and the chunk's rows.  The two paths round differently, so a row's bits depend
+    /// on the length of the chunk it was read in: a prompt read partly from the cache may get another reply than the
+    /// same prompt read cold.
+    bool converts(int ggml_type, int64_t K, int64_t T) const;
+    /// FP32 rows x[T][K] readied in xq for a product of `ggml_type`: FP16 rows, or MMQ's blocks.
+    void block_input(const float* x, int ggml_type, int64_t K, int64_t T, void* xq, void* stream);
+    /// y[T][N] = x . W^T from block_input's xq (no tensor scale applied).  false: the 16-bit GEMM did not run.
+    bool block_product(int ggml_type, const void* W_blocks, const void* xq, float* y, int64_t T, int64_t N, int64_t K,
+                       void* stream);
+
     uint16_t* scratch() const { return scratch_; }
     int64_t scratch_elems() const { return scratch_elems_; }
     void* stream() const { return stream_; }
@@ -113,6 +142,7 @@ private:
     void product(int type, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                  float beta, const char* what);
 
+    BlockBuffers blocks_;
     float* nat_ = nullptr;        ///< native_bf16's FP32 products (bind_native)
     int64_t nat_elems_ = 0;
     static constexpr int kQ8_0 = 8;

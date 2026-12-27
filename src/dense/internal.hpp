@@ -5,6 +5,7 @@
 #include "basalt/dense/model.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
+#include "basalt/prefill/gemm.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 
 #include <cuda_runtime.h>
@@ -29,8 +30,8 @@ constexpr int64_t kDraftVocab = 262144;   // vocabulary rows the block drafter's
 constexpr int64_t kMtpVocab = 65536;      // and the MTP drafter's: its picks are proposals the full head verifies
 constexpr int kChunk = 4096;      // tokens a prompt chunk reads at once (at most: see Model::chunk)
 constexpr size_t kW16Bytes = 8u << 20;   // ChunkScratch::w16
-// A prompt chunk of at least this many rows runs its GGUF-quant products on the 16-bit GEMM (chunk16,
-// forward_ops.hpp): BASALT_DENSE_PROMPT16_ROWS, 2500 unless set; 0: none does.  Every such chunk converts all of the
+// A prompt chunk of at least this many rows runs its GGUF-quant products on the 16-bit GEMM
+// (DenseGemm::converts): BASALT_DENSE_PROMPT16_ROWS, 2500 unless set; 0: none does.  Every such chunk converts all of the
 // model's weights, so below about 2500 rows MMQ is faster (the 27B on a 7900 XT).
 inline int prompt16_rows() {
     static const int rows = [] {
@@ -147,7 +148,7 @@ struct MoeScratch {
 /// The prompt chunk's scratch (kChunk rows), its mixer and FFN buffers sharing memory.
 struct ChunkScratch {
     float *x = nullptr, *xn = nullptr, *tmp = nullptr;
-    uint16_t* w16 = nullptr;                      // a slice of a dense weight in FP16 (the 16-bit GEMM, chunk16)
+    uint16_t* w16 = nullptr;                      // a slice of a dense weight in FP16 (the 16-bit GEMM)
     void* xq = nullptr;                           // MMQ activations
     float *qkv = nullptr, *z = nullptr, *gate = nullptr, *beta = nullptr, *ab = nullptr;
     float *y = nullptr, *yn = nullptr;
@@ -208,6 +209,7 @@ public:
                                                  // GDN buffer (batch windows commit instead), so a slot costs less
     std::unique_ptr<prefill::mmq::Context> mmq;        // the decode windows' MMQ products
     std::unique_ptr<prefill::mmq::Context> mmq_chunk;  // the prompt chunks' (their stream-k scratch apart from the windows')
+    prefill::DenseGemm blocks;                         // the chunks' GGUF products: mmq_chunk or the 16-bit GEMM
     // a prompt chunk runs on pre_stream, at the greatest priority: decode windows of other sessions (at the lowest) run
     // beside it in what it leaves
     cudaStream_t pre_stream = nullptr;

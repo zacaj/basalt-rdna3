@@ -316,7 +316,7 @@ endif()
 # the prompt path's dense projections (prefill/gemm.hpp): thin products, cuBLAS / gemm16, the int8 and native forms
 add_library(prefill_dense_gemm STATIC src/prefill/gemm.cu)
 target_include_directories(prefill_dense_gemm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
-target_link_libraries(prefill_dense_gemm PUBLIC core kernels prefill_gemm16 prefill_i8 prefill_q8 cublas_library ${_gpu_runtime_target})
+target_link_libraries(prefill_dense_gemm PUBLIC core kernels mmq prefill_gemm16 prefill_i8 prefill_q8 cublas_library ${_gpu_runtime_target})
 add_library(prefill_q8 STATIC src/prefill/q8_gemm.cu)
 set_target_properties(prefill_q8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(prefill_q8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

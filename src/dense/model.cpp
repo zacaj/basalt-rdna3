@@ -164,9 +164,8 @@ size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_conte
 // cs.xq: a prompt chunk's activations of the widest product input, as MMQ's blocks, E4M3, or (HIP, dense models) the
 // FP16 rows of the 16-bit GEMM
 static size_t chunk_xq_bytes(const Geometry& g, size_t T, size_t widest) {
-    size_t n = std::max(prefill::mmq::q8_bytes(T, (int64_t) widest), prefill::fp8::act_bytes(T, (int64_t) widest));
-    if (prompt16_on(g)) n = std::max(n, T * widest * sizeof(uint16_t));
-    return n;
+    return std::max(prefill::DenseGemm::block_input_bytes((int64_t) T, (int64_t) widest, prompt16_on(g)),
+                    (size_t) prefill::fp8::act_bytes(T, (int64_t) widest));
 }
 
 size_t chunk_bytes(const Geometry& g, size_t T = kChunk) {
@@ -438,6 +437,8 @@ bool Model::ensure_chunk(std::string& err) {
         return false;
     }
     prefill::mmq::iota(b.iota, (int64_t) T, nullptr);
+    blocks.bind_blocks({mmq_chunk.get(), b.iota, b.bounds, b.w16, (int64_t) (kW16Bytes / sizeof(uint16_t)),
+                        prompt16_on(gg) ? prompt16_rows() : prefill::DenseGemm::kNever});
     if (cudaDeviceSynchronize() != cudaSuccess) {
         err = o.arch + ": preparing the prompt kernels failed";
         return false;
