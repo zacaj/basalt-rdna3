@@ -57,6 +57,12 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   cached conversation, which may differ.  Time those with `--short-read 0` against the default (the two paths compute
   differently, so compare replies too).  Also open: any read takes at least ~0.3 s, and how much of that is converting
   the ~4 G of dense weights per chunk is not separated.  Harness: `~/tmp/llama-ab/basalt-q27g16/qfn/`.
+- [ ] [correctness][prefill][qwen4][swift][nas] After the NAS pulls the shared prefill GEMM
+  ([plan-shared-prefill-gemm.md](plan-shared-prefill-gemm.md), from step 1): check the CUDA path.  Record Flash-Next
+  greedy output and logprobs **before** pulling, then compare, and run `ctest`.  The tests that build there cover only
+  part of `prefill::Gemm` (`f16`, `bf16`: `prefill_width_test`, `prefill_mmq_kq_test`; `native_bf16`:
+  `prefill_native_bf16_test`; `bf16_w`: `prefill_hc_up_mix_test`, `hc8_parity`), and none compares with the bits from
+  before the move.  Not covered through the class: `native`, `q8_multi`, `i8` / `i8_multi`, `bf16_multi`: add a test.
 
 ## Deferred (parked on purpose)
 

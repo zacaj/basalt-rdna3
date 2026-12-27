@@ -1,0 +1,77 @@
+# Plan: one dense prompt product for Flash-Next, qwen35, mistral5 and Glimmer
+
+Status: step 1 built and checked, 2026-12-26.
+
+## Why
+
+Each engine decides for itself how to run a dense prompt product on a weight format: `prefill::Gemm` (qwen4exp),
+`chunk16` / `gemm` (dense engine), `dense16` / `mmq_dense` (mistral5), `q4_product` and MMQ in `session_q4k.cpp`
+(Glimmer).  The kernels under them are shared; the choice is not.  A new format or a speed fix lands in one engine at a
+time.  `gemm16_blocks` is already a second copy of `Gemm::native`'s slicing loop.
+
+## Target
+
+`prefill::Gemm` (already in namespace `basalt::prefill`) moves to `include/basalt/prefill/gemm.hpp` and `src/prefill/`,
+and is what all four call.
+
+- In: input rows (FP16, or FP32 which it converts), a weight (ggml type, rows, cols, blocks or BF16 / int8 copy), a row
+  stride and the output.
+- It chooses the kernel: hipBLASLt / cuBLAS, the gfx11 16-bit GEMM, int8 (Q8_0 and `i8`), or MMQ below the caller's row
+  cutoff.
+- It says how much scratch and activation buffer a chunk of T rows needs, so each engine's memory plan asks it.
+- Per-caller settings, so that no model's output changes by moving:
+
+| Caller | Row cutoff for converting (below it: MMQ) | Q8_0 |
+|---|---|---|
+| Flash-Next / Qwen4 | none, as now | int8 cores, as now |
+| qwen35 | 2500 (`BASALT_DENSE_PROMPT16_ROWS`) | as now (MMQ or converted) |
+| mistral5 | 0, as now | MMQ, as now |
+| Glimmer (new path) | measured in step 4 | measured in step 4 |
+
+Stays with qwen4exp: the PLE warm-up (`warm_ple_products`), hc8 dequantize (`bf16_w`'s 8-bit copy), `swiglu_pair_f16`
+unless another caller wants it.  `gemm16.cu` keeps the kernel; `gemm16_blocks` goes.
+
+Out of scope: the layer walks (attention, norms, caches), decode window kernels, routed experts, FP8 / FP4 plane
+products (they stay where they are until a caller needs them through this class), and the other engines (inkling2,
+deepseek41, hy4flash, ernie55, gemma4, glm5next).
+
+## Steps
+
+Each step ends with output bit-identical to before it (next-token logprobs over prompts on both sides of every cutoff,
+greedy text) and is its own commit.
+
+Step 1 as built: the common class is `prefill::DenseGemm`; qwen4exp's `prefill::Gemm` derives from it (PLE and
+prompt-kernel warm-ups, 8-bit copies, `swiglu_pair_f16`), so no caller changed.  Steps 2-5 use `DenseGemm`.  Checked:
+Flash-Next and Qwen4-35B logprobs identical on 15 prompts of 40-5000 rows, `code-25k` read 2341/2334 -> 2333/2343
+tok/s, same expert slots and free VRAM, ctest only `museglimmer_stq_dense_parity` (known).
+
+1. **Move.**  The class to common code, qwen4exp the only user.  No behaviour change.
+2. **MMQ choice and FP32 input.**  Add both; move the dense engine onto it and drop `chunk16`.
+3. **mistral5** onto it; drop `dense16`, `mmq_dense`'s own branch and `gemm16_blocks`.
+4. **Glimmer gate**, before porting anything.  At 4096 rows: the time of the Q4_K attention (flash kernel over a chunk)
+   and of the products, and the VRAM of the chunk buffers at `max-context 50000`.  Stop if the expected `code-25k`
+   gain is under 5% or they do not fit at that context.
+5. **Glimmer chunked read** for GGUF quants: large chunks in `PromptPath` with these products, the attention from step
+   4, the drafter's taps.  No product code of its own for any quant.
+
+Steps 1-3 are worth doing whatever step 4 says.
+
+## Checks
+
+- `ctest` for the prefill, gemm, dense, mistral5 and qwen4exp kernels, against `KNOWN_FAILING_TESTS.md`.
+- `bench.py code-25k` old / new / new / old per moved engine; short reads (32-4096 rows) with the harness in
+  `~/tmp/llama-ab/basalt-q27g16/`.  No step may be more than 2% slower.
+- Start log: free VRAM and expert slots as before (`Gemm` may bring a BLAS handle into engines that have none).
+- Lints in `tools/`.
+
+## Risks
+
+- **CUDA.**  `Gemm` is also Flash-Next's NVIDIA prompt path, with one cublasLt algorithm pinned per shape so a row's
+  bits do not depend on its chunk.  It cannot be built or tested on this machine.
+- **Bits.**  Moving an engine changes output if it lands on another kernel or slicing.  Every step compares.
+- **Another session** is editing this tree; step 1 touches many qwen4exp files.
+
+## Decided (user, 2026-12-26)
+
+- CUDA is checked when the NAS pulls, not before step 1 is committed (TODO.md, [nas]).
+- Glimmer is tested at a 50k context, so step 4's VRAM question is asked at `max-context 50000`.
