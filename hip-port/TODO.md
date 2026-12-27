@@ -31,6 +31,10 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [bug][fmt][exl3] `convert.py --sections-from BASE --exl3 DIR` crashes with a thin BASE (`ValueError: 'experts' is
   not in list`, `from_exl3` writes `experts` and `gguf` only where BASE has them), after writing the other sections.  A
   full pack as BASE works.  Make it work or refuse at the start.
+- [ ] [correctness][mistral5] the prompt read is not bit-identical across chunk lengths: greedy `spec 0` output on
+  `data/bench/prefill.ids` differs between a 16384 and a 4096 chunk (2026-12-26, repeatable per length, also on a binary
+  from before the 16-bit dense products).  Not localized; see the output identity notes in CLAUDE.md.  A cached prefix
+  splits a prompt into other lengths, so cold and cached replies may differ too (not checked).
 
 ## Deferred (parked on purpose)
 

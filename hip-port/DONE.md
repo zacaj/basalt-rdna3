@@ -4,6 +4,10 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [perf][prefill][mistral5] NemoChonk dense prompt products on the 16-bit GEMM (2026-12-26): K-quant weights are
+  dequantized to FP16 in 8 MiB slices and run on `gemm16` (moved out of qwen4exp to `src/prefill/gemm16.cu`, with
+  `gemm16_parity`).  code-25k prompt read 1918 -> 2098 tok/s (+9.4%), expert placement unchanged.
+  `BASALT_M5_DENSE_MMQ=1` goes back.  Details: [plan-nemo-gemm16.md](plan-nemo-gemm16.md).
 - [x] [correctness][batch][qwen4] two concurrent requests gave different greedy replies from the same requests alone
   (2026-12-25): a kernel path difference, not a leak between slots; fixed.  Drafting on and off both showed it (served,
   spec 0: 0 of 3 rounds matched).  On AMD a solo window runs the unfused GDN chain (no thread-block clusters), while a
