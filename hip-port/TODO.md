@@ -37,6 +37,26 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   splits a prompt into other lengths, so cold and cached replies may differ too (not checked).
 - [ ] [perf][prefill][qwen27] 16-bit prompt products below 2500 rows: they would need the weights converted inside the
   GEMM's tile loads (a chunk now converts all of them).  See [plan-dense-gemm16.md](plan-dense-gemm16.md) (2026-12-26).
+- [ ] [perf][prefill][mistral5] CPU experts during the prompt read, as qwen4exp has (`prefill/cpu_experts.cpp`): the
+  CPU takes cold experts outside VRAM, sized to finish with the GPU's streaming.  mistral5's prompt path copies them
+  all to the card.  Try NemoChonk first (42% of experts on the card).  Gain not measured; the CPU rounds an expert
+  differently, so placement changes a row's bits.  Other models' prompt paths not checked (2026-12-26).
+- [ ] [perf][prefill][mistral5] Copy the next layer's experts ahead by a routing guess, as qwen4exp does
+  (`prefill/ahead.cpp`: uses the link while it would idle; only for chunks below `stream_all_min()`).  Measure first how
+  long the PCIe link idles in a NemoChonk prompt read (2026-12-26).
+- [ ] [perf][decode][mistral5][inkling2] A MoE tail planned on the GPU, as qwen4exp has (no host round trip for the
+  routing): check which other engines wait on the host there and for how long.  qwen4exp's gives up PCIe expert reads
+  (first item above), so keep those (2026-12-26, not measured).
+- [ ] [perf][decode][prefill] Kernel fusions like qwen4exp's (gated residual, GDN, attention) in the other engines: the
+  kernels fit that architecture and do not carry over, so look for launch chains in each engine's own trace.  Its MoE
+  gate/up fusion was judged under 1% (DONE 2026-12-24) (2026-12-26).
+- [ ] [perf][prefill][swift][serve] Flash-Next: the short-read path was slower than the prompt path it replaces.
+  Fresh prompts sent straight to the engine (2026-12-26, IQ3_XXS thin pack, 7900 XT, two reads each): with drafting on,
+  64 tokens (`--short-read 64`, decode windows) 0.52-0.58 s against 0.32-0.37 s for 66 tokens (prompt path); 32 tokens
+  0.35-0.42 s.  With drafting off, 32 tokens 0.9 s and 64 tokens 1.2-1.6 s.  Not checked: real follow-up turns on a
+  cached conversation, which may differ.  Time those with `--short-read 0` against the default (the two paths compute
+  differently, so compare replies too).  Also open: any read takes at least ~0.3 s, and how much of that is converting
+  the ~4 G of dense weights per chunk is not separated.  Harness: `~/tmp/llama-ab/basalt-q27g16/qfn/`.
 
 ## Deferred (parked on purpose)
 

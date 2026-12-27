@@ -12,6 +12,16 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
   unpackers; `dequant_f16_parity` checks all 28 formats (ggml reference except Q4_0 and trellis) and is in ctest.
   W 12288 x K 3072, random weights, `gemm16_blocks` with 8 MiB slices against MMQ (MMQ's time includes its activation
   quantize; the 16-bit side does not include f32 -> f16).  MMQ ms / 16-bit ms:
+
+  | rows | Q2_K | Q6_K, NVFP4, IQ2_S, IQ2_XS | Q3_K..Q5_K, Q5_0, Q5_1, IQ1, IQ3 | Q8_0, IQ4_NL, IQ4_XS, Q2_0, MXFP4, IQ2_XXS |
+  |---|---|---|---|---|
+  | 2048 | 2.54 | 1.39-1.57 | 1.22-1.45 | 1.07-1.23 |
+  | 4096 | 2.56 | 1.77-1.88 | 1.41-1.64 | 1.26-1.59 |
+  | 16384 | 2.42 | 1.65-1.88 | 1.49-1.70 | 1.42-1.50 |
+
+  At 64 rows the 16-bit path is slower (0.44-0.52x).  Its time hardly depends on the format: converting is 0.1-0.26 ms
+  of 2.3-2.8 ms at 2048 rows.  Error against FP32: 2-3e-4 rel RMS, MMQ 5.3-6.0e-3.  Not timed (no MMQ form): Q4_0,
+  MXFP8, trellis.  Bench and log: `~/tmp/llama-ab/basalt-quant16/`.
 - [x] [perf][prefill][mistral5] NemoChonk dense prompt products on the 16-bit GEMM (2026-12-26): K-quant weights are
   dequantized to FP16 in 8 MiB slices and run on `gemm16` (moved out of qwen4exp to `src/prefill/gemm16.cu`, with
   `gemm16_parity`).  code-25k prompt read 1918 -> 2098 tok/s (+9.4%), expert placement unchanged.
