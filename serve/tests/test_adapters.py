@@ -72,6 +72,20 @@ class Config(Files):
         self.assertEqual(entry.adapters[0].files, [str(self.here / "both.gguf"), str(models / "lora" / "a.gguf"),
                                                    str(models / "peft"), str(self.here / "missing.gguf")])
 
+    def test_a_command_line_adapter_is_looked_for_beside_the_config_and_the_model(self):
+        models = self.here / "models"
+        for f in (models / "lora" / "m.gguf", self.here / "c.gguf", models / "c.gguf"):
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(b"x")
+        path = self.file({**BASE, "model": "models/q.basalt"})
+        typed = ["lora/m.gguf,scale=2", "c.gguf", "nowhere.gguf"]
+        _, _, _, words = model_settings(build_parser(), ["--config", path, *[w for t in typed for w in ("--adapter", t)]])[0]
+        got = [words[i + 1] for i, w in enumerate(words) if w == "--adapter"]
+        # the config's folder before the model's; a name in neither stays as typed
+        self.assertEqual(got, [str(models / "lora" / "m.gguf") + ",scale=2", str(self.here / "c.gguf"), "nowhere.gguf"])
+        _, _, _, words = model_settings(build_parser(), ["--model", str(models / "q.basalt"), "--adapter=lora/m.gguf"])[0]
+        self.assertEqual(words[words.index("--adapter") + 1], str(models / "lora" / "m.gguf"))
+
     def test_errors_name_the_entry(self):
         one = {"alias": "x", "base": "Qwen4", "adapter": "a"}
         for entries, path, text in (

@@ -6,9 +6,11 @@
 #include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 
 namespace basalt::program::cli {
 
@@ -26,6 +28,17 @@ bool read_server_args(int argc, char** argv, ServerArgs& out) {
         out.problems.push_back("the path '" + path + "' (" + flag + ") cannot be made absolute: give the path of " +
                                (model ? "a .basalt model file" : "a basalt_config.json"));
     };
+    // an adapter in the folder the command was run from is named in full; any other stays as typed, for the server to
+    // look beside the config and the model file.  Its file name ends where the ",key=" settings begin.
+    auto adapter_arg = [&](const std::string& word) {
+        size_t end = word.size();
+        for (const char* key : {",name=", ",scale=", ",layers=", ",mode=", ",decode-only="}) end = std::min(end, word.find(key));
+        const std::string file = word.substr(0, end);
+        std::error_code ec;
+        std::string real;
+        const bool here = !file.empty() && std::filesystem::exists(file, ec) && basalt::platform::absolute_path(file, real);
+        out.args.insert(out.args.end(), {"--adapter", here ? real + word.substr(end) : word});
+    };
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         auto value = [&]() -> const char* { return i + 1 < argc ? argv[++i] : nullptr; };
@@ -34,13 +47,15 @@ bool read_server_args(int argc, char** argv, ServerArgs& out) {
             const size_t n = std::strlen(flag);
             return a.size() > n && a.compare(0, n, flag) == 0 && a[n] == '=' ? a.c_str() + n + 1 : nullptr;
         };
-        const bool takes_value = a == "--python" || a == "--model" || a == "--config";
+        const bool takes_value = a == "--python" || a == "--model" || a == "--config" || a == "--adapter";
         if (takes_value && i + 1 >= argc) {
             basalt::log::error(tag.c_str(), "%s needs a value", a.c_str());
             return false;
         }
         if (const char* v = joined("--model")) { path_arg("--model", v); have_model = true; }
         else if (const char* v = joined("--config")) path_arg("--config", v);
+        else if (const char* v = joined("--adapter")) adapter_arg(v);
+        else if (a == "--adapter") adapter_arg(value());
         else if (a == "--python") out.python = value();
         else if (a == "--model") { path_arg("--model", value()); have_model = true; }
         else if (a == "--config") path_arg("--config", value());

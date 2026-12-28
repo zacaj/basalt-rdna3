@@ -49,7 +49,9 @@ A file name, an object, or a list of these. A list is added up into one adapter.
 
 Two strengths of one adapter are two entries.
 
-Without a config file, `--adapter FILE[,scale=S][,layers=A-B][,mode=add|project][,decode-only=1|0]` on the `basalt serve` command line is always on.
+`--adapter FILE[,scale=S][,layers=A-B][,mode=add|project][,decode-only=1|0]` on the `basalt serve` command line is always on for each
+model entry, with or without a config. A relative `FILE` is looked for in the folder the command is run from, then beside the config
+file, then beside the model file.
 
 ### Using a LoRA with another quantization
 

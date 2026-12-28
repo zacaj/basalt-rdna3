@@ -432,7 +432,10 @@ def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None, te
     `text`: as in read_config."""
     a_cli = ap.parse_known_args(cli)[0]
     if not a_cli.config:
-        return [parse_settings(ap, cli)]
+        settings = parse_settings(ap, cli)
+        if a_cli.model:
+            settings[3][:] = adapters.locate_words(settings[3], None, Path(a_cli.model).parent)
+        return [settings]
     given = [f for f, v in (("--model", a_cli.model), ("--alias", a_cli.alias)) if v]
     if given:
         verb = "is" if len(given) == 1 else "are"
@@ -451,6 +454,7 @@ def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None, te
                 kept += group
         settings = parse_settings(ap, cli, cfg.server_argv, entry.argv, kept + entry.own_words)
         settings[0].skipped = skipped
+        settings[3][:] = adapters.locate_words(settings[3], config_dir(a_cli.config), Path(entry.path).parent)
         settings[0].adapter_files = entry.adapter_files
         settings[0].adapters = [(e, parse_settings(ap, cli, cfg.server_argv, e.argv)[0]) for e in entry.adapters]
         out.append(settings)

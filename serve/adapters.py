@@ -18,6 +18,7 @@ OPTIONS = frozenset({
     "answer-room", "fit-max-tokens"})
 KEYS = ("file", "scale", "layers", "mode", "decode-only")
 MODES = ("add", "project")
+SETTING = re.compile(r",(name|scale|layers|mode|decode-only)=")   # where an --adapter word's file name ends
 
 
 @dataclass
@@ -50,6 +51,24 @@ def located(file: str, here: Path, beside: Path | None) -> Path:
     return here / name
 
 
+def locate_words(words: list[str], here: Path | None, beside: Path) -> list[str]:
+    """Command-line engine words with each `--adapter` file looked for in the config file's folder (`here`, None without a
+    config) and then the model file's.  `basalt serve` has already named in full one that was in the folder it was run
+    from; a name found nowhere stays as typed, for the engine."""
+    out = list(words)
+    for i in range(len(out) - 1):
+        if out[i] != "--adapter":
+            continue
+        cut = SETTING.search(out[i + 1])
+        end = cut.start() if cut else len(out[i + 1])
+        name = os.path.expanduser(out[i + 1][:end])
+        for folder in (here, beside):
+            if name and folder is not None and os.path.exists(folder / name):
+                out[i + 1] = str(folder / name) + out[i + 1][end:]
+                break
+    return out
+
+
 def read(where: str, value, here: Path, alias: str | None = None, beside: Path | None = None) -> tuple[list[str], list[str]]:
     """The `--adapter` words of an `adapter` setting, and its files: a file, {"file": ..., "scale": ..., "layers": [A, B],
     "mode": ..., "decode-only": ...}, or a list of these, which are summed. ValueError for anything else."""
@@ -70,7 +89,7 @@ def read(where: str, value, here: Path, alias: str | None = None, beside: Path |
         if not isinstance(file, str) or not file.strip() or any(c in file for c in "\0\r\n"):
             raise ValueError(f'{where}: "file" names the adapter\'s file or folder')
         path = str(located(file, here, beside))
-        if re.search(r",(name|scale|layers|mode|decode-only)=", path):
+        if SETTING.search(path):
             raise ValueError(f"{where}: {path}: a path with ,name= ,scale= ,layers= ,mode= or ,decode-only= in it cannot be given to the engine")
         text = path
         if "scale" in spec:
