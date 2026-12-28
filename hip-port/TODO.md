@@ -47,9 +47,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   93% with 5,900 experts asked into VRAM, 42% and 49% against 58% with 1,024) but costs far less speed: STQ 2.0 code
   132 tok/s against EXL3 2.0's 154 (NAS: 53 against 126).  Results: `~/tmp/llama-ab/trellis-1225/results.txt`.  Gyro
   thin packs read misses from the mapped GGUF: with it not in page cache they ran at half speed.
-- [ ] [bug][fmt][exl3] `convert.py --sections-from BASE --exl3 DIR` crashes with a thin BASE (`ValueError: 'experts' is
-  not in list`, `from_exl3` writes `experts` and `gguf` only where BASE has them), after writing the other sections.  A
-  full pack as BASE works.  Make it work or refuse at the start.
 - [ ] [perf][decode][mistral5][serve] NemoChonk slot investigation (the user wants to use several slots if they are fast
   enough).  Measure 1, 2 and 4 slots, MTP and `spec 0`, with per-request speed, VRAM and squint's health; 4 slots will
   likely need a smaller `max-context` (~64k; it is per slot).  Known, 2 slots, `max-context 150000`, 2026-12-24, total
@@ -118,7 +115,8 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   kernels fit that architecture and do not carry over, so look for launch chains in each engine's own trace.  Its MoE
   gate/up fusion was judged under 1% (DONE 2026-12-24) (2026-12-26).
 - [ ] Glimmer Q4_K: upstream's inline-picture prefill chunks (`PrefillImageSpan`) are not handled by `body_q4k`.
-- [ ] `dequant_bf16_test` uses the removed `dequant_f32` / `dequant_bf16`.
+- [ ] `dequant_bf16_test`: confirm the HIP compile.  The functions it used moved to `tests/kernels/dequant_forms` (upstream
+      e4e559627); on CUDA it builds and passes on the UD-IQ4_XS shards (4 types, 2026-12-28).
 - [ ] [correctness][inkling2] the long prompt (4k tokens) gets different greedy logits at `max-running 2` than at 1 (up to
   0.67 in logprob at token 1, different reply), one request at a time or two at once, drafting or not (2026-12-25).
   Short prompts match.  Not looked into.

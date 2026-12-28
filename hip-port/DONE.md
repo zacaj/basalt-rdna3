@@ -4,6 +4,9 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
+  (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
+  BASE needs `experts` and `gguf`.
 - [x] [feat][kv][glimmer][mistral5] `--kv-resident host` on HIP (2026-12-28): `vmm::map_host` maps pinned host memory
   into the card (`host_vmm_test`), and Glimmer's Q4_K path stages host layers as upstream's other packs do.  Glimmer is
   bit-identical to the resident cache (17 prompts to 38k tokens, 64 drafted tokens each), about 1 GiB less VRAM at
