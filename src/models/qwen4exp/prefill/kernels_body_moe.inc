@@ -64,6 +64,12 @@ __device__ __forceinline__ void moe_combine_stage(const float* __restrict__ Dm, 
     }
     bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
 }
+// output elements one thread of moe_combine_kernel writes: its launch is sized by it
+#if defined(__HIP_PLATFORM_AMD__)
+constexpr int kCombineElems = 4;
+#else
+constexpr int kCombineElems = 1;
+#endif
 template <int KT>
 __global__ void moe_combine_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
                                    const float* __restrict__ w, const uint16_t* __restrict__ shared,

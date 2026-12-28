@@ -264,11 +264,11 @@ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const uin
         // the vectorized kernel wants N % 4 == 0 (four elements per thread stay in one token, accesses stay aligned);
         // the scalar-order dyn kernel is the bits-identical fallback for any N
         case 10:
-            if (N % 4 == 0) moe_combine_kernel<10><<<blocks_for(T * (N / 4)), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T);
+            if (N % kCombineElems == 0) moe_combine_kernel<10><<<blocks_for(T * (N / kCombineElems)), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T);
             else moe_combine_dyn_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T, 10);
             break;
         case 8:
-            if (N % 4 == 0) moe_combine_kernel<8><<<blocks_for(T * (N / 4)), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T);
+            if (N % kCombineElems == 0) moe_combine_kernel<8><<<blocks_for(T * (N / kCombineElems)), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T);
             else moe_combine_dyn_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T, 8);
             break;
         default: moe_combine_dyn_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T, (int) k);
