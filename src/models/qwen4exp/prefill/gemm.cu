@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
+#include "basalt/kernels/lora.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
@@ -885,9 +886,20 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta) {
     if (ldy <= 0) ldy = N;
+    // the matrix's LoRA adapter, added to the product's FP32 rows
+    const auto adapter = [&] {
+        const basalt::kernels::Lora* l = basalt::kernels::lora_of(W_blocks);
+        if (l == nullptr) return;
+        if (l->n_in != K || l->n_out != N) {
+            basalt::log::error("basalt", "prefill gemm: a matrix's adapter has another shape");
+            std::exit(1);
+        }
+        basalt::kernels::lora_add_f16(*l, X, Y, T, ldy, stream_);
+    };
     if (ggml_type == kQ8_0) {   // the int8 tensor cores (q8_multi)
         const Q8Out o{W_blocks, N, Y, ldy};
         q8_multi(X, T, K, &o, 1, beta != 0.0f ? prefill::q8::Epilogue::Add : prefill::q8::Epilogue::Store);
+        adapter();
         return;
     }
     if (N * K > scratch_elems_) {
@@ -899,10 +911,12 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             basalt::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
             f16(X, scratch_, Y + r0, T, n, K, ldy, beta);
         }
+        adapter();
         return;
     }
     basalt::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
     f16(X, scratch_, Y, T, N, K, ldy, beta);
+    adapter();
 }
 
 void Gemm::q8_act(const uint16_t* X, int64_t T, int64_t K) {
@@ -1008,6 +1022,28 @@ void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, u
                        int64_t ldy) {
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
+    // m rows of n FP32 values in nat_ to BF16 rows at dst
+    const auto narrow = [&](uint16_t* dst, int64_t m, int64_t n) {
+        // A slice may start inside a row. All its rows must keep the vector alignment.
+        if (n % 4 == 0 && ldy % 4 == 0 && ((uintptr_t) nat_ & 15) == 0 && ((uintptr_t) dst & 7) == 0)
+            narrow_bf16_kernel<4><<<blocks_of(m * n / 4), 256, 0, (cudaStream_t) stream_>>>(nat_, dst, m, n, ldy);
+        else
+            narrow_bf16_kernel<1><<<blocks_of(m * n), 256, 0, (cudaStream_t) stream_>>>(nat_, dst, m, n, ldy);
+    };
+    if (basalt::kernels::lora_of(W_blocks) != nullptr) {
+        // an adapter's matrix: the FP32 product and the side path added to it, then the one rounding
+        const int64_t tb = nat_ != nullptr ? nat_elems_ / N : 0;
+        if (tb <= 0) {
+            basalt::log::error("basalt", "prefill gemm: no buffer for a product of %lld rows", (long long) N);
+            std::exit(1);
+        }
+        for (int64_t t0 = 0; t0 < T; t0 += tb) {
+            const int64_t m = std::min<int64_t>(tb, T - t0);
+            native(X + t0 * K, ggml_type, W_blocks, nat_, m, N, K, N);
+            narrow(Y + t0 * ldy, m, N);
+        }
+        return;
+    }
     if (ggml_type == kQ8_0) {   // the int8 tensor cores (q8_multi), the BF16 rows written by the product itself
         const Q8Out o{W_blocks, N, Y, ldy};
         q8_multi(X, T, K, &o, 1, prefill::q8::Epilogue::StoreBF16);
@@ -1027,12 +1063,7 @@ void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, u
         for (int64_t t0 = 0; t0 < T; t0 += tb) {
             const int64_t m = std::min<int64_t>(tb, T - t0);
             f16(X + t0 * K, scratch_, nat_, m, n, K, n);
-            uint16_t* dst = Y + t0 * ldy + r0;
-            // A slice may start inside a row. All its rows must keep the vector alignment.
-            if (n % 4 == 0 && ldy % 4 == 0 && ((uintptr_t) nat_ & 15) == 0 && ((uintptr_t) dst & 7) == 0)
-                narrow_bf16_kernel<4><<<blocks_of(m * n / 4), 256, 0, (cudaStream_t) stream_>>>(nat_, dst, m, n, ldy);
-            else
-                narrow_bf16_kernel<1><<<blocks_of(m * n), 256, 0, (cudaStream_t) stream_>>>(nat_, dst, m, n, ldy);
+            narrow(Y + t0 * ldy + r0, m, n);
         }
     }
 }

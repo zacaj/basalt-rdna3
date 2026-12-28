@@ -77,6 +77,15 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             basalt::log::info("basalt generate", "drafter from %s, in place of the pack's", o.drafter_file.c_str());
             o.drafter_identity = std::to_string(basalt::core::conversation_store_hash_file(o.drafter_file, 1));
         }
+        if (!o.lora.empty()) {   // parked conversations carry the adapter's K/V
+            char scale[32];
+            std::snprintf(scale, sizeof scale, " %.9g", o.lora_scale);
+            try {
+                o.lora_identity = std::to_string(basalt::core::conversation_store_hash_file(o.lora, 1)) + scale;
+            } catch (const std::exception& e) {
+                return fatal_start_error("--lora " + o.lora + ": " + e.what());
+            }
+        }
         // where the drafter sections and their metadata are
         const std::string& drafts = o.drafter_file.empty() ? o.model : o.drafter_file;
         // the source tensors (embedding, PLE table, native projections, head) are served through the GGUF view of the file
@@ -263,6 +272,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     const bool split_mode = o.gpus.mode == basalt::program::GpuMode::Split;
     const bool tensor_mode = o.gpus.mode == basalt::program::GpuMode::Tensor;
     engine_local::TpPeer tp;
+    if (!o.lora.empty() && (split_mode || tensor_mode))
+        return fatal_start_error("--lora runs on the layers of one GPU: not with gpu-mode split or tensor");
     if (dense_pack && o.gpus.mode != basalt::program::GpuMode::One)
         return fatal_start_error(o.model + " is a dense model: it runs on one GPU (--gpu-mode peer places experts, and layer split is not built for it yet)");
     if (tensor_mode) {
@@ -298,7 +309,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     }
     // the prompt-time layer split over the expert tier cards (PromptStage), every card a stage; with slots a read splits
     // only while no slot decodes
-    bool split_want = o.serve && o.peer_device >= 1;
+    // (a peer's prompt stage loads its own weights and would read a prompt without --lora's matrices)
+    bool split_want = o.serve && o.peer_device >= 1 && o.lora.empty();
     // a stage reads its layers with the prompt kernels of the main card: a PEER_ADA build has an older card's kernels only for
     // the expert tier, so such a peer holds experts and no prompt layers
     for (const int d : o.peer_devices) {

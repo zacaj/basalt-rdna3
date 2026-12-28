@@ -108,6 +108,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/elementwise.cu
                         src/kernels/cuda/bf16_gemv.cu
                         src/kernels/cuda/native_mmvq.cu
+                        src/kernels/cuda/lora.cu
                         src/kernels/cuda/native_mmvq_mx.cu
                         src/kernels/cuda/native_mmvq_wide_q80.cu
                         src/kernels/cuda/native_mmvq_wide_kquant.cu
@@ -206,6 +207,7 @@ if(BASALT_PEER_ARCH_FLAGS)
       src/models/qwen4exp/kernels/q80_vhead.cu
       src/models/qwen4exp/kernels/cvec.cu
       src/kernels/cuda/native_mmvq.cu
+      src/kernels/cuda/lora.cu
       src/kernels/cuda/native_mmvq_mx.cu
       src/kernels/cuda/native_mmvq_wide_q80.cu   # wide (ncols > 8) MMVQ windows the peer's head split dispatches to
       src/kernels/cuda/native_mmvq_wide_kquant.cu

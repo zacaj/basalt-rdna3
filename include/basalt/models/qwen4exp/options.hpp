@@ -106,6 +106,9 @@ struct Options : CommonOptions {
     std::string drafter;          ///< --drafter: mtp, dflash2 or dmtp (empty: the dmtp drafter on one card when the pack has it, else the block drafter, else the MTP)
     std::string drafter_file;     ///< --drafter-file: a pack whose drafter sections replace the model pack's
     std::string drafter_identity; ///< names drafter_file's contents in the disk conversation cache's identity
+    std::string lora;             ///< --lora: a LoRA adapter GGUF added beside the projections it names
+    double lora_scale = 1.0;      ///< --lora-scale
+    std::string lora_identity;    ///< the adapter's contents and scale in the disk conversation cache's identity
     std::string dmtp_weights = "nvfp4";   ///< --dmtp-weights (A/B): bf16 or nvfp4, the DMTP drafter's projections
     std::string draft_vocab;      ///< --draft-vocab FILE: the drafters' token list in place of the pack's mtp/draft_vocab
     std::string tensor_link;   ///< --diag-tensor-link: host or p2p (gpu-mode tensor; empty: p2p when both ways, else host)

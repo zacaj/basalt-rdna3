@@ -25,6 +25,7 @@
 
 #include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/lora.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/dp4a.hpp"
@@ -698,8 +699,11 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     return row_bytes * std::size_t(n_out);
 }
 
-void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
-                 int n_in, int n_out, int ncols, void* stream) {
+namespace {
+
+// W x alone: native_mmvq without the matrix's adapter
+void mmvq_product(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+                  int n_in, int n_out, int ncols, void* stream) {
     // the types whose kernels take at most MAX_NCOLS columns run a wider call in tiles of MAX_NCOLS columns: a column's
     // dots are its own, so its bits do not depend on its tile (the weights come from L2 after the first)
     if (ggml_type == kNativeI8Row) return native_i8row_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
@@ -734,8 +738,8 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
             c0 = tiles * MAX_NCOLS;
         }
         for (; c0 < ncols; c0 += MAX_NCOLS)
-            native_mmvq(ggml_type, weights, (const uint8_t*) x_q8_1 + (size_t) c0 * xrow, y + (size_t) c0 * n_out, n_in,
-                        n_out, std::min(MAX_NCOLS, ncols - c0), stream);
+            mmvq_product(ggml_type, weights, (const uint8_t*) x_q8_1 + (size_t) c0 * xrow, y + (size_t) c0 * n_out, n_in,
+                         n_out, std::min(MAX_NCOLS, ncols - c0), stream);
         return;
     }
     switch (ggml_type) {
@@ -756,7 +760,21 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     }
 }
 
+// the side path of the matrix's adapter (lora.hpp), if it has one
+void mmvq_adapter(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    const Lora* l = lora_of(weights);
+    if (l == nullptr) return;
+    if (l->n_in != n_in || l->n_out != n_out) throw std::invalid_argument("native MMVQ: the matrix's adapter has another shape");
+    lora_add_q8_1(*l, x_q8_1, y, ncols, stream);
+}
 
+}  // namespace
+
+void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+                 int n_in, int n_out, int ncols, void* stream) {
+    mmvq_product(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
+    mmvq_adapter(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+}
 
 void native_mmvq_width_free(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                             int n_in, int n_out, int ncols, void* stream) {
@@ -766,6 +784,7 @@ void native_mmvq_width_free(int ggml_type, const void* weights, const void* x_q8
         for (int c0 = 0; c0 < ncols; c0 += MAX_NCOLS)
             native_q4_k_mmvq(weights, (const uint8_t*) x_q8_1 + (size_t) c0 * xrow, y + (size_t) c0 * n_out, n_in, n_out,
                              std::min(MAX_NCOLS, ncols - c0), stream);
+        mmvq_adapter(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         return;
     }
 #endif

@@ -28,6 +28,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/load/model.cpp
   src/models/qwen4exp/load/layer_plan.cpp
   src/models/qwen4exp/load/weights.cpp
+  src/models/qwen4exp/load/lora.cpp
   src/models/qwen4exp/load/memory_plan.cpp
   src/models/qwen4exp/load/vision.cpp
   src/models/qwen4exp/load/sessions.cpp

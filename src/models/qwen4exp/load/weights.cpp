@@ -3,6 +3,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "lora.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -82,13 +83,21 @@ int weights(Context& context) {
                                                          std::min(o.max_context, (int64_t) 262144),
                                                          basalt::core::dmtp_weights_of(o.dmtp_weights));
     }
+    uint64_t lora_bytes = 0;   // --lora's matrices, on CUDA0 beside the projections
+    if (!o.lora.empty()) {
+        if (!dense_i8.empty())
+            return fatal_start_error("--lora needs a pack whose projections are GGUF blocks; this one serves them from "
+                                     "dense_i8 copies");
+        std::string le;
+        if (!LoraAdapter::device_bytes(o.lora, lora_bytes, le)) return fatal_start_error("--lora " + o.lora + ": " + le);
+    }
     if (planned) {
         // a layer split loads each stage's layers (the dense bytes partition) and the drafter's own copy of the head
         const bool draft_head = multi_gpu && !o.mtp.empty() && o.spec >= 2;
         context.cuda0_post_sessions_bytes =
             mtp_bytes + (multi_gpu ? (draft_head ? head_bytes : 0) : head_bytes) + df_bytes + dm_bytes;
         cuda0_fixed_bytes = pool_bytes + dense_bytes + head_bytes + (draft_head ? head_bytes : 0) + mtp_bytes + df_bytes +
-                            dm_bytes +
+                            dm_bytes + lora_bytes +
                             (tp_on ? dense_i8.bytes_tp2(g) : dense_i8.bytes(0, i8_hi, true)) +
                             basalt::core::Verifier::hc8_plan_bytes(
                                 [&](const std::string& n) {
@@ -170,6 +179,14 @@ int weights(Context& context) {
         }
         basalt::log::info("basalt generate", "%zu native projection matrices, %.2f MiB of weights, in %.1f s",
                      native_dense.tensor_count(), (double) native_dense.weight_bytes() / (1024.0 * 1024.0), load_s());
+    }
+    LoraAdapter lora;   // --lora, on the projections just placed; before any graph is captured
+    if (!o.lora.empty()) {
+        std::string le;
+        if (!lora.load(o.lora, (float) o.lora_scale, wt, le)) return fatal_start_error("--lora " + o.lora + ": " + le);
+        basalt::log::info("basalt generate", "lora %s: %zu matrices, rank %d, alpha %g, scale %g, %.1f MiB, in %.1f s",
+                          o.lora.c_str(), lora.matrices(), lora.rank(), lora.alpha(), o.lora_scale,
+                          (double) lora.bytes() / 1048576.0, load_s());
     }
 
     // the projections' int8 form (meta.dense_i8): per tensor int8 codes [out][in] and FP32 row scales [out], CUDA0's

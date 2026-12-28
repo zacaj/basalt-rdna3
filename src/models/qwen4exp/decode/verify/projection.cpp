@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/lora.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include <cmath>
 #include <mutex>
@@ -34,7 +35,7 @@ void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int 
         kernels::dense_tc_type_on(type))
         kernels::dense_tc(type, w, xq, y, n_in, n_out, n, s);
     else {
-        if (mask & bit) note_fallback("dense_tc projection on native_mmvq", bit, type);
+        if ((mask & bit) && !kernels::lora_of(w)) note_fallback("dense_tc projection on native_mmvq", bit, type);
         kernels::native_mmvq_width_free(type, w, xq, y, n_in, n_out, n, s);
     }
 }

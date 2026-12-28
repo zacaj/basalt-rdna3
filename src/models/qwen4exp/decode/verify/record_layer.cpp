@@ -23,6 +23,7 @@
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
 #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/lora.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/ple.hpp"
@@ -180,7 +181,10 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         if (wqkv && wg && wout && wa && wb && wc && wnm && wdt && wsa && wqkv->native_data && wg->native_data &&
             wout->native_data && dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
             dense_tc_supported(wout->native_type, (int) ZV) &&
-            dense_tc_type_on(wout->native_type)) {
+            dense_tc_type_on(wout->native_type) &&
+            // the chain reads the matrices' blocks itself: not with a LoRA adapter on one of them
+            !kernels::lora_of(wqkv->native_data) && !kernels::lora_of(wg->native_data) &&
+            !kernels::lora_of(wout->native_data)) {
             const int64_t gi = gdn_idx[(size_t) l];
             ma.T = n;
             ma.xq = v_.xq_;

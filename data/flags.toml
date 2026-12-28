@@ -277,6 +277,12 @@ kv-pool.help = "a model with a KV pool backs every slot's cells from it, each sl
 mtp-max-t.flag = {value = "M", type = "int", min = 0, default = 0, models = ["qwen4exp"]}
 mtp-max-t.help = "cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)"
 mtp-max-t.doc = {type = "integer", default = "0 (= `spec`)", text = "Flash-Next only. Caps the MTP's own windows."}
+lora.flag = {value = "FILE", type = "string", models = ["qwen4exp"], by_hand = false}
+lora.help = "a LoRA adapter (a GGUF from tools/convert/lora.py) added beside the\nmatrices it names as the model runs; the pack's weights are not changed.  One GPU"
+lora.doc = {type = "file", default = "off", text = "Qwen4-35B-A3B and Qwen3.8-Flash-Next packs whose projections are GGUF blocks. A LoRA adapter GGUF, as `tools/convert/lora.py` writes it, added beside the matrices it names; the weights are not changed. One GPU: not with a layer split or tensor mode. To make one: `python tools/convert/lora.py --help`."}
+lora-scale.flag = {value = "F", type = "f64", default = 1.0, models = ["qwen4exp"]}
+lora-scale.help = "--lora's strength: 1 (default) as trained, 0 adds nothing"
+lora-scale.doc = {type = "number", default = "1", text = "The `lora` adapter's strength: 1 as trained, 0 adds nothing."}
 control-vector-scaled.flag = {value = "FILE:SCALE[,...]", type = "custom", models = ["qwen4exp"], by_hand = false}
 control-vector-scaled.help = "a control vector GGUF on the residual stream (llama.cpp's\nformat; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)"
 control-vector-scaled.doc = {type = "`FILE:SCALE[,...]`", default = "off", text = "Flash-Next only. Vectors with their scales."}

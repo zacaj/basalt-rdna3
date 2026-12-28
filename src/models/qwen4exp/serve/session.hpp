@@ -74,6 +74,7 @@ public:
     bool disk_identity_extra(std::string& out) const override {
         // parked conversations carry the drafter's K/V: another drafter's is not restored
         if (!e_.o.drafter_identity.empty()) out = "drafter " + e_.o.drafter_identity;
+        if (!e_.o.lora_identity.empty()) out += (out.empty() ? "lora " : " lora ") + e_.o.lora_identity;
         if (e_.o.cvec_files.empty()) return true;
         const auto& cv = basalt::kernels::cvec();
         if (!cv.loaded() || cv.identity.empty()) return false;
