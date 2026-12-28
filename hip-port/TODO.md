@@ -6,10 +6,9 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Todos (higher priority first)
 
-- [ ] Upstream paths the merge turned off on HIP, each to port or make bit-exact: mistral5 routed reads
-      (`prompt_routed.cpp`: after decode windows, a 512-row chunk goes non-finite from the first routed block; cause not
-      found, `BASALT_M5_DENSE_MMQ` also hid it), the Q4_K / Q5_K multi-column row kernel (`launch_kq_rows`, other bits),
-      museglimmer's 8-row `attn_mma_kernel` (other bits, and 72 KB of LDS for an fp16 tree).
+- [ ] Upstream paths the merge turned off on HIP, each to port or make bit-exact: the Q4_K / Q5_K multi-column row
+      kernel (`launch_kq_rows`, other bits), museglimmer's 8-row `attn_mma_kernel` (other bits, and 72 KB of LDS for an
+      fp16 tree).
 - [ ] qwen4exp hyper-connection slicing (`hc_slice_tokens`) is off on HIP: sized to L2 it gave 256-token slices on the
       7900 XT, ~1 s more on a 16.7k prompt (qwen4 and swift). A HIP slice size that helps, if any, is untried.
 - [ ] mistral5 (NemoChonk): draft acceptance fell after the merge (0.68 -> 0.61 on the 25k prompt, 0.67 -> 0.54 short;
@@ -103,12 +102,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   with trees (~2%), nothing on IQ3_S.  The larger lead may be the drafted round's cost: ~2.1 tokens a round here for a
   1.2x gain, against their ~2.25 for 1.56x, so a round costs ~1.7 plain tokens' time against ~1.45 (other card, quant
   and prompts: rough).
-- [ ] [perf][prefill][mistral5] CPU experts during the prompt read, as qwen4exp has (`prefill/cpu_experts.cpp`): the
-  CPU takes cold experts outside VRAM, sized to finish with the GPU's streaming.  The 2026-12-27 merge brought
-  upstream's form of it (`prompt_routed.cpp`, `routed_pays`), off on HIP for the non-finite chunk (the merge item
-  above): fix that rather than write another.  Try NemoChonk first (42-46% of experts on the card).  Gain not
-  measured; the CPU rounds an expert differently, so placement changes a row's bits.  Other models' prompt paths not
-  checked (2026-12-26, 2026-12-28).
 - [ ] [perf][prefill][mistral5] Copy the next layer's experts ahead by a routing guess, as qwen4exp does
   (`prefill/ahead.cpp`: uses the link while it would idle; only for chunks below `stream_all_min()`).  Measure first how
   long the PCIe link idles in a NemoChonk prompt read (2026-12-26).

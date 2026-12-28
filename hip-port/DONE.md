@@ -12,6 +12,14 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
   (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
   BASE needs `experts` and `gguf`.
+- [x] [bug][prefill][mistral5] Routed prompt reads (upstream's `prompt_routed.cpp`: the CPU computes the experts with
+  few rows) gave non-finite logits on NemoChonk (2026-12-28): the path ran the MXFP4 expert products on a thin pack's
+  GGUF experts; it now takes `experts_thin`.  CUDA with a thin pack likely had the same fault (not run).  **On**, left
+  to upstream's judgement of each read, after one HIP change: until a routed read has run it judges from the decode
+  windows' job time, which declined every read for good here, so the first read of 2048 tokens or fewer is routed.
+  Served, forced against staged: 1.25k 1.23 -> 1.04 s, 1.6k 1.26 -> 1.24, 2.25k 1.38 -> 1.50, 3k 1.60 -> 1.83, 6.4k
+  2.93 -> 3.27; judged, it now takes the faster at each.  Reads of 1024 tokens or fewer go through the decode windows.
+  A routed read's bits differ (the CPU rounds).  qwen4exp's CPU experts are for chunks below `stream_all_min()` only.
 - [x] [perf][prefill][mistral5] NemoChonk's BF16 prompt products (`gemm_xb`: the router, the decay projections) on
   `gemm16` instead of the library (2026-12-28): 402 ms of kernel time -> about 60 in a 16.7k read (CLI 8394/8420 ->
   7945/7977 ms), cold 25k served 2159-2161 -> 2250-2276.  Logprobs move by up to 0.27 from 512 tokens on; against

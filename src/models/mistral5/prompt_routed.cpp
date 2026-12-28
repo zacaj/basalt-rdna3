@@ -175,6 +175,12 @@ bool PromptPath::routed_pays(int rows) {
         const double ms = pool->ms_multi_gu + pool->ms_multi_down;
         if (pool->multi_bytes <= 0 || ms <= 0) return false;
         job_ms_ = (double) m_.pack().experts[0].blob_bytes * ms / (double) pool->multi_bytes;
+#if defined(__HIP_PLATFORM_AMD__)
+        // Only a routed read measures a job and a copy as such reads pay them, so a first "no" from these guesses would stand for
+        // good (on a 7900 XT it did: 1.2k-token reads took 0.2 s longer).  One short read is routed whatever they say.
+        constexpr int kProbeRows = 2048;
+        if (rows <= kProbeRows) return judged_ = true;
+#endif
     }
     std::vector<uint8_t> off((size_t) g.n_expert);
     double split = 0, copies = 0;
@@ -369,7 +375,8 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
     queue_copy(ids_d_, ids_h_, (size_t) n * 4, cudaMemcpyHostToDevice, st, "the card's share of the choices");
     queue_copy((void*) (up_ptrs_ + (size_t) l * NE), tab_h_, (size_t) NE * sizeof(void*), cudaMemcpyHostToDevice, st, "a layer's expert table");
     queue_copy((void*) (dn_ptrs_ + (size_t) l * NE), tab_h_ + NE, (size_t) NE * sizeof(void*), cudaMemcpyHostToDevice, st, "a layer's expert table");
-    expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
+    if (g.thin) experts_thin(l, lat, ids_d_, rows, out, st);   // a thin pack's experts are GGUF blocks, not MXFP4
+    else expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids_d_, rows,
                     (int64_t) rows * g.n_used, out, st, tier->fmt(l).sparse_down, tier->fmt(l).down_sectors);
     ++r_layers_, r_copies_ += (uint64_t) copies, r_cpu_ += (uint64_t) cpu_n_ + late_.size(), r_off_ += (uint64_t) off;

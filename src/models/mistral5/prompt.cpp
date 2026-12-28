@@ -457,11 +457,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const bool direct_staging = boundary_ < 0 && std::any_of(direct_.begin(), direct_.end(), [](char d) { return d != 0; });
     int most = most_off();
     off_host_.assign((size_t) NL * NE, nullptr);
-#if defined(__HIP_PLATFORM_AMD__)
-    routed_ = false;   // a routed read after decode windows goes non-finite from the first routed block: every expert is staged
-#else
     routed_ = most > 0 && rows <= rows_ && routed_pays(rows);
-#endif
     // the full-width chunks beside the first one of a pass (a pass copies each layer's experts in once for all of them) and the
     // stream of the short last piece when the read has one to ride (ride()): that piece is not one of the pass limit's chunks.
     // The piece's stream is sized in steps of kMinChunk like every other buffer, so a kernel that reads the padding of its last
