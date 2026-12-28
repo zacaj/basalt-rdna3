@@ -129,12 +129,8 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   cached conversation, which may differ.  Time those with `--short-read 0` against the default (the two paths compute
   differently, so compare replies too).  Also open: any read takes at least ~0.3 s, and how much of that is converting
   the ~4 G of dense weights per chunk is not separated.  Harness: `~/tmp/llama-ab/basalt-q27g16/qfn/`.
-- [ ] [correctness][prefill][qwen4][swift][nas] After the NAS pulls the shared prefill GEMM
-  ([plan-shared-prefill-gemm.md](plan-shared-prefill-gemm.md), from step 1): check the CUDA path.  Record Flash-Next
-  greedy output and logprobs **before** pulling, then compare, and run `ctest`.  The tests that build there cover only
-  part of `prefill::Gemm` (`f16`, `bf16`: `prefill_width_test`, `prefill_mmq_kq_test`; `native_bf16`:
-  `prefill_native_bf16_test`; `bf16_w`: `prefill_hc_up_mix_test`, `hc8_parity`), and none compares with the bits from
-  before the move.  Not covered through the class: `native`, `q8_multi`, `i8` / `i8_multi`, `bf16_multi`: add a test.
+- [ ] [bug][prefill] CUDA: `prefill_native_bf16_test` fails at once with `cublasLtMatmul: cuBLAS status 15` (RTX 5060 Ti,
+      CUDA 13.0, 2026-12-28), here and on plain upstream f38916900.  So `native_bf16` is not checked.  Not looked into.
 - [ ] [deferred][perf][prefill] `mul_mat_q` (src/prefill/mmq): dense 5120x2816x4096 is ~50 TOPS against ~92 raw int8 WMMA and
   ~78 with a scale epilogue; weight-tile loads ~0.4-0.5 of ~2.5 ms.  It is 69% of qwen27's prefill kernel time and 44% of
   inkling2's.  Tools: `~/tmp/llama-ab/basalt-mmq/`

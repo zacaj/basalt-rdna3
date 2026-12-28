@@ -4,6 +4,11 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [correctness][prefill][qwen4][swift] the shared prefill GEMM on CUDA (2026-12-28, RTX 5060 Ti, Windows, not the
+  NAS): the commit before the move (4abdb8557) against the last step (1560e53f8), served, greedy, MTP, 7 prompts of
+  50-7800 tokens, 48 tokens out each: Flash-Next (Signal-2 EXL3 2.68 full pack, experts mapped, expert-cache 3000) and
+  Qwen4-35B (UD-IQ4_XS) give the same tokens and logprobs on every prompt.  `prefill_gemm_paths_test` now covers
+  `native`, `q8_multi`, `i8` / `i8_multi` and `thin_multi` (CUDA).  `native_bf16`: see TODO.md.
 - [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
   (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
   BASE needs `experts` and `gguf`.
