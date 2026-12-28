@@ -372,6 +372,10 @@ def from_exl3(a) -> None:
         die(f"missing input: {src}")
     base = ModelFile(str(src), one_file=True) if src is not None else None
     base_meta = json.loads(base.read("meta")) if base is not None else {}
+    # the pack is written section by section in BASE's order: these two must be there to be replaced (a thin pack has neither)
+    missing = [n for n in ("experts", "gguf") if base is not None and n not in base.names()]
+    if missing:
+        die(f"{src} has no {' or '.join(missing)} section: --exl3 needs a full pack as --sections-from, not a thin one")
     q6k = not a.dense_q8_0
     try:
         ck = E.Exl3Checkpoint(a.exl3)

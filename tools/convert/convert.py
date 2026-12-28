@@ -117,7 +117,7 @@ From Meta's Muse Glimmer 1.5 NVFP4 release (no --sections-from; tools/convert/ch
                      released (a BF16 tower is not rounded); without it the pack has no tower. --verify takes the same
                      --vision-from DIR
 
-From an EXL3 checkpoint (--sections-from with --exl3)
+From an EXL3 checkpoint (--sections-from with --exl3; BASE is a full pack, not a thin one)
   --exl3 DIR         an ExLlamaV3 EXL3 checkpoint of the model (config.json and the model-NNNNN-of-NNNNN shards). The
                      routed experts keep their trellis words and fp16 scale vectors (tools/convert/exl3_checkpoint.py).
   --chat-template FILE  with --exl3: FILE becomes the pack's chat template (tokenizer/chat_template.jinja and the

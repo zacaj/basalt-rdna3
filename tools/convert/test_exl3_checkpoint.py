@@ -699,11 +699,11 @@ class FromExl3Test(unittest.TestCase):
         self.tmp.cleanup()
 
     def base(self, name="base.basalt", table=None, bias=None, extra=None, gguf_kv=None, hc_fp8=False, one_copy=False,
-             mtp_index=(), index=None):
+             mtp_index=(), index=None, thin=False):
         """A BASE pack with the fake dense tensors, a table (bytes, tensor entry) and, if given, a head bias. `hc_fp8` adds
         dense_i8, head_i8 and hc_fp8 (blk.0.attn_norm.weight and the MTP layer's matrix) and an MTP layer whose
         mtp/dense.index names `mtp_index`; `one_copy` makes it a --one-copy pack, its fake dense tensors only in a
-        dense.index row (token_embd.weight) or hc_fp8. `index` is more dense.index rows, name -> the shape they give."""
+        dense.index row (token_embd.weight) or hc_fp8. `index` is more dense.index rows, name -> the shape they give; `thin` leaves out the experts and gguf sections."""
         table = table or (self.rng.integers(0, 256, NG_ROWS * BASE_ROW_BYTES, dtype=np.uint8).tobytes(), NG_ENTRY)
         parts = [bytes([i.fill]) * i.nbytes for i in DENSE.values()]
         names = list(DENSE)
@@ -714,14 +714,15 @@ class FromExl3Test(unittest.TestCase):
         names.append(E.NGRAM_NAME)
         path = self.t / name
         w = ModelWriter(str(path))
-        w.add_bytes("experts", b"X" * 10)
+        if not thin:
+            w.add_bytes("experts", b"X" * 10)
         w.add_bytes("experts.layout", b"# experts (n_expert 3)\nlayer 0\nlayer 1\n")
         w.add_bytes("tokenizer", b"tokens")
         w.add_bytes("dense", b"Y" * 10)
         rows = {**({"token_embd.weight": DENSE["token_embd.weight"].ne} if one_copy else {}), **(index or {})}
         w.add_bytes("dense.index", ("# dense index v3\n" + "".join(f"{n} 0 0 0 0 0 0 {ne[0]} {ne[1]} 8 0 32" + " 0" * 7 + "\n"
                                                                     for n, ne in rows.items())).encode())
-        offs = dict(zip(names, w.add_parts("gguf", parts, TENSOR_ALIGN)))
+        offs = dict.fromkeys(names, 0) if thin else dict(zip(names, w.add_parts("gguf", parts, TENSOR_ALIGN)))
         w.add_bytes("hc8", b"h")
         extra_meta = {}
         if hc_fp8 or one_copy:
@@ -768,6 +769,11 @@ class FromExl3Test(unittest.TestCase):
         meta = json.loads(m.read("meta"))
         g = m.read("gguf")
         return meta, lambda n: g[meta["tensors"][n]["offset"]:meta["tensors"][n]["offset"] + meta["tensors"][n]["bytes"]]
+
+    def test_a_thin_base_is_refused_before_anything_is_written(self):
+        with self.assertRaisesRegex(SystemExit, "no experts or gguf section"):
+            self.convert(self.base(thin=True), ngram=False)
+        self.assertFalse(list(self.t.glob("out.basalt*")))
 
     def test_exl3_preserves_another_writers_stage(self):
         base = self.base()
