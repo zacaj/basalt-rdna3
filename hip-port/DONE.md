@@ -12,6 +12,11 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
   (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
   BASE needs `experts` and `gguf`.
+- [x] [perf][prefill][mistral5] NemoChonk's prompt read was 9-12% slower after the upstream merge (2026-12-28):
+  upstream's `panel_score_grid` gives the indexer scorer about one block per query panel on a 7900 XT, looping over
+  every key tile (`idx_panel_scores_kernel` 446 -> 1045 ms in a 16.7k read).  HIP keeps a block per tile and panel and
+  one key buffer.  Cold 25k served, `spec 0`: 2135 before the merge, 1873-1952 merged, 2159-2161 now (2108-2113 with
+  drafting).
 - [x] [bug][glimmer][serve] a second long request stalled and `--stall-seconds` ended the engine (2026-12-28): the
   outgoing conversation's cells came off the card one `hipMemcpy` per 272-byte row (~27 us each), because HIP refuses a
   pitched copy over the KV pool's separate mappings.  The shim now halves a refused copy (`vmm_copy2d_test`): parking

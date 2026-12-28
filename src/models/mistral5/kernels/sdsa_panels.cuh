@@ -143,7 +143,12 @@ __global__ void __launch_bounds__(256, 2) idx_panel_scores_kernel(
 #pragma unroll
     for (int step = 0; step < 4; ++step)
         packed[step] = query[(((size_t) query_tile * 8 + warp) * 4 + step) * 32 + lane];
-    constexpr int kBufs = Mode == PanelMode::Full ? 2 : 1;
+#if defined(__HIP_PLATFORM_AMD__)
+    constexpr bool kPersistent = false;   // one key tile a block, one buffer (panel_score_grid)
+#else
+    constexpr bool kPersistent = Mode == PanelMode::Full;
+#endif
+    constexpr int kBufs = kPersistent ? 2 : 1;
     __shared__ __align__(16) uint32_t key[kBufs][4096];
     __shared__ float scale[kBufs][kKeyPanel];
     const int first_tile = Mode == PanelMode::Sample ? (int) source : (k_tile_off - panel_base_tile + start_ti);
@@ -155,10 +160,10 @@ __global__ void __launch_bounds__(256, 2) idx_panel_scores_kernel(
         if (k0 >= last) break;
         const int next_ti = ti + (int) gridDim.x;
         const bool has_next =
-            (Mode == PanelMode::Full) && (next_ti < tile_count) && ((k_tile_off + next_ti) * kKeyPanel < last);
+            kPersistent && (next_ti < tile_count) && ((k_tile_off + next_ti) * kKeyPanel < last);
         if constexpr (Mode != PanelMode::Sample) cp_async_wait_all();
         __syncthreads();
-        if constexpr (Mode == PanelMode::Full) {
+        if constexpr (kPersistent) {
             if (has_next) {
                 panel_tile_issue<Mode>(key[buf ^ 1], scale[buf ^ 1],
                                        panel + (size_t) (k_tile_off - panel_base_tile + next_ti) * kPanelWords,
@@ -166,7 +171,7 @@ __global__ void __launch_bounds__(256, 2) idx_panel_scores_kernel(
                 cp_async_commit();
             }
         }
-        const int b = Mode == PanelMode::Full ? buf : 0;
+        const int b = kPersistent ? buf : 0;
         float acc[16][4] = {};
 #pragma unroll
         for (int step = 0; step < 4; ++step) {
@@ -221,7 +226,7 @@ __global__ void __launch_bounds__(256, 2) idx_panel_scores_kernel(
                 }
             }
         }
-        if constexpr (Mode == PanelMode::Full) buf ^= 1;
+        if constexpr (kPersistent) buf ^= 1;
         else break;
     }
 }
@@ -250,8 +255,15 @@ bool panel_use_stream_stores(int rows, int64_t ld, void* stream) {
 
 dim3 panel_score_grid(int rows, int n_tiles, void* stream) {
     const int groups = rows / 32;
+#if defined(__HIP_PLATFORM_AMD__)
+    // A block per key tile and query panel.  The looping grid below is about one block a panel at a 16k-row chunk on a
+    // 7900 XT: the kernel took 2.3x as long (NemoChonk's prompt read 7% slower, 2026-12-28).
+    (void) stream;
+    return dim3((unsigned) n_tiles, (unsigned) groups);
+#else
     const int workers = std::max(1, (multiprocessors((cudaStream_t) stream) * 2) / groups);
     return dim3((unsigned) std::min(n_tiles, workers), (unsigned) groups);
+#endif
 }
 
 // Select the high bits first. If a bin fills the remaining places exactly,
