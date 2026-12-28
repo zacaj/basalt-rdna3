@@ -17,8 +17,11 @@ namespace {
 void tap_into(const DraftWeights& w, int j, const float* x, int rows, int E, void* act, float* dacc, float* tmp,
               const wg::Workspace& ws, cudaStream_t s, bool q4k) {
     if (q4k) {   // a Q4_K pack: the rows as q8_1, the tap's block of fc by the native MMVQ
-        bk::native_quantize_q8_1(x, act, E, rows, s);
-        bk::native_mmvq(12, w.fc4[j].w, act, j == 0 ? dacc : tmp, E, E, rows, s);
+        for (int r = 0; r < rows; r += kQ8Rows) {
+            const int m = std::min(kQ8Rows, rows - r);
+            bk::native_quantize_q8_1(x + (size_t) r * E, act, E, m, s);
+            bk::native_mmvq(12, w.fc4[j].w, act, (j == 0 ? dacc : tmp) + (size_t) r * E, E, E, m, s);
+        }
         if (j > 0) bk::add_scaled(dacc, tmp, nullptr, (int64_t) rows * E, s);
         return;
     }
@@ -35,14 +38,20 @@ void tap_into(const DraftWeights& w, int j, const float* x, int rows, int E, voi
 void commit_rows(const DraftWeights& w, const Geometry& g, const DraftState& ds, const float* dacc, int n, int64_t pos, void* act,
                  float* k, float* v, const int32_t* cpos, const wg::Workspace& ws, cudaStream_t s, const int32_t* pos_dev, float* tmp32) {
     DraftOps ops{w, g, act, nullptr, ws, s};
-    if (g.q4k) {
-        rms_norm_rows(dacc, w.hidden_norm, w.g.eps, n, g.n_embd, tmp32, s);
-        bk::native_quantize_q8_1(tmp32, act, g.n_embd, n, s);
-    } else {
-        wg::norm_pack(dacc, w.hidden_norm, w.g.eps, g.n_embd, n, act, nullptr, s);
+    // A Q4_K pack's rows are quantized to q8_1 for its MMVQ, in slices one quantize takes.  The rings are written by
+    // position, so the cells come out as one pass's would.
+    const int step = g.q4k ? kQ8Rows : std::max(n, 1);
+    for (int r = 0; r < n; r += step) {
+        const int m = std::min(step, n - r);
+        if (g.q4k) {
+            rms_norm_rows(dacc + (size_t) r * g.n_embd, w.hidden_norm, w.g.eps, m, g.n_embd, tmp32, s);
+            bk::native_quantize_q8_1(tmp32, act, g.n_embd, m, s);
+        } else {
+            wg::norm_pack(dacc, w.hidden_norm, w.g.eps, g.n_embd, m, act, nullptr, s);
+        }
+        spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), act, k, v, cpos + (size_t) r * 3, m, ds.dk.data(),
+                                      ds.dv.data(), pos + r, ds.cells, s, pos_dev ? pos_dev + (size_t) r * 3 : nullptr);
     }
-    spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), act, k, v, cpos, n, ds.dk.data(), ds.dv.data(), pos, ds.cells, s,
-                                  pos_dev);
 }
 
 }  // namespace

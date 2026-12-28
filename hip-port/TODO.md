@@ -58,9 +58,11 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [perf][kv][glimmer] host KV decode at long context (2026-12-28, 141k tokens): drafted 77 -> 48 tok/s, undrafted
       26 -> 12.  Each window copies about 1 GB; only part hides behind compute (+34 ms a drafted window of a 52 ms copy).
       First check whether HIP runs that `hipMemcpyAsync` from mapped host memory on SDMA or as a compute blit.
-- [ ] [perf][kv][glimmer][mistral5] Make `--kv-resident` cost nothing while the context fits the resident size (user,
-      2026-12-28): `host` loses speed even on short prompts like `code` (drafted: Glimmer 81 -> 78, NemoChonk 113.6 ->
-      110.8 tok/s).  Both engines take no resident size yet, only `host` / `auto` / 0.
+- [ ] [perf][kv][glimmer][mistral5] A resident size for `--kv-resident` (~50k, user 2026-12-28): the first N positions
+      stay in VRAM and the rest go to host memory, so a context under N costs nothing.  Today `host` slows even `code`
+      (drafted: Glimmer 81 -> 78, NemoChonk 113.6 -> 110.8 tok/s), neither engine takes a number, and Glimmer's `auto`
+      (what its config uses now) splits by whole layers.  On a model with sliding-window caches, N concerns only the
+      non-sliding (full-context) caches; the sliding ones stay as they are.
 - [ ] [perf][decode][mistral5] Better multi-slot throughput, after the investigation.  Leads, none profiled: MTP's gain
   falls from ~1.2x to 1.02-1.09x at 2 slots (narrow or drop drafts when several slots decode, if that measures faster);
   long prompts gain nothing (two 25k prompts: 38 s together against 39 s one after the other, the first decoding at ~29
@@ -84,6 +86,9 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   `data/bench/prefill.ids` differs between a 16384 and a 4096 chunk (2026-12-26, repeatable per length, also on a binary
   from before the 16-bit dense products).  Not localized; see the output identity notes in CLAUDE.md.  A cached prefix
   splits a prompt into other lengths, so cold and cached replies may differ too (not checked).
+- [ ] [correctness][prefill][glimmer] a Q4_K prompt's logits depend on the window width (128 against 1024 rows: up to
+  0.04 in logprob, same first token, 2026-12-28).  Find whether the MMQ product or the attention sums by width; a cached
+  prefix splits a prompt into other windows, so cold and cached replies may differ too (not checked).
 - [ ] [perf][mistral5][glimmer][inkling2] Small, output unchanged: the LDS bank-conflict remap that helped Qwen4 and
   qwen3.6-27B (52619bd48) was left out of three attention kernels: mistral5 `sdsa_attend_wmma.cuh` (under 2% of its
   prefill), Glimmer `attn_flash_kernel` (-6% of the kernel, ~1% of decode), Inkling-2 `attn_prompt_wmma_kernel` (-3% of

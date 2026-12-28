@@ -32,7 +32,8 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
     s.qg = f(R * QG), s.qp = f(R * qd);
     if (g.q4k) {
         s.q4_g = f(R * g.n_ff), s.q4_u = f(R * g.n_ff);
-        s.q8 = a(basalt::kernels::native_q8_1_bytes((int) std::max<int64_t>(std::max<int64_t>(E, qd), g.n_ff), (int) R));
+        s.q8 = a(basalt::kernels::native_q8_1_bytes((int) std::max<int64_t>(std::max<int64_t>(E, qd), g.n_ff),
+                                                             (int) std::min<int64_t>(R, kQ8Rows)));   // wider windows: the GEMM's own
     }
     // (act_bytes holds wg::kRows rows; a Q4_K pack's attention writes its whole window's rows here)
     s.act = a(wg::act_bytes(std::max<int64_t>(E, qd)) * (size_t) (g.q4k ? (R + wg::kRows - 1) / wg::kRows : 1));

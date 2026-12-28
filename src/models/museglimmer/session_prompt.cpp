@@ -59,7 +59,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if (stop && !staged) break;
         const int64_t at = r.pos + t0;
         int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / grid + 1) * grid - at);
-        if (g_.q4k) n = std::min(n, kQ4Rows);   // a Q4_K pack has no prompt path: every piece is a window of up to kQ4Rows rows (the GEMM)
+        if (g_.q4k) n = std::min(n, mmq_ ? kQ4Rows : kQ8Rows);   // a Q4_K pack has no prompt path: every piece is a window (the GEMM's)
         pics.clear();
         for (int i = 0; i < r.n_images; ++i) {
             const model::PrefillImageSpan& s = r.images[i];
@@ -483,7 +483,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     for (int t0 = 0; t0 < n_rows;) {   // pieces of the canonical grid, as prefill_chunk reads a prompt
         const int64_t at = pos + t0;
         int n = (int) std::min<int64_t>(n_rows - t0, (at / grid + 1) * grid - at);
-        if (g_.q4k) n = std::min(n, kQ4Rows);   // no prompt path: windows, as the text's pieces run
+        if (g_.q4k) n = std::min(n, mmq_ ? kQ4Rows : kQ8Rows);   // no prompt path: windows, as the text's pieces run
         try {
             if (g_.q4k) {
                 const std::vector<int32_t> ids((size_t) n, g_.image_token);

@@ -1,6 +1,6 @@
 # Plan: one dense prompt product for Flash-Next, qwen35, mistral5 and Glimmer
 
-Status: steps 1-3 built and checked, step 4 measured (passes), 2026-12-26.
+Status: steps 1-3 built and checked, step 4 measured (passes), 2026-12-26; step 5 done as a wider window, 2026-12-28.
 
 ## Why
 
@@ -98,6 +98,21 @@ estimated.  Converting the faster matrices is estimated at another ~2 s on top (
   load is refused** (needs 3204 MiB of 3118 available).  Every `Shared` buffer grew with the constant, so a prompt-only
   set would be smaller; by how much is not measured.
 - The served engine aborts on another q8_1 quantize of 1024 rows (the CLI did not reach it); not localized.
+
+## Step 5 as built (2026-12-28): `kQ4Rows` 1024, no `PromptPath` port
+
+The abort was `MAX_QUANT_NCOLS` (320 rows a q8_1 quantize): the planner sizing the q8_1 rows for the window, then the
+drafter's taps and context commit.  Now `kQ8Rows` (256) sizes that buffer and the drafter works in slices of it; without
+the prompt GEMM (`mmq_`) a window stays at 256 rows.
+
+Served, drafted, against 128 rows (`~/tmp/llama-ab/hostkv/`, `w-auto` against `gl-res`): `code-25k` read 583 -> 694
+tok/s, 141k 427 -> 485, decode the same per drafting round.  VRAM at load +404 MiB (2530 MiB free at 180k with the
+default reserve, about 1.1 GiB once the KV is backed); `--kv-resident auto` still keeps all layers on the card there.
+Resident at 170k with a 1536 MiB reserve no longer loads.
+
+**Accepted as not bit-identical** (user, 2026-12-28): prompts up to 128 rows match the 128-row build; longer ones keep
+the first greedy token, its logprob off by up to 0.04.  Whether the GEMM or the attention sums differently is not
+isolated.
 
 ## Checks
 

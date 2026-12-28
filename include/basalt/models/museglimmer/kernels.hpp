@@ -17,7 +17,8 @@
 namespace basalt::models::museglimmer {
 
 constexpr int kRows = 16;          ///< rows of a decode window (one conversation's or a batch's): the products' columns
-constexpr int kQ4Rows = 128;       ///< the window of a Q4_K pack (its prompt pieces run as windows of this many rows)
+constexpr int kQ4Rows = 1024;      ///< the window of a Q4_K pack (its prompt pieces run as windows of this many rows)
+constexpr int kQ8Rows = 256;       ///< the most rows of one q8_1 quantize (native_quantize_q8_1 refuses over 320)
 constexpr int kBatchRows = 64;     ///< the widest batch window
 /// Rows of the batch windows of `sessions` sessions (model::batch_window_rows).
 constexpr int window_rows(int sessions) { return model::batch_window_rows(sessions, kRows, kBatchRows); }
