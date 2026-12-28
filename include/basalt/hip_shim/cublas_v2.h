@@ -24,3 +24,4 @@ typedef hipblasOperation_t cublasOperation_t;
 #define cublasSetPointerMode hipblasSetPointerMode
 #define CUBLAS_POINTER_MODE_DEVICE HIPBLAS_POINTER_MODE_DEVICE
 inline hipblasStatus_t cublasSetMathMode(hipblasHandle_t, int) { return HIPBLAS_STATUS_SUCCESS; }
+#define CUBLAS_STATUS_ALLOC_FAILED HIPBLAS_STATUS_ALLOC_FAILED

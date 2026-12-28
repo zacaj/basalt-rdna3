@@ -98,12 +98,54 @@ std::vector<hipMemAccessDesc> device_access_descs(int dev, bool read_only = fals
     return desc;
 }
 
+// Host memory as hipMemCreate places it: pinned, on NUMA node 0.
+hipMemAllocationProp host_prop() {
+    hipMemAllocationProp prop = device_prop(0);
+    prop.location.type = hipMemLocationTypeHost;
+    return prop;
+}
+
+uint64_t prop_granularity(const hipMemAllocationProp& prop) {
+    size_t g = 0;
+    if (hipMemGetAllocationGranularity(&g, &prop, hipMemAllocationGranularityRecommended) != hipSuccess) {
+        (void) hipGetLastError();
+        return 0;
+    }
+    constexpr uint64_t kMinGran = 2ull << 20;
+    return g ? ((kMinGran + g - 1) / g) * g : 0;
+}
+
 unsigned long long group_to_ull(HandleGroup* g) {
     return static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(g));
 }
 
 HandleGroup* ull_to_group(unsigned long long h) {
     return reinterpret_cast<HandleGroup*>(static_cast<uintptr_t>(h));
+}
+
+// `bytes` of `prop`'s memory in equal pieces of `gran` (HandleGroup), or 0.
+unsigned long long create_group(uint64_t bytes, uint64_t gran, const hipMemAllocationProp& prop, bool* out_of_memory) {
+    if (out_of_memory != nullptr) *out_of_memory = false;
+    if (bytes == 0 || gran == 0) return 0;
+    const uint64_t piece = (bytes % gran == 0) ? gran : bytes;
+    const size_t n_parts = static_cast<size_t>(bytes / piece);
+    auto* grp = new HandleGroup();
+    grp->piece = static_cast<size_t>(piece);
+    grp->parts.reserve(n_parts);
+    for (size_t i = 0; i < n_parts; ++i) {
+        hipMemGenericAllocationHandle_t h = nullptr;
+        if (const hipError_t r = create_page(&h, static_cast<size_t>(piece), &prop, 0); r != hipSuccess) {
+            (void) hipGetLastError();
+            if (out_of_memory != nullptr && r == hipErrorOutOfMemory) *out_of_memory = true;
+            for (hipMemGenericAllocationHandle_t prev : grp->parts) {
+                if (release_page(prev, static_cast<size_t>(piece)) != hipSuccess) (void) hipGetLastError();
+            }
+            delete grp;
+            return 0;
+        }
+        grp->parts.push_back(h);
+    }
+    return group_to_ull(grp);
 }
 }  // namespace
 
@@ -117,20 +159,26 @@ bool supported() {
     return supported != 0;
 }
 
-uint64_t granularity() {
-    const hipMemAllocationProp prop = device_prop(current_device());
-    size_t g = 0;
-    if (hipMemGetAllocationGranularity(&g, &prop, hipMemAllocationGranularityRecommended) != hipSuccess) {
-        (void) hipGetLastError();
-        return 0;
-    }
-    constexpr uint64_t kMinGran = 2ull << 20;
-    return g ? ((kMinGran + g - 1) / g) * g : 0;
-}
+uint64_t granularity() { return prop_granularity(device_prop(current_device())); }
 
-uint64_t host_granularity() { return 0; }
-uint8_t* alloc_host(uint64_t /*bytes*/, uint64_t& mapped, bool /*all_devices*/) { mapped = 0; return nullptr; }
-void free_host(uint8_t* /*ptr*/, uint64_t /*mapped*/) {}
+uint64_t host_granularity() { return prop_granularity(host_prop()); }
+// Only the KV arrays' pieces (map_host) are host VMM on HIP.  The whole-range allocations of alloc_host are used by
+// Windows's RAM tiers and by the shared direct slots (off on HIP): the callers fall back to pinned allocations.
+uint8_t* alloc_host(uint64_t /*bytes*/, uint64_t& mapped, bool /*all_devices*/, const std::vector<int>* /*devices*/, uint8_t* /*at*/) {
+    mapped = 0;
+    return nullptr;
+}
+void free_host(uint8_t* /*ptr*/, uint64_t /*mapped*/, bool /*own_range*/) {}
+unsigned long long map_host(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
+    const unsigned long long h = create_group(bytes, host_granularity(), host_prop(), out_of_memory);
+    if (h == 0) return 0;
+    if (map_only(va, bytes, h)) {
+        if (set_access(va, bytes, false, out_of_memory)) return h;
+        (void) unmap_only(va, bytes);
+    }
+    (void) release(h);
+    return 0;
+}
 
 uint8_t* reserve(uint64_t bytes, uint64_t align) {
     const uint64_t gran = granularity();
@@ -227,30 +275,7 @@ bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle) {
 }
 
 unsigned long long create(uint64_t bytes, bool* out_of_memory) {
-    if (out_of_memory != nullptr) *out_of_memory = false;
-    if (bytes == 0) return 0;
-    const uint64_t gran = granularity();
-    if (gran == 0) return 0;
-    const uint64_t piece = (bytes % gran == 0) ? gran : bytes;
-    const size_t n_parts = static_cast<size_t>(bytes / piece);
-    const hipMemAllocationProp prop = device_prop(current_device());
-    auto* grp = new HandleGroup();
-    grp->piece = static_cast<size_t>(piece);
-    grp->parts.reserve(n_parts);
-    for (size_t i = 0; i < n_parts; ++i) {
-        hipMemGenericAllocationHandle_t h = nullptr;
-        if (const hipError_t r = create_page(&h, static_cast<size_t>(piece), &prop, 0); r != hipSuccess) {
-            (void) hipGetLastError();
-            if (out_of_memory != nullptr && r == hipErrorOutOfMemory) *out_of_memory = true;
-            for (hipMemGenericAllocationHandle_t prev : grp->parts) {
-                if (release_page(prev, static_cast<size_t>(piece)) != hipSuccess) (void) hipGetLastError();
-            }
-            delete grp;
-            return 0;
-        }
-        grp->parts.push_back(h);
-    }
-    return group_to_ull(grp);
+    return create_group(bytes, granularity(), device_prop(current_device()), out_of_memory);
 }
 
 bool map_only(uint8_t* va, uint64_t bytes, unsigned long long handle) {
@@ -271,10 +296,12 @@ bool map_only(uint8_t* va, uint64_t bytes, unsigned long long handle) {
     return true;
 }
 
-bool set_access(uint8_t* va, uint64_t bytes, bool read_only) {
+bool set_access(uint8_t* va, uint64_t bytes, bool read_only, bool* out_of_memory) {
+    if (out_of_memory) *out_of_memory = false;
     if (va == nullptr || bytes == 0) return false;
     const std::vector<hipMemAccessDesc> access = device_access_descs(current_device(), read_only);
-    if (hipMemSetAccess(va, static_cast<size_t>(bytes), access.data(), access.size()) != hipSuccess) {
+    if (const hipError_t e = hipMemSetAccess(va, static_cast<size_t>(bytes), access.data(), access.size()); e != hipSuccess) {
+        if (out_of_memory) *out_of_memory = e == hipErrorOutOfMemory;
         (void) hipGetLastError();
         return false;
     }
@@ -432,10 +459,20 @@ namespace {
 // memory.  The device aliases of a host VMM range are read by more than the card that made it: a layer split's later
 // stage with experts out of VRAM stages its PCIe groups out of the experts' RAM copy with a copy kernel on its own
 // card, and a card left out of the access list faults on that read (an illegal memory access that ends the engine).
-std::vector<CUmemAccessDesc> host_access(const CUmemLocation& host, int dev, bool all_devices) {
+std::vector<CUmemAccessDesc> host_access(const CUmemLocation& host, int dev, bool all_devices,
+                                         const std::vector<int>* devices) {
     std::vector<CUmemAccessDesc> a = {{host, CU_MEM_ACCESS_FLAGS_PROT_READWRITE},
                                       {{CU_MEM_LOCATION_TYPE_DEVICE, dev}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE}};
     if (!all_devices) return a;
+    if (devices != nullptr) {
+        for (const int d : *devices)
+            if (d >= 0 && d != dev && host_mappable(d) &&
+                std::find_if(a.begin(), a.end(), [d](const CUmemAccessDesc& x) {
+                    return x.location.type == CU_MEM_LOCATION_TYPE_DEVICE && x.location.id == d;
+                }) == a.end())
+                a.push_back({{CU_MEM_LOCATION_TYPE_DEVICE, d}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE});
+        return a;
+    }
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess) { (void) cudaGetLastError(); return a; }
     for (int d = 0; d < count; ++d)
@@ -445,7 +482,7 @@ std::vector<CUmemAccessDesc> host_access(const CUmemLocation& host, int dev, boo
 }
 }  // namespace
 
-uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices) {
+uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices, const std::vector<int>* devices, uint8_t* at) {
     mapped = 0;
     const Fns& v = fns();
     CUmemAllocationProp prop{};
@@ -454,14 +491,14 @@ uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices) {
     const int dev = current_device();
     if (bytes > SIZE_MAX - (g - 1)) return nullptr;
     size_t n = (bytes + g - 1) / g * g;
-    CUdeviceptr p = 0;
+    auto p = reinterpret_cast<CUdeviceptr>(at);
     const auto refused = [&](const char* op, CUresult error, uint64_t off) {
         basalt::log::warn("basalt memory", "host VMM %s at %.2f of %.2f GiB on CUDA%d failed: %s (%d)",
                           op, off / 1073741824.0, n / 1073741824.0, dev, error_name(error), (int) error);
     };
-    CUresult error = v.reserve(&p, n, 0, 0, 0);
+    CUresult error = at != nullptr ? CUDA_SUCCESS : v.reserve(&p, n, 0, 0, 0);
     if (error != CUDA_SUCCESS) { refused("reserve", error, 0); return nullptr; }
-    std::vector<CUmemAccessDesc> access = host_access(prop.location, dev, all_devices);
+    std::vector<CUmemAccessDesc> access = host_access(prop.location, dev, all_devices, devices);
     uint64_t off = 0;
     for (; off < n;) {
         const uint64_t piece = std::min<uint64_t>(kHostPieceBytes, n - off);
@@ -480,21 +517,21 @@ uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices) {
             }
         }
         refused(op, error, off);
-        for (uint64_t at = 0; at < off; at += kHostPieceBytes)
-            v.unmap(p + at, std::min<uint64_t>(kHostPieceBytes, off - at));
-        v.address_free(p, n);
+        for (uint64_t done = 0; done < off; done += kHostPieceBytes)
+            v.unmap(p + done, std::min<uint64_t>(kHostPieceBytes, off - done));
+        if (at == nullptr) v.address_free(p, n);
         return nullptr;
     }
     mapped = n;
     return reinterpret_cast<uint8_t*>(p);
 }
 
-void free_host(uint8_t* ptr, uint64_t mapped) {
+void free_host(uint8_t* ptr, uint64_t mapped, bool own_range) {
     if (!ptr) return;
     auto p = reinterpret_cast<CUdeviceptr>(ptr);
     for (uint64_t off = 0; off < mapped; off += kHostPieceBytes)
         fns().unmap(p + off, std::min<uint64_t>(kHostPieceBytes, mapped - off));
-    fns().address_free(p, mapped);
+    if (own_range) fns().address_free(p, mapped);
 }
 
 uint8_t* reserve(uint64_t bytes, uint64_t align) {
@@ -549,6 +586,40 @@ unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
     return (unsigned long long) h;
 }
 
+unsigned long long map_host(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
+    if (out_of_memory) *out_of_memory = false;
+    const Fns& v = fns();
+    CUmemAllocationProp prop{};
+    size_t g = 0;
+    if (!v.ok || !host_prop(prop, g)) return 0;
+    const int dev = current_device();
+    const CUdeviceptr p = reinterpret_cast<CUdeviceptr>(va);
+    CUmemGenericAllocationHandle h = 0;
+    if (const CUresult r = v.create(&h, (size_t) bytes, &prop, 0); r != CUDA_SUCCESS) {
+        if (out_of_memory) *out_of_memory = r == CUDA_ERROR_OUT_OF_MEMORY;
+        basalt::log::warn("basalt memory", "host VMM cuMemCreate failed: %s (%d) for %llu B", error_name(r), (int) r,
+                          (unsigned long long) bytes);
+        return 0;
+    }
+    if (const CUresult r = v.map(p, (size_t) bytes, 0, h, 0); r != CUDA_SUCCESS) {
+        if (out_of_memory) *out_of_memory = r == CUDA_ERROR_OUT_OF_MEMORY;
+        basalt::log::warn("basalt memory", "host VMM cuMemMap failed: %s (%d) for %llu B", error_name(r), (int) r,
+                          (unsigned long long) bytes);
+        v.release(h);
+        return 0;
+    }
+    std::vector<CUmemAccessDesc> access = host_access(prop.location, dev, false, nullptr);
+    if (const CUresult r = v.set_access(p, (size_t) bytes, access.data(), access.size()); r != CUDA_SUCCESS) {
+        if (out_of_memory) *out_of_memory = r == CUDA_ERROR_OUT_OF_MEMORY;
+        basalt::log::warn("basalt memory", "host VMM cuMemSetAccess failed: %s (%d) for %llu B", error_name(r), (int) r,
+                          (unsigned long long) bytes);
+        v.unmap(p, (size_t) bytes);
+        v.release(h);
+        return 0;
+    }
+    return (unsigned long long) h;
+}
+
 bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle) {
     const Fns& v = fns();
     if (!v.ok || va == nullptr || bytes == 0 || handle == 0) return false;
@@ -591,7 +662,8 @@ bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle, bool rea
     return false;
 }
 
-bool set_access(uint8_t* va, uint64_t bytes, bool read_only) {
+bool set_access(uint8_t* va, uint64_t bytes, bool read_only, bool* out_of_memory) {
+    if (out_of_memory) *out_of_memory = false;
     const Fns& v = fns();
     if (!v.ok || va == nullptr || bytes == 0) return false;
     CUmemAccessDesc access{};
@@ -600,6 +672,7 @@ bool set_access(uint8_t* va, uint64_t bytes, bool read_only) {
     access.flags = read_only ? CU_MEM_ACCESS_FLAGS_PROT_READ : CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     const CUresult r = v.set_access(reinterpret_cast<CUdeviceptr>(va), (size_t) bytes, &access, 1);
     if (r == CUDA_SUCCESS) return true;
+    if (out_of_memory) *out_of_memory = r == CUDA_ERROR_OUT_OF_MEMORY;
     basalt::log::warn("basalt memory", "cuMemSetAccess failed: %s (%d) for %llu B", error_name(r), (int) r,
                       (unsigned long long) bytes);
     return false;

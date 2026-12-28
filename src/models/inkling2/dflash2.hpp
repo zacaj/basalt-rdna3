@@ -32,10 +32,19 @@
 
 namespace basalt::models::inkling2 {
 
+// The block, KV and head matrices run as NVFP4 planes (made from the pack's Q8_0 at load).  gfx11 has no NVFP4 window
+// GEMM or FP4 dense product, so AMD keeps them as Q8 planes.
+#ifdef __HIP_PLATFORM_AMD__
+constexpr bool kDf2Fp4 = false;
+#else
+constexpr bool kDf2Fp4 = true;
+#endif
+
 struct Dflash2Layer {
-    void *wq = nullptr, *wk = nullptr, *wv = nullptr, *wo = nullptr;          ///< NVFP4 planes (commit & block wgemm)
-    void *gate = nullptr, *up = nullptr, *down = nullptr;                      ///< NVFP4 planes (block wgemm)
+    void *wq = nullptr, *wk = nullptr, *wv = nullptr, *wo = nullptr;          ///< NVFP4 or Q8 planes (commit & block wgemm)
+    void *gate = nullptr, *up = nullptr, *down = nullptr;                      ///< NVFP4 or Q8 planes (block wgemm)
     float* fp4_scale = nullptr;                                                ///< [7]: q, k, v, o, gate, up, down
+    const float* scale(int i) const { return kDf2Fp4 ? fp4_scale + i : nullptr; }   // Q8 planes carry their scales
     void *wk_q8 = nullptr, *wv_q8 = nullptr;                                   ///< Q8_0 (prompt MMQ)
     void *conv_a = nullptr, *conv_f = nullptr;                                 ///< Q8 planes [576][2304]
     float *base_a = nullptr, *base_f = nullptr;                                ///< F32 [2][2][2304]
@@ -57,7 +66,7 @@ public:
     void* fc_p = nullptr;                ///< [2304][9216] Q8 planes (Tensor Core wgemm decode/batch commit)
     float *hidden_norm = nullptr, *norm = nullptr, *mask = nullptr;
     uint16_t *sel_h = nullptr, *pred = nullptr, *succ = nullptr;
-    void* head_fp4 = nullptr;            ///< the drafter's NVFP4 head planes [head_rows][2304], rows past head_cols zero
+    void* head_fp4 = nullptr;            ///< the drafter's head planes (NVFP4 or Q8) [head_rows][2304], rows past head_cols zero
     float* head_fp4_scale = nullptr;
     int64_t head_rows = 0;               ///< head_cols rounded up to whole 128-row tiles
     int head_cols = 0;                   ///< the head's scored columns: n_vocab, or the shortlist's size (--draft-vocab)
@@ -135,6 +144,7 @@ public:
     bool running_restored(int64_t pos, const uint8_t* head);
     bool save_cells(int64_t positions, void* stream) const;
     bool restore_cells(size_t kv_size, size_t at, int64_t positions, void* stream);
+    bool cells_plan(const Dflash2Hook& from, int64_t positions, core::CellCopyPlan& plan, int device) const;
     /// The positions the rings back: all of them once the rings are whole, else the cells backed (from cell 0).
     int64_t backed_cells() const { return cells_ >= ring_ ? context_ + kDf2Block : cells_; }
     /// The rings back the cells of `positions` positions and a block past them from the KV pool, a granule at a time;
@@ -178,6 +188,7 @@ private:
 
     int64_t lo_ = 0, hi_ = 0;
     int pending_ = 0;
+    void* draft_stream_ = nullptr;
     Dflash2Batch* batch_owner_ = nullptr;
     int batch_slot_ = -1;
 };
@@ -192,6 +203,7 @@ public:
     model::Result draft(Dflash2Hook* const* hooks, const int32_t* anchors, const int64_t* pos, const int* n, int count,
                         void* stream);
     model::Result take(int slot, int pending, int32_t* ids, float* conf, int max_n, int& n);
+    void* pending_stream() const { return sync_stream_; }
 
 private:
     void* dev(size_t bytes, bool& ok);

@@ -30,6 +30,7 @@ struct Geometry {
     int max_image_tokens = 4096, max_frame_tokens = 256, video_max_frames = 600;
     int video_pool = 1;              ///< sqrt(video_compression_ratio): a video group's patches averaged pool x pool
     double video_fps = 2.0;
+    bool up_bf16 = false;            ///< the MLP's first matrix is BF16 (a mmproj GGUF's tower), not NVFP4 planes
     int head_dim() const { return heads ? width / heads : 0; }
     int cell() const { return patch * merge; }
     int video_cell() const { return cell() * video_pool; }
@@ -70,7 +71,7 @@ void composite_white(Rgb& img, const std::vector<uint8_t>& alpha);
 enum class Lanczos { Torchvision, Pillow };
 
 /// The LANCZOS resize of `src` to ow x oh; the same picture when the size is its own.
-Rgb resize_lanczos(const Rgb& src, int ow, int oh, Lanczos kind = Lanczos::Torchvision);
+Rgb resize_lanczos(Rgb src, int ow, int oh, Lanczos kind = Lanczos::Torchvision);
 
 /// The processor's patch rows of one frame pair (or a picture, `b` null: its frame in both slots): [gh * gw][1176], rows in
 /// raster order of 14-pixel patches, each (frame, channel, row, column), values (v - 127.5) / 127.5. For tests and the

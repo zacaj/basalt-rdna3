@@ -42,9 +42,10 @@ constexpr int kFp4Mats = 7;   // q, k, v, o, gate, up, down
 
 }  // namespace
 
-void ws_need(const Dflash2Geometry& d, size_t& partial, size_t& tickets) {
+void ws_need(const Dflash2Geometry& d, int64_t head_rows, size_t& partial, size_t& tickets) {
     namespace wg = bk::wgemm;
     partial = tickets = 0;
+    constexpr wg::Format blk = kDf2Fp4 ? wg::Format::Nvfp4 : wg::Format::Q8;
     const auto need = [&](wg::Format fmt, int64_t K, std::initializer_list<int64_t> rows, wg::Epilogue epi) {
         wg::Call c;
         c.fmt = fmt;
@@ -58,13 +59,14 @@ void ws_need(const Dflash2Geometry& d, size_t& partial, size_t& tickets) {
         tickets = std::max(tickets, t);
     };
     need(wg::Format::Q8, kDf2Targets * kE, {kE}, wg::Epilogue::Store);
-    need(wg::Format::Nvfp4, kE, {kDf2KV, kDf2KV}, wg::Epilogue::Store);
+    need(blk, kE, {kDf2KV, kDf2KV}, wg::Epilogue::Store);
     need(wg::Format::Q8, kE, {kDf2Dyn}, wg::Epilogue::Store);
-    need(wg::Format::Nvfp4, kE, {kDf2Q, kDf2KV, kDf2KV}, wg::Epilogue::Store);
-    need(wg::Format::Nvfp4, kDf2Q, {kE}, wg::Epilogue::Store);
-    need(wg::Format::Nvfp4, kE, {d.n_ff, d.n_ff}, wg::Epilogue::SwiGLU);
-    need(wg::Format::Nvfp4, d.n_ff, {kE}, wg::Epilogue::Store);
+    need(blk, kE, {kDf2Q, kDf2KV, kDf2KV}, wg::Epilogue::Store);
+    need(blk, kDf2Q, {kE}, wg::Epilogue::Store);
+    need(blk, kE, {d.n_ff, d.n_ff}, wg::Epilogue::SwiGLU);
+    need(blk, d.n_ff, {kE}, wg::Epilogue::Store);
     need(wg::Format::Bf16, kE, {kDf2Rank}, wg::Epilogue::Store);
+    if (!kDf2Fp4) need(wg::Format::Q8, kE, {head_rows}, wg::Epilogue::Store);   // the head's screen
 }
 
 // ---- weights ----------------------------------------------------------------------------------------------------------
@@ -178,8 +180,8 @@ model::Result dflash2_plan(const Pack& pack, core::LoadPlan& reads, int file, in
         L.wq = q8(b + "attn_q.weight", kDf2Q, kE);
         L.wk_q8 = q8(b + "attn_k.weight", kDf2KV, kE);
         L.wv_q8 = q8(b + "attn_v.weight", kDf2KV, kE);
-        L.wk = w->dev(bk::nvfp4p::bytes(kDf2KV, kE), ok);
-        L.wv = w->dev(bk::nvfp4p::bytes(kDf2KV, kE), ok);
+        L.wk = w->dev(kDf2Fp4 ? bk::nvfp4p::bytes(kDf2KV, kE) : q8_bytes(kDf2KV, kE), ok);
+        L.wv = w->dev(kDf2Fp4 ? bk::nvfp4p::bytes(kDf2KV, kE) : q8_bytes(kDf2KV, kE), ok);
         L.wo = q8(b + "attn_output.weight", kE, kDf2Q);
         L.gate = q8(b + "ffn_gate.weight", (uint64_t) d.n_ff, kE);
         L.up = q8(b + "ffn_up.weight", (uint64_t) d.n_ff, kE);
@@ -198,7 +200,7 @@ model::Result dflash2_plan(const Pack& pack, core::LoadPlan& reads, int file, in
     if (model::Result r = load_draft_vocab(g.n_vocab, w->head_ids); !r.ok()) return r;
     w->head_cols = w->head_ids.empty() ? g.n_vocab : (int) w->head_ids.size();
     w->head_rows = ((int64_t) w->head_cols + 127) / 128 * 128;
-    w->head_fp4 = w->dev(bk::nvfp4p::bytes(w->head_rows, kE), ok);
+    w->head_fp4 = w->dev(kDf2Fp4 ? bk::nvfp4p::bytes(w->head_rows, kE) : q8_bytes((uint64_t) w->head_rows, kE), ok);
     w->head_fp4_scale = (float*) w->dev(4, ok);
     if (!w->head_ids.empty()) w->head_map = (int32_t*) w->dev(w->head_ids.size() * 4, ok);
     if (w->head_ids.empty()) {
@@ -247,9 +249,9 @@ model::Result dflash2_plan(const Pack& pack, core::LoadPlan& reads, int file, in
 
     basalt::log::info("basalt inkling2",
                       "drafter: DFlash 2, %d non-causal sliding-window layers (window %d) reading target visits %d, %d, %d, "
-                      "%.2f GiB on the GPU (NVFP4 block/head/KV planes, Q8 convs & fc, rank-%d selector)",
+                      "%.2f GiB on the GPU (%s block/head/KV planes, Q8 convs & fc, rank-%d selector)",
                       d.n_layers, d.window, d.targets[0], d.targets[1], d.targets[2],
-                      (double) w->bytes() / (double) (1ull << 30), d.selector_rank);
+                      (double) w->bytes() / (double) (1ull << 30), kDf2Fp4 ? "NVFP4" : "Q8", d.selector_rank);
     out = std::move(w);
     return {};
 }
@@ -332,7 +334,10 @@ model::Result Dflash2Weights::finish(const void* head_q8, const uint16_t* emb, c
             }
             void* dpad = nullptr;
             check(cudaHostGetDevicePointer(&dpad, padded.p, 0), "mapping the DFlash 2 head copy");
-            bk::nvfp4p::from_q8(dpad, head_rows, kE, head_fp4, head_fp4_scale, s);
+            if (kDf2Fp4)
+                bk::nvfp4p::from_q8(dpad, head_rows, kE, head_fp4, head_fp4_scale, s);
+            else
+                bk::wgemm::q8_planes(dpad, head_rows, kE, head_fp4, s);
             check(cudaStreamSynchronize(s), "converting the DFlash 2 head");
         }
 
@@ -340,8 +345,13 @@ model::Result Dflash2Weights::finish(const void* head_q8, const uint16_t* emb, c
         // once its conversion has finished
         uint64_t freed = 0;
         for (Dflash2Layer& L : layer) {
-            bk::nvfp4p::from_q8(L.wk_q8, kDf2KV, kE, L.wk, L.fp4_scale + 1, s);
-            bk::nvfp4p::from_q8(L.wv_q8, kDf2KV, kE, L.wv, L.fp4_scale + 2, s);
+            if (kDf2Fp4) {
+                bk::nvfp4p::from_q8(L.wk_q8, kDf2KV, kE, L.wk, L.fp4_scale + 1, s);
+                bk::nvfp4p::from_q8(L.wv_q8, kDf2KV, kE, L.wv, L.fp4_scale + 2, s);
+            } else {
+                bk::wgemm::q8_planes(L.wk_q8, kDf2KV, kE, L.wk, s);
+                bk::wgemm::q8_planes(L.wv_q8, kDf2KV, kE, L.wv, s);
+            }
 
             check(cudaMemcpyAsync(tmp, L.conv_a, q8_bytes(kDf2Dyn, kE), cudaMemcpyDeviceToDevice, s), "converting DFlash 2 planes");
             bk::wgemm::q8_planes(tmp, kDf2Dyn, kE, L.conv_a, s);
@@ -354,6 +364,12 @@ model::Result Dflash2Weights::finish(const void* head_q8, const uint16_t* emb, c
                 int sc_idx;
             } fp4[5] = {{&L.wq, kDf2Q, kE, 0}, {&L.wo, kE, kDf2Q, 3}, {&L.gate, ff, kE, 4}, {&L.up, ff, kE, 5}, {&L.down, kE, ff, 6}};
             for (const auto& m : fp4) {
+                if (!kDf2Fp4) {   // Q8 planes are the blocks' bytes: rearranged where they lie
+                    check(cudaMemcpyAsync(tmp, *m.w, q8_bytes(m.rows, m.K), cudaMemcpyDeviceToDevice, s),
+                          "converting DFlash 2 planes");
+                    bk::wgemm::q8_planes(tmp, (int64_t) m.rows, (int64_t) m.K, *m.w, s);
+                    continue;
+                }
                 const size_t q8_b = q8_bytes(m.rows, m.K), fp4_b = bk::nvfp4p::bytes((int64_t) m.rows, (int64_t) m.K);
                 bool ok = true;
                 void* planes = dev(fp4_b, ok);
@@ -369,8 +385,9 @@ model::Result Dflash2Weights::finish(const void* head_q8, const uint16_t* emb, c
             }
         }
         check(cudaStreamSynchronize(s), "converting DFlash 2 planes failed");
-        basalt::log::info("basalt inkling2", "drafter: DFlash 2 block products in NVFP4 planes, %.1f MiB freed",
-                          (double) freed / (double) (1ull << 20));
+        if (kDf2Fp4)
+            basalt::log::info("basalt inkling2", "drafter: DFlash 2 block products in NVFP4 planes, %.1f MiB freed",
+                              (double) freed / (double) (1ull << 20));
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("inkling2: dflash2 drafter: ") + e.what()};
     }
@@ -425,7 +442,7 @@ const Dflash2Weights::SharedScratch* Dflash2Weights::ensure_shared_scratch(std::
     s.act_h = alloc_z(bk::wgemm::act_bytes((int64_t) ff));
     {
         size_t pf = 0, tk = 0;
-        ws_need(geo, pf, tk);
+        ws_need(geo, head_rows, pf, tk);
         s.ws.partial = f(std::max<size_t>(pf, 1));
         s.ws.tickets = (int32_t*) alloc_z(std::max<size_t>(tk, 1) * 4);
         s.ws.partial_floats = pf;

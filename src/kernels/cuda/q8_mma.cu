@@ -5,8 +5,10 @@
 // src/ops/linear/swiglu/q8/shapes/n12288_k2048.cu and src/ops/dynamic_grouped_conv/add/add.cpp. The output here is FP32
 // rows [token][row] in place of BF16, and the gate/up pair runs as two products.
 #include "basalt/kernels/ptx_compat.cuh"
-#include "basalt/kernels/q8_mma.hpp"
+#include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/ptx_async.cuh"
+#include "basalt/kernels/q8_mma.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -19,12 +21,12 @@ namespace basalt::kernels::q8mma {
 namespace {
 
 __device__ __forceinline__ int swizzle_xor_64(int row, int col) { return col ^ ((row & 7) << 3); }
-__device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
+__device__ __forceinline__ unsigned smem_addr(const void* p) { return ptx::smem_u32(p); }
 __device__ __forceinline__ void cp_async_cg(void* dst, const void* src, int bytes) {
     ::basalt::kernels::cp_async<16, true>(smem_addr(dst), src, bytes);
 }
-__device__ __forceinline__ void cp_commit() { ::basalt::kernels::cp_async_commit(); }
-__device__ __forceinline__ void cp_wait_all() { ::basalt::kernels::cp_async_wait<0>(); }
+__device__ __forceinline__ void cp_commit() { ptx::cp_async_commit(); }
+__device__ __forceinline__ void cp_wait_all() { ptx::cp_async_wait<0>(); }
 __device__ __forceinline__ void ldmatrix_x4(unsigned& a, unsigned& b, unsigned& c, unsigned& d, unsigned addr) {
     ::basalt::kernels::ldsm_x4(a, b, c, d, addr);
 }
@@ -262,13 +264,7 @@ struct Args {
 
 template <class Cfg>
 void launch(const Args& a) {
-    static std::atomic<bool> attr[64];
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev >= 0 && dev < 64 && !attr[dev].load(std::memory_order_acquire)) {
-        cudaFuncSetAttribute(q8_a16_mma_kernel<Cfg>, cudaFuncAttributeMaxDynamicSharedMemorySize, Cfg::kSharedBytes);
-        attr[dev].store(true, std::memory_order_release);
-    }
+    (void) cuda_launch::ensure_dynamic_smem<q8_a16_mma_kernel<Cfg>>(Cfg::kSharedBytes);
     Segs sg{};
     int tiles = 0;
     for (int i = 0; i < a.nseg; ++i) {
@@ -322,8 +318,18 @@ struct SlicedStorage {
 __device__ __forceinline__ void cp_async_ca16(void* dst, const void* src, int bytes) {
     ::basalt::kernels::cp_async<16, false>(smem_addr(dst), src, bytes);
 }
+template <bool Packed>
 __device__ __forceinline__ unsigned i8x2_bf16x2(unsigned w) {
-    const __nv_bfloat162 p = __floats2bfloat162_rn((float) (int8_t) (w & 0xffu), (float) (int8_t) ((w >> 8) & 0xffu));
+    if constexpr (!Packed) {
+        const __nv_bfloat162 p = __floats2bfloat162_rn((float) (int8_t) (w & 0xffu), (float) (int8_t) ((w >> 8) & 0xffu));
+        return *reinterpret_cast<const unsigned*>(&p);
+    }
+    // Each low seven-bit field is the fraction of 128 + (code & 127).
+    // Subtract 128 for nonnegative bytes, 256 for negative bytes.
+    const unsigned pair = __byte_perm(w, 0x43434343u, 0x4140);
+    const unsigned value = pair & 0xff7fff7fu, bias = pair & 0xff80ff80u;
+    const __nv_bfloat162 p = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&value),
+                                    *reinterpret_cast<const __nv_bfloat162*>(&bias));
     return *reinterpret_cast<const unsigned*>(&p);
 }
 
@@ -424,14 +430,15 @@ __global__ __launch_bounds__(S::kThreads) void q8_sliced_kernel(const __nv_bfloa
             for (int ki = 0; ki < 2; ++ki) {
                 const int ks = group * 2 + ki;
                 const int code_col = ks * 16 + lid * 2;
-                const auto load_code_pair = [&](int code_row, int col) {
+                const auto widen = [&](int code_row, int col) {
                     const int chunk = (warp_koff + col) >> 4;
                     const int offset = (chunk ^ (code_row & 7)) * 16 + (col & 15);
-                    return (unsigned) *reinterpret_cast<const unsigned short*>(&shared.staging.codes[slot][code_row][offset]);
+                    const unsigned pair = *reinterpret_cast<const unsigned short*>(&shared.staging.codes[slot][code_row][offset]);
+                    // The sixteen-warp projection stages scales for five through eight columns.
+                    return i8x2_bf16x2<kWarps == 16 && kTileCols == 8 && SharedScales>(pair);
                 };
-                const unsigned af[4] = {i8x2_bf16x2(load_code_pair(gid, code_col)), i8x2_bf16x2(load_code_pair(gid + 8, code_col)),
-                                        i8x2_bf16x2(load_code_pair(gid, code_col + 8)),
-                                        i8x2_bf16x2(load_code_pair(gid + 8, code_col + 8))};
+                const unsigned af[4] = {widen(gid, code_col), widen(gid + 8, code_col),
+                                        widen(gid, code_col + 8), widen(gid + 8, code_col + 8)};
 #pragma unroll
                 for (int ni = 0; ni < kNt; ++ni) {
                     unsigned bf0, bf1;
@@ -516,13 +523,7 @@ void launch_sliced(const Args& a) {
     }
     sg.n = a.nseg;
     constexpr int smem = (int) sizeof(SlicedStorage<S>);
-    static std::atomic<bool> attr[64];
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev >= 0 && dev < 64 && !attr[dev].load(std::memory_order_acquire)) {
-        cudaFuncSetAttribute(q8_sliced_kernel<S, SharedScales>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-        attr[dev].store(true, std::memory_order_release);
-    }
+    (void) cuda_launch::ensure_dynamic_smem<q8_sliced_kernel<S, SharedScales>>(smem);
     const dim3 grid((unsigned) tiles, (unsigned) ((a.n + Cap - 1) / Cap));
     launch_pdl(q8_sliced_kernel<S, SharedScales>, grid, dim3(S::kThreads), (size_t) smem, a.s,
                reinterpret_cast<const __nv_bfloat16*>(a.x), sg, a.k, a.n);

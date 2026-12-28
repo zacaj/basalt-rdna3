@@ -161,12 +161,18 @@ size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_conte
     return f * 4 + 2 * act_slot(g, rows) + q8_slot(g, rows) + (wp + wt + 1) * 4 + W * 4 * 6 + 78 * 256;
 }
 
+// cs.xq: a prompt chunk's activations of the widest product input, as MMQ's blocks, E4M3, or (HIP, dense models) the
+// FP16 rows of the 16-bit GEMM
+static size_t chunk_xq_bytes(const Geometry& g, size_t T, size_t widest) {
+    return std::max(prefill::DenseGemm::block_input_bytes((int64_t) T, (int64_t) widest, prompt16_on(g)),
+                    (size_t) prefill::fp8::act_bytes(T, (int64_t) widest));
+}
+
 size_t chunk_bytes(const Geometry& g, size_t T = kChunk) {
     const size_t H = (size_t) g.n_embd, AQ = (size_t) g.n_head * g.head_dim, C = (size_t) g.conv_channels();
     const size_t VD = (size_t) g.value_width(), HV = (size_t) g.gdn_v_heads;
     const size_t widest = std::max<size_t>({H, (size_t) g.n_ff, VD, AQ});
-    const size_t keep = 6 * T * H * 4 + H * 4 +
-                        std::max(prefill::mmq::q8_bytes(T, (int64_t) widest), prefill::fp8::act_bytes(T, (int64_t) widest)) +
+    const size_t keep = 6 * T * H * 4 + H * 4 + chunk_xq_bytes(g, T, widest) + (prompt16_on(g) ? kW16Bytes : 0) +
                         prefill::fp4_dense::act_bytes((int64_t) T, (int64_t) widest) + 2 * T * 4 + 5 * 256;
     const size_t gdn = g.gdn_layers() ? (T * C + 3 * T * VD + 4 * T * HV) * 4 + kernels::gdn_work_bytes(T, HV) : 0;
     const size_t attn = g.attn_layers() ? T * (2 * AQ + 2 * (size_t) g.n_kv * g.head_dim + 3 * AQ) * 4 +
@@ -196,10 +202,7 @@ namespace {
 // a cell of one attention layer, K and V: fp16 (format 0), int8 codes with their fp16 scales (1), NVFP4 codes with their
 // E4M3 scales (2), or K8V5's rotated Q8_0 K and Q5_1 V blocks (3)
 uint64_t cell_bytes(const Geometry& g, int kv) {
-    const uint64_t hd = (uint64_t) g.head_dim;
-    if (kv == 3) return (uint64_t) g.n_kv * (kernels::kv8_key_bytes(hd) + kernels::kv8_value_bytes(hd));
-    return kv == 0 ? (uint64_t) g.n_kv * hd * 2 * 2
-                   : (uint64_t) g.n_kv * (kernels::kv_code_bytes(hd, kv == 2) + kernels::kv_scale_bytes(hd, kv == 2)) * 2;
+    return kv_cell_bytes(g, kv);
 }
 }  // namespace
 
@@ -319,7 +322,7 @@ bool Model::ready_products(std::string& err) {
     mmq_chunk = std::make_unique<prefill::mmq::Context>();
     int lo = 0, hi = 0;
     cudaDeviceGetStreamPriorityRange(&lo, &hi);
-    if (cudaStreamCreateWithPriority(&pre_stream, cudaStreamNonBlocking, hi) != cudaSuccess ||
+    if (cudaStreamCreateWithPriority(&pre_stream, cudaStreamNonBlocking, lo) != cudaSuccess ||
         cudaStreamCreateWithPriority(&clear_stream, cudaStreamNonBlocking, hi) != cudaSuccess ||
         cudaEventCreateWithFlags(&pre_in, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pre_out, cudaEventDisableTiming) != cudaSuccess) {
@@ -357,7 +360,7 @@ bool Model::ready_products(std::string& err) {
     return true;
 }
 
-bool Model::ensure_chunk(std::string& err) {
+bool Model::ensure_chunk(std::string& err, bool is_stage) {
     if (chunk_ready) return true;
     const Geometry& gg = g;
     // The full chunk, or on one card short of memory a smaller one, halved while its workspaces do not fit or leave less
@@ -365,11 +368,12 @@ bool Model::ensure_chunk(std::string& err) {
     int rows = kChunk;
     for (;;) {
         const bool fits = pre_arena.reserve(chunk_bytes(gg, (size_t) rows));
-        const bool fixed = split || prompt_split || rows <= kMinChunk;
+        const bool fixed = is_stage || split || prompt_split || rows <= kMinChunk;
         size_t free_b = 0, total_b = 0;
         if (fits && (fixed || (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= kChunkHeadroom))) break;
         if (fixed) {
             err = o.arch + ": out of device memory for the prompt workspaces";
+            if (is_stage) err += " on the receiving card (try a smaller share with --gpu-share)";
             return false;
         }
         pre_arena.reserve(0);
@@ -386,7 +390,8 @@ bool Model::ensure_chunk(std::string& err) {
     b.x = pre_arena.take<float>(T * H);
     b.xn = pre_arena.take<float>(T * H);
     b.tmp = pre_arena.take<float>(T * H);
-    b.xq = pre_arena.take_bytes(std::max(prefill::mmq::q8_bytes(T, (int64_t) widest), prefill::fp8::act_bytes(T, (int64_t) widest)));
+    b.xq = pre_arena.take_bytes(chunk_xq_bytes(gg, T, widest));
+    if (prompt16_on(gg)) b.w16 = static_cast<uint16_t*>(static_cast<void*>(pre_arena.take_bytes(kW16Bytes)));
     b.tok = pre_arena.take<int32_t>(T);
     b.pos = pre_arena.take<int32_t>(3 * T);
     b.iota = pre_arena.take<int32_t>(T);
@@ -430,6 +435,8 @@ bool Model::ensure_chunk(std::string& err) {
         return false;
     }
     prefill::mmq::iota(b.iota, (int64_t) T, nullptr);
+    blocks.bind_blocks({mmq_chunk.get(), b.iota, b.bounds, b.w16, (int64_t) (kW16Bytes / sizeof(uint16_t)),
+                        prompt16_on(gg) ? prompt16_rows() : prefill::DenseGemm::kNever});
     if (cudaDeviceSynchronize() != cudaSuccess) {
         err = o.arch + ": preparing the prompt kernels failed";
         return false;
@@ -762,8 +769,10 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         // the prompt chunks' VRAM copy of one layer's far cells, laid out as a session's far buffers
         const size_t cells = (size_t) (o.max_context - kept) * g.n_kv * g.head_dim;
         void* p = nullptr;
+        int lo = 0, hi = 0;
+        cudaDeviceGetStreamPriorityRange(&lo, &hi);
         if (cudaMalloc(&p, (size_t) (o.max_context - kept) * cell_bytes(g, o.kv_format())) != cudaSuccess ||
-            cudaStreamCreateWithFlags(&m->stage_side, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaStreamCreateWithPriority(&m->stage_side, cudaStreamNonBlocking, lo) != cudaSuccess ||
             cudaEventCreateWithFlags(&m->stage_free, cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&m->stage_ready, cudaEventDisableTiming) != cudaSuccess) {
             if (p) cudaFree(p);

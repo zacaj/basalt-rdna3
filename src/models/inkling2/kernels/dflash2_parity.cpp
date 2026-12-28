@@ -588,6 +588,10 @@ int main(int argc, char** argv) {
     test_top16_shortlist(bench);
     test_select_shortlist();
     test_select_empty();
+#ifdef __HIP_PLATFORM_AMD__
+    std::printf("  head screen: skipped (fp4_dense is not ported; the hook screens with the Q8 window GEMM)\n");
+#else
     test_head_screen(bench);
+#endif
     return failures ? 1 : 0;
 }

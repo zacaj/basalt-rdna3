@@ -19,3 +19,12 @@ __BF16_HOST_DEVICE_STATIC__ __hip_bfloat16 __float2bfloat16_rn(float f) {
 __BF16_HOST_DEVICE_STATIC__ __hip_bfloat162 __floats2bfloat162_rn(float lo, float hi) {
     return __hip_bfloat162{__float2bfloat16(lo), __float2bfloat16(hi)};
 }
+
+using __nv_bfloat162_raw = __hip_bfloat162_raw;
+
+// the one rounding toward +inf that HIP lacks
+__BF16_HOST_DEVICE_STATIC__ __hip_bfloat16 __float2bfloat16_ru(float f) {
+    uint32_t u = __builtin_bit_cast(uint32_t, f);
+    if (!(u >> 31) && (u & 0xffffu)) u += 0x10000u;   // positive and inexact: the next value up
+    return __ushort_as_bfloat16((unsigned short) (u >> 16));
+}

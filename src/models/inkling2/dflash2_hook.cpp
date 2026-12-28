@@ -34,6 +34,7 @@ namespace {
 
 namespace bk = basalt::kernels;
 namespace bp = basalt::prefill;
+constexpr bk::wgemm::Format kBlockFmt = kDf2Fp4 ? bk::wgemm::Format::Nvfp4 : bk::wgemm::Format::Q8;
 
 constexpr int kSlice = 8;
 
@@ -140,11 +141,11 @@ void Dflash2Hook::commit(const int32_t* pos_d, int rows, void* stream, int row0)
             const Dflash2Layer& L = w_->layer[(size_t) l];
             const Cache& c = cache_[(size_t) l];
             wg::Call kv;
-            kv.fmt = wg::Format::Nvfp4;
+            kv.fmt = kBlockFmt;
             kv.K = kE;
             kv.n = 2;
-            kv.m[0] = mat(L.wk, kDf2KV, L.fp4_scale + 1, s.kb, kDf2KV);
-            kv.m[1] = mat(L.wv, kDf2KV, L.fp4_scale + 2, s.vb, kDf2KV);
+            kv.m[0] = mat(L.wk, kDf2KV, L.scale(1), s.kb, kDf2KV);
+            kv.m[1] = mat(L.wv, kDf2KV, L.scale(2), s.vb, kDf2KV);
             wg::gemm(kv, s.act_a, n, s.ws, stream);
 
             DsCommitSegs segs;
@@ -249,12 +250,11 @@ void Dflash2Hook::stage(int k, int n, void* stream) {
     }
     if (k > 0) {
         const Dflash2Layer& L = w.layer[(size_t) k - 1];
-        const float* sc = L.fp4_scale;
         wg::pack(s.attn, kDf2Q, kDf2Q, kDf2Block, s.act_q, stream);
         wg::Call o;
-        o.fmt = wg::Format::Nvfp4;
+        o.fmt = kBlockFmt;
         o.K = kDf2Q;
-        o.m[0] = mat(L.wo, kE, sc + 3, s.z, kE);
+        o.m[0] = mat(L.wo, kE, L.scale(3), s.z, kE);
         wg::gemm(o, s.act_q, kDf2Block, s.ws, stream);
         dflash2_conv2_add_norm_pack(s.z, s.dyn, kDf2Dyn, L.base_a, kDf2Block, 1, s.x, L.post_norm, d.rms_eps, s.act_a,
                                     s.xn, stream);
@@ -267,19 +267,19 @@ void Dflash2Hook::stage(int k, int n, void* stream) {
         dflash2_conv2_pack(s.xn, s.dyn, kDf2Dyn, L.base_f, kDf2Block, 1, s.act_a, nullptr, stream);
 
         wg::Call gu;
-        gu.fmt = wg::Format::Nvfp4;
+        gu.fmt = kBlockFmt;
         gu.K = kE;
         gu.n = 2;
         gu.epi = wg::Epilogue::SwiGLU;
-        gu.m[0] = mat(L.gate, d.n_ff, sc + 4, nullptr, d.n_ff);
-        gu.m[1] = mat(L.up, d.n_ff, sc + 5, nullptr, d.n_ff);
+        gu.m[0] = mat(L.gate, d.n_ff, L.scale(4), nullptr, d.n_ff);
+        gu.m[1] = mat(L.up, d.n_ff, L.scale(5), nullptr, d.n_ff);
         gu.act_out = s.act_h;
         wg::gemm(gu, s.act_a, kDf2Block, s.ws, stream);
 
         wg::Call dn;
-        dn.fmt = wg::Format::Nvfp4;
+        dn.fmt = kBlockFmt;
         dn.K = d.n_ff;
-        dn.m[0] = mat(L.down, kE, sc + 6, s.z, kE);
+        dn.m[0] = mat(L.down, kE, L.scale(6), s.z, kE);
         wg::gemm(dn, s.act_h, kDf2Block, s.ws, stream);
         if (k < d.n_layers) {
             dflash2_conv2_add_norm_pack(s.z, s.dyn, kDf2Dyn, L.base_f, kDf2Block, 1, s.x,
@@ -291,7 +291,6 @@ void Dflash2Hook::stage(int k, int n, void* stream) {
     if (k < d.n_layers) {
         const Dflash2Layer& L = w.layer[(size_t) k];
         const Cache& c = cache_[(size_t) k];
-        const float* sc = L.fp4_scale;
         wg::Call ca;
         ca.fmt = wg::Format::Q8;
         ca.K = kE;
@@ -300,12 +299,12 @@ void Dflash2Hook::stage(int k, int n, void* stream) {
         dflash2_conv2_pack(s.xn, s.dyn, kDf2Dyn, L.base_a, kDf2Block, 1, s.act_a, nullptr, stream);
 
         wg::Call qkv;
-        qkv.fmt = wg::Format::Nvfp4;
+        qkv.fmt = kBlockFmt;
         qkv.K = kE;
         qkv.n = 3;
-        qkv.m[0] = mat(L.wq, kDf2Q, sc + 0, s.q, kDf2Q);
-        qkv.m[1] = mat(L.wk, kDf2KV, sc + 1, s.kb, kDf2KV);
-        qkv.m[2] = mat(L.wv, kDf2KV, sc + 2, s.vb, kDf2KV);
+        qkv.m[0] = mat(L.wq, kDf2Q, L.scale(0), s.q, kDf2Q);
+        qkv.m[1] = mat(L.wk, kDf2KV, L.scale(1), s.kb, kDf2KV);
+        qkv.m[2] = mat(L.wv, kDf2KV, L.scale(2), s.vb, kDf2KV);
         wg::gemm(qkv, s.act_a, kDf2Block, s.ws, stream);
 
         DsBatchKv kv;
@@ -319,9 +318,17 @@ void Dflash2Hook::stage(int k, int n, void* stream) {
     // the head's rows (the draft vocabulary's, else every token's) screened on the FP4 tensor cores, as the batched
     // drafter screens them; dflash2_top16 rescores the best on the Q8 head
     dflash2_norm_draft_pack(s.x, w.norm, d.rms_eps, kDf2Block, 1, n, s.act_a, s.hq, s.hd, stream);
-    bp::fp4_dense::quantize(s.hd, n, kE, kE, s.head_act, s.head_gs, stream);
-    bp::fp4_dense::product(w.head_fp4, w.head_fp4_scale, w.head_rows, kE, s.head_act, s.head_gs, n, s.logits, w.head_rows,
-                           false, stream);
+    if (kDf2Fp4) {
+        bp::fp4_dense::quantize(s.hd, n, kE, kE, s.head_act, s.head_gs, stream);
+        bp::fp4_dense::product(w.head_fp4, w.head_fp4_scale, w.head_rows, kE, s.head_act, s.head_gs, n, s.logits, w.head_rows,
+                               false, stream);
+    } else {
+        wg::Call hc;
+        hc.fmt = wg::Format::Q8;
+        hc.K = kE;
+        hc.m[0] = mat(w.head_fp4, w.head_rows, nullptr, s.logits, w.head_rows);
+        wg::gemm(hc, s.act_a, n, s.ws, stream);
+    }
 
     wg::Call sc_call;
     sc_call.fmt = wg::Format::Bf16;
@@ -366,8 +373,10 @@ model::Result Dflash2Hook::draft_begin(int32_t anchor, int64_t pos, int n, void*
     pending_ = 0;
     batch_owner_ = nullptr;
     batch_slot_ = -1;
+    draft_stream_ = nullptr;
     n = std::min(n, kDf2Drafts);
     if (n < 1 || pos < 1 || pos - 1 >= hi_ || pos - 1 < lo_ || pos + kDf2Block > backed_cells()) return {};
+    draft_stream_ = stream;
 
     const Dflash2Geometry& d = w_->geo;
     const auto& s = w_->shared_scr_;
@@ -399,7 +408,7 @@ model::Result Dflash2Hook::draft_begin(int32_t anchor, int64_t pos, int n, void*
     return {};
 }
 
-model::Result Dflash2Hook::draft_end(int32_t* ids, float* conf, int max_n, int& n, void* stream) {
+model::Result Dflash2Hook::draft_end(int32_t* ids, float* conf, int max_n, int& n, void*) {
     n = 0;
     if (!w_) return {model::Status::NotImplemented, "inkling2: the pack has no drafter"};
     if (pending_ == 0) return {};
@@ -411,8 +420,9 @@ model::Result Dflash2Hook::draft_end(int32_t* ids, float* conf, int max_n, int& 
         pending_ = 0;
         return owner->take(slot, pend, ids, conf, max_n, n);
     }
-    if (cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess)
+    if (cudaStreamSynchronize((cudaStream_t) draft_stream_) != cudaSuccess)
         return {model::Status::Error, std::string("inkling2: dflash2 drafter: ") + cudaGetErrorString(cudaGetLastError())};
+    draft_stream_ = nullptr;
     const int lim = std::min(pending_, max_n);
     // the drafts end at the first id that is no token
     for (int i = 0; i < lim && ids_h_[i] >= 0 && ids_h_[i] < w_->n_vocab; ++i) {
@@ -515,6 +525,7 @@ bool Dflash2Hook::running_restored(int64_t pos, const uint8_t* head) {
     pending_ = 0;
     batch_owner_ = nullptr;
     batch_slot_ = -1;
+    draft_stream_ = nullptr;
     if (!head) {
         lo_ = hi_ = pos;
         return false;
@@ -545,8 +556,21 @@ bool Dflash2Hook::restore_cells(size_t kv_size, size_t at, int64_t positions, vo
     pending_ = 0;
     batch_owner_ = nullptr;
     batch_slot_ = -1;
+    draft_stream_ = nullptr;
     lo_ = hi_ = positions;   // empty until running_restored mounts the matching ring window
     return true;
+}
+
+bool Dflash2Hook::cells_plan(const Dflash2Hook& from, int64_t positions, core::CellCopyPlan& plan, int device) const {
+    if (&from == this || w_ != from.w_ || context_ != from.context_ || ring_ != from.ring_ ||
+        cache_.size() != from.cache_.size() || positions < 0 || positions > context_ ||
+        positions > from.backed_cells() || !usable() || !from.usable()) return false;
+    for (size_t l = 0; l < cache_.size(); ++l)
+        if (cache_[l].cap != from.cache_[l].cap) return false;
+    for (const Dflash2Hook* h : {this, &from})
+        if (h->pending_ > 0)
+            plan.add_stream(device, (cudaStream_t) (h->batch_owner_ ? h->batch_owner_->pending_stream() : h->draft_stream_));
+    return true;   // every positional cell is in the checkpoint's sliding-window rings
 }
 
 // ---- multi-session batched DFlash 2 commit & draft -------------------------------------------------------------------
@@ -602,7 +626,7 @@ bool Dflash2Batch::init(const Dflash2Weights* w, int max_sessions, int max_rows,
     amax4_ = f((size_t) CR);
     {
         size_t pf = 0, tk = 0;
-        ws_need(d, pf, tk);
+        ws_need(d, w->head_rows, pf, tk);
         pf *= (size_t) CG;
         tk *= (size_t) CG;
         ws_.partial = f(std::max<size_t>(pf, 1));
@@ -670,11 +694,11 @@ void Dflash2Batch::commit(Dflash2Hook* const* hooks, int n_seg, const bk::Window
             segs.v[i] = hooks[i]->cache_[(size_t) l].v;
         }
         wg::Call kv;
-        kv.fmt = wg::Format::Nvfp4;
+        kv.fmt = kBlockFmt;
         kv.K = kE;
         kv.n = 2;
-        kv.m[0] = mat(L.wk, kDf2KV, L.fp4_scale + 1, c_kb_, kDf2KV);
-        kv.m[1] = mat(L.wv, kDf2KV, L.fp4_scale + 2, c_vb_, kDf2KV);
+        kv.m[0] = mat(L.wk, kDf2KV, L.scale(1), c_kb_, kDf2KV);
+        kv.m[1] = mat(L.wv, kDf2KV, L.scale(2), c_vb_, kDf2KV);
         wg::gemm(kv, c_act_, rows, ws_, stream);
         dspark_kv_commit_batch(c_kb_, c_vb_, L.k_norm, d.rms_eps, d.rope_base, pos_d, rows, segs, cap, stream);
     }
@@ -698,6 +722,7 @@ model::Result Dflash2Batch::draft(Dflash2Hook* const* hooks, const int32_t* anch
         Dflash2Hook& hk = *hooks[i];
         hk.pending_ = 0;
         hk.batch_owner_ = nullptr;
+        hk.draft_stream_ = nullptr;
         hk.batch_slot_ = -1;
         const int ni = std::min(n[i], kDf2Drafts);
         const int64_t pi = pos[i];
@@ -734,7 +759,6 @@ model::Result Dflash2Batch::draft(Dflash2Hook* const* hooks, const int32_t* anch
         wg::norm_pack(x_, w.layer[0].attn_norm, d.rms_eps, kE, R, act_a_, xn_, st);
         for (int l = 0; l < d.n_layers; ++l) {
             const Dflash2Layer& L = w.layer[(size_t) l];
-            const float* sc = L.fp4_scale;
             wg::Call ca;
             ca.fmt = wg::Format::Q8;
             ca.K = kE;
@@ -742,11 +766,22 @@ model::Result Dflash2Batch::draft(Dflash2Hook* const* hooks, const int32_t* anch
             wg::gemm(ca, act_a_, R, ws_, st);
             dflash2_conv2_pack(xn_, dyn_, kDf2Dyn, L.base_a, blk, B, act_a_, z_, st);
 
-            // the window's products on the FP4 block-scaled tensor cores (W4A4: the drafts only)
-            bp::fp4_dense::quantize(z_, R, kE, kE, a4_, gs4_, st);
-            bp::fp4_dense::product(L.wq, sc + 0, kDf2Q, kE, a4_, gs4_, R, q_, kDf2Q, false, st);
-            bp::fp4_dense::product(L.wk, sc + 1, kDf2KV, kE, a4_, gs4_, R, kb_, kDf2KV, false, st);
-            bp::fp4_dense::product(L.wv, sc + 2, kDf2KV, kE, a4_, gs4_, R, vb_, kDf2KV, false, st);
+            // the window's products on the FP4 block-scaled tensor cores (W4A4: the drafts only); Q8 window products on AMD
+            if (kDf2Fp4) {
+                bp::fp4_dense::quantize(z_, R, kE, kE, a4_, gs4_, st);
+                bp::fp4_dense::product(L.wq, L.scale(0), kDf2Q, kE, a4_, gs4_, R, q_, kDf2Q, false, st);
+                bp::fp4_dense::product(L.wk, L.scale(1), kDf2KV, kE, a4_, gs4_, R, kb_, kDf2KV, false, st);
+                bp::fp4_dense::product(L.wv, L.scale(2), kDf2KV, kE, a4_, gs4_, R, vb_, kDf2KV, false, st);
+            } else {
+                wg::Call qkv;
+                qkv.fmt = wg::Format::Q8;
+                qkv.K = kE;
+                qkv.n = 3;
+                qkv.m[0] = mat(L.wq, kDf2Q, nullptr, q_, kDf2Q);
+                qkv.m[1] = mat(L.wk, kDf2KV, nullptr, kb_, kDf2KV);
+                qkv.m[2] = mat(L.wv, kDf2KV, nullptr, vb_, kDf2KV);
+                wg::gemm(qkv, act_a_, R, ws_, st);
+            }
 
             DsBatchKv kv;
             const int64_t cap = act[0]->cache_[(size_t) l].cap;
@@ -769,8 +804,17 @@ model::Result Dflash2Batch::draft(Dflash2Hook* const* hooks, const int32_t* anch
                 bk::gqa_window_attn_segs(qr_, kDf2Heads, kDf2KvHeads, kDf2HeadDim, gsegs, B, att_scr_, att_cells_, attn_, st, true);
             }
 
-            bp::fp4_dense::quantize(attn_, R, kDf2Q, kDf2Q, a4_, gs4_, st);
-            bp::fp4_dense::product(L.wo, sc + 3, kE, kDf2Q, a4_, gs4_, R, z_, kE, false, st);
+            if (kDf2Fp4) {
+                bp::fp4_dense::quantize(attn_, R, kDf2Q, kDf2Q, a4_, gs4_, st);
+                bp::fp4_dense::product(L.wo, L.scale(3), kE, kDf2Q, a4_, gs4_, R, z_, kE, false, st);
+            } else {
+                wg::pack(attn_, kDf2Q, kDf2Q, R, act_h_, st);   // act_h_ is free until the MLP
+                wg::Call o;
+                o.fmt = wg::Format::Q8;
+                o.K = kDf2Q;
+                o.m[0] = mat(L.wo, kE, nullptr, z_, kE);
+                wg::gemm(o, act_h_, R, ws_, st);
+            }
             dflash2_conv2_add_norm_pack(z_, dyn_, kDf2Dyn, L.base_a, blk, B, x_, L.post_norm, d.rms_eps, act_a_, xn_, st);
 
             wg::Call cf;
@@ -780,10 +824,28 @@ model::Result Dflash2Batch::draft(Dflash2Hook* const* hooks, const int32_t* anch
             wg::gemm(cf, act_a_, R, ws_, st);
             dflash2_conv2_pack(xn_, dyn_, kDf2Dyn, L.base_f, blk, B, act_a_, z_, st);
 
-            bp::fp4_dense::quantize(z_, R, kE, kE, a4_, gs4_, st);
-            bp::fp4_dense::swiglu(L.gate, L.up, sc + 4, sc + 5, d.n_ff, kE, a4_, gs4_, R, (uint16_t*) act_h_, d.n_ff, st, amax4_);
-            bp::fp4_dense::quantize_amax((const uint16_t*) act_h_, amax4_, R, d.n_ff, d.n_ff, a4_, gs4_, st);
-            bp::fp4_dense::product(L.down, sc + 6, kE, d.n_ff, a4_, gs4_, R, z_, kE, false, st);
+            if (kDf2Fp4) {
+                bp::fp4_dense::quantize(z_, R, kE, kE, a4_, gs4_, st);
+                bp::fp4_dense::swiglu(L.gate, L.up, L.scale(4), L.scale(5), d.n_ff, kE, a4_, gs4_, R, (uint16_t*) act_h_, d.n_ff,
+                                      st, amax4_);
+                bp::fp4_dense::quantize_amax((const uint16_t*) act_h_, amax4_, R, d.n_ff, d.n_ff, a4_, gs4_, st);
+                bp::fp4_dense::product(L.down, L.scale(6), kE, d.n_ff, a4_, gs4_, R, z_, kE, false, st);
+            } else {
+                wg::Call gu;
+                gu.fmt = wg::Format::Q8;
+                gu.K = kE;
+                gu.n = 2;
+                gu.epi = wg::Epilogue::SwiGLU;
+                gu.m[0] = mat(L.gate, d.n_ff, nullptr, nullptr, d.n_ff);
+                gu.m[1] = mat(L.up, d.n_ff, nullptr, nullptr, d.n_ff);
+                gu.act_out = (uint16_t*) act_h_;
+                wg::gemm(gu, act_a_, R, ws_, st);
+                wg::Call dn;
+                dn.fmt = wg::Format::Q8;
+                dn.K = d.n_ff;
+                dn.m[0] = mat(L.down, kE, nullptr, z_, kE);
+                wg::gemm(dn, act_h_, R, ws_, st);
+            }
             if (l + 1 < d.n_layers) {
                 dflash2_conv2_add_norm_pack(z_, dyn_, kDf2Dyn, L.base_f, blk, B, x_, w.layer[(size_t) l + 1].attn_norm,
                                             d.rms_eps, act_a_, xn_, st);
@@ -800,9 +862,17 @@ model::Result Dflash2Batch::draft(Dflash2Hook* const* hooks, const int32_t* anch
             dflash2_norm_draft_pack(x_ + (size_t) s0 * blk * kE, w.norm, d.rms_eps, blk, cn, n_max, act_a_, hq_, hd_, st);
             // the head's rows (the draft vocabulary's, else every token's) screened on the FP4 block-scaled tensor cores
             // (the rows as NVFP4 with a scale a row); the top candidates are rescored on the Q8 head by dflash2_top16
-            bp::fp4_dense::quantize(hd_, D_rows, kE, kE, head_act_, head_gs_, st);
-            bp::fp4_dense::product(w.head_fp4, w.head_fp4_scale, w.head_rows, kE, head_act_, head_gs_, D_rows, logits_,
-                                   w.head_rows, false, st);
+            if (kDf2Fp4) {
+                bp::fp4_dense::quantize(hd_, D_rows, kE, kE, head_act_, head_gs_, st);
+                bp::fp4_dense::product(w.head_fp4, w.head_fp4_scale, w.head_rows, kE, head_act_, head_gs_, D_rows, logits_,
+                                       w.head_rows, false, st);
+            } else {
+                wg::Call hc;
+                hc.fmt = wg::Format::Q8;
+                hc.K = kE;
+                hc.m[0] = mat(w.head_fp4, w.head_rows, nullptr, logits_, w.head_rows);
+                wg::gemm(hc, act_a_, D_rows, ws_, st);
+            }
 
             wg::Call sc_call;
             sc_call.fmt = wg::Format::Bf16;

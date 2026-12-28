@@ -7,6 +7,7 @@
 #pragma once
 
 #include "iq_kernels_down.cuh"
+#include "basalt/kernels/ptx_async.cuh"
 
 #include <cstdint>
 #include <type_traits>
@@ -15,17 +16,14 @@ namespace basalt::kernels {
 namespace {
 
 __device__ __forceinline__ void mxfp4_cp_async_ca_16(void* smem_ptr, const void* glob_ptr) {
-    const unsigned smem_addr = static_cast<unsigned>(__cvta_generic_to_shared(smem_ptr));
-    cp_async<16, false>(smem_addr, glob_ptr);   // ptx_compat.cuh: cp.async on NVIDIA, a plain copy on AMD
+    ptx::cp_async_ca_16(smem_ptr, glob_ptr);
 }
 
-__device__ __forceinline__ void mxfp4_cp_async_commit() {
-    cp_async_commit();
-}
+__device__ __forceinline__ void mxfp4_cp_async_commit() { ptx::cp_async_commit(); }
 
 template<int N>
 __device__ __forceinline__ void mxfp4_cp_async_wait() {
-    cp_async_wait<N>();
+    ptx::cp_async_wait<N>();
 }
 
 struct Mxfp4Q8Half {

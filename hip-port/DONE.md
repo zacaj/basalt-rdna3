@@ -4,6 +4,37 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [feat][kv][glimmer][mistral5] `--kv-resident host` on HIP (2026-12-28): `vmm::map_host` maps pinned host memory
+  into the card (`host_vmm_test`), and Glimmer's Q4_K path stages host layers as upstream's other packs do.  Glimmer is
+  bit-identical to the resident cache (17 prompts to 38k tokens, 64 drafted tokens each), about 1 GiB less VRAM at
+  180k, and much slower to decode at long context (141k: 77 -> 48 tok/s drafted, 26 -> 12 undrafted).  NemoChonk runs,
+  identity not shown yet (TODO.md).  Numbers: [plan-glimmer-kv-stream.md](plan-glimmer-kv-stream.md).
+- [x] [perf][prefill][qwen27] the dense engine's prompt products on the 16-bit GEMM for chunks of 2500 rows or more
+  (2026-12-26; `BASALT_DENSE_PROMPT16_ROWS`, 0: off).  `code-25k` prompt +11.6%.  Shorter chunks stay on MMQ: each
+  16-bit chunk converts all the weights.  See [plan-dense-gemm16.md](plan-dense-gemm16.md).
+- [x] [perf][prefill][fmt] FP16 converters for every weight format, and each timed against MMQ (2026-12-26).
+  `dequant_f16` now also reaches Q2_K, IQ1_S, MXFP4, NVFP4, MXFP8 and the trellis types through the decode kernels'
+  unpackers; `dequant_f16_parity` checks all 28 formats (ggml reference except Q4_0 and trellis) and is in ctest.
+  W 12288 x K 3072, random weights, `gemm16_blocks` with 8 MiB slices against MMQ (MMQ's time includes its activation
+  quantize; the 16-bit side does not include f32 -> f16).  MMQ ms / 16-bit ms:
+
+  | rows | Q2_K | Q6_K, NVFP4, IQ2_S, IQ2_XS | Q3_K..Q5_K, Q5_0, Q5_1, IQ1, IQ3 | Q8_0, IQ4_NL, IQ4_XS, Q2_0, MXFP4, IQ2_XXS |
+  |---|---|---|---|---|
+  | 2048 | 2.54 | 1.39-1.57 | 1.22-1.45 | 1.07-1.23 |
+  | 4096 | 2.56 | 1.77-1.88 | 1.41-1.64 | 1.26-1.59 |
+  | 16384 | 2.42 | 1.65-1.88 | 1.49-1.70 | 1.42-1.50 |
+
+  At 64 rows the 16-bit path is slower (0.44-0.52x).  Its time hardly depends on the format: converting is 0.1-0.26 ms
+  of 2.3-2.8 ms at 2048 rows.  Error against FP32: 2-3e-4 rel RMS, MMQ 5.3-6.0e-3.  Not timed (no MMQ form): Q4_0,
+  MXFP8, trellis.  Bench and log: `~/tmp/llama-ab/basalt-quant16/`.
+- [x] [perf][prefill][mistral5] NemoChonk dense prompt products on the 16-bit GEMM (2026-12-26): K-quant weights are
+  dequantized to FP16 in 8 MiB slices and run on `gemm16` (moved out of qwen4exp to `src/prefill/gemm16.cu`, with
+  `gemm16_parity`).  code-25k prompt read 1918 -> 2098 tok/s (+9.4%), expert placement unchanged.
+  `BASALT_M5_DENSE_MMQ=1` goes back.  Details: [plan-nemo-gemm16.md](plan-nemo-gemm16.md).
+- [x] [ci] lint and tests in `hip.yml` (2026-12-26): upstream's checks minus the file length limit. Debug traces and
+  the fork/exec test are in the two `.allow` files. Run in an Ubuntu 24.04 container without a GPU: Python 3983 passed,
+  CPU C++ 223 of 225 (the two excluded are in `KNOWN_FAILING_TESTS.md`). `inkling2/kernels/tp2_comm.cu` is in no build
+  target and does not compile under HIP.
 - [x] [correctness][batch][qwen4] two concurrent requests gave different greedy replies from the same requests alone
   (2026-12-25): a kernel path difference, not a leak between slots; fixed.  Drafting on and off both showed it (served,
   spec 0: 0 of 3 rounds matched).  On AMD a solo window runs the unfused GDN chain (no thread-block clusters), while a
@@ -70,7 +101,8 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [ci] HIP build and release workflow (2026-12-24): `.github/workflows/hip.yml`, plan in `plan-release-ci.md`.
   AMD's ROCm 10.2 apt repo has no rocWMMA, rocPRIM or hipCUB package; `tools/hip_rocm_apt.sh` takes the headers from
   `rocm-libraries` tag therock-10.2. Checked in containers: clean build (471 s on 4 cores), the archive on a runtime-only
-  Ubuntu 24.04, Qwen3.8-27B served on the 7900 XT at 33.1 t/s. Not yet run on GitHub.
+  Ubuntu 24.04, Qwen3.8-27B served on the 7900 XT at 33.1 t/s. First release `v0.11.0-hip.1` (2026-12-25) tested the
+  same way from its public download: 33.4 t/s.
 - [x] [perf][mtp][qwen4] the MTP draft head was an exact pass over the whole vocabulary (2026-12-24).  Not a kernel
   problem: none of the local qwen4 packs carries `mtp/draft_vocab` (the GGUF and `--sections-from` routes do not add it;
   only `--checkpoint` conversion does), so the shipped `data/draft-vocab/qwen4-mtp.txt` (24,000 ids) was never used.  An
@@ -878,4 +910,38 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [note][correctness] Full `ctest -j1` 2026-12-25 (default MODELS): 429 ran, 22 failed: those three (fixed above), 12
   museglimmer / pdl_order and `qsa_scores_parity` (known), 6 inkling2 GPU parity tests (the inkling2 entry in
   KNOWN_FAILING_TESTS.md).  A `./build.sh` into an empty build folder succeeds.
+
+## Drafters and Glimmer (2026-12-25)
+
+- [x] [feat][inkling2] DSpark drafter from the checkpoint's `mtp.safetensors` (BF16) instead of the Q8_0 GGUF: **not
+  better**, the pack is unchanged.  A/B/B/A on copies of the pack, tok/s (drafts accepted), old | BF16: code 114.0 (.689)
+  | 108.7 (.653); code-25k 82.9 (.678) | 78.3 (.648); prose 85.3 (.498) | 85.3 (.494).  Logs:
+  `~/tmp/llama-ab/drafters-1225/`.
+- [x] [feat][inkling2] incoai's DFlash2 drafter runs on HIP.  Its FP4 path (`fp4_dense`, block and head planes) is off
+  on AMD: all blocks and the head screen use the Q8 window GEMM.  `dspark_graft.py --dflash2 DIR --config F --replace`
+  puts it in a pack.  tok/s (accepted), DFlash2 against the current DSpark: code 116.4 (.733) / 114.0, prose 87.9 (.565)
+  / 85.3, code-25k 84.6 (.692) / 82.9.  `inkling2_dflash2_parity` passes, the FP4 head test skipped on HIP.  Served
+  greedy tokens and logprobs are identical drafted, with `spec 0`, and drafted again (four prompts; drafting 97-141
+  tok/s against 72-77).
+- [x] [feat][glimmer] a smaller Glimmer quant: the GGUF route takes IQ3_XXS / IQ3_S / IQ2 / Q5_K (and others with an
+  mmvq and an MMQ kernel) in the projections; embeddings and head stay Q4_K.  unsloth UD-IQ3_XXS: 13.0 GiB on the card
+  against 15.4 for Q4_K.  Teacher-forced against llama.cpp on the same GGUF: top-1 154 of 156, mean KLD 7e-4 / 1.5e-4
+  (Q4_K: 155 of 156, 5e-4 / 6e-5); raw greedy code reply identical for 714 characters.  Served tok/s, medians of 6,
+  Q4_K | IQ3_XXS: code 79 | 50, prose 57 | 38, code-25k 68 | 44; without drafting 32 | 35; 25k prompt 590 | 573.
+  Q4_K is unchanged: same greedy tokens and logprobs as a4e264be1 with drafting on and off, same speed
+  (A/B/.../B/A).  unsloth's GGUF declares 4-D shapes: the converter drops the trailing 1s.
+- [x] [feat][glimmer] vision on the GGUF route.  `tools/convert/museglimmer_vision_graft.py` adds the INT4 mmproj GGUF's
+  tower to a pack (MXFP8 attention and FFN down, BF16 FFN up); `--vision dynamic`.  Served on the 7900 XT: a test image
+  (three shapes and a text) gets the same prompt token counts (908, 903) and the same answers as llama.cpp with that
+  mmproj; 736 image tokens encode in 6.3 s the first time.  `museglimmer_vision_pack` (with
+  `BASALT_MUSEGLIMMER_PACK` set to the grafted pack) and `museglimmer_vision_kernels` pass.
+- [x] [perf][dsv4] DeepSeek's `code` speed (38 tok/s against 43-44 on 2026-12-22): **not a code regression**.  Same-day
+  new / old (40177097a) / old / new, same pack and config, medians: code 38.1 | 37.5, prose 34.3 | 34.3, code-25k
+  37.5 | 35.3, accepted .75 both.  The 12-22 build no longer reaches 43 either; what changed on the machine is not known.
+  Logs: `~/tmp/llama-ab/ds41-rerun-1225/`.
+- [x] [perf][inkling2] DFlash2 against DSpark with two requests (`max-running 2`, `bench.py -j 2 -n 3`, arms A B C C B A,
+  total tok/s, DFlash2 | DSpark | off): code 136 | 131 | 115, prose 94 | 88 | 118, code-25k 96 | 92 | 88.  Replies are
+  identical across the three.  DFlash2 is now in the S980 pack (`dspark_graft.py --replace`; `--roll-back` with
+  `--undo-dir ~/models/undo-df2-inkling` restores the DSpark pack bit for bit).  Through `basalt-inkling2-mini` after the
+  graft: greedy tokens and logprobs equal undrafted; code 114, prose 89, code-25k 89.
 

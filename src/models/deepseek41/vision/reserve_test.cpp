@@ -254,6 +254,12 @@ int skip(const std::string& why, const std::string& rest) {
 
 int main() {
     if (cudaFree(nullptr) != cudaSuccess) { std::printf("no CUDA device\n"); return 77; }
+#if defined(__HIP_PLATFORM_AMD__)   // filling the card with an X server on it hangs that server's queues and resets the GPU
+    if (std::getenv("BASALT_TEST_FILL_CARD") == nullptr) {
+        std::printf("SKIPPED: this test fills the card (BASALT_TEST_FILL_CARD=1 runs it)\n");
+        return 77;
+    }
+#endif
     const char* path = "ds41_vision_reserve_test.gguf";
     write_projector(path);
     std::string err;

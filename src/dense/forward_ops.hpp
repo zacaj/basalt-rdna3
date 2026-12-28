@@ -60,13 +60,7 @@ static inline int mmq_tile(const Model& m, int T) { return T <= kNarrow ? kNarro
 // A window (T <= Model::rows) runs a GGUF-quant matrix as matrix-vector products, kNarrow columns a call: every column's
 // bits are those of a one-column call, so a row does not depend on its window.  MMQ sums in another order, and a row that
 // took it in a wide window differed in the low bits from the same row decoded alone.  BASALT_DENSE_MMVQ=0: MMQ.
-static inline bool mmvq_type(int type) {
-    switch (type) {
-        case 2: case 6: case 7: case 8: case 10: case 11: case 12: case 13: case 14:   // Q4_0 .. Q6_K
-        case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23: case 29: case 42: return true;
-    }
-    return false;
-}
+static inline bool mmvq_type(int type) { return prefill::DenseGemm::block_type(type); }
 static inline bool on_mmvq(const Model& m, int type, int64_t cols, int T) {
     static const bool on = [] { const char* e = std::getenv("BASALT_DENSE_MMVQ"); return !(e && e[0] == '0'); }();
     return on && T <= m.rows && cols % 256 == 0 && mmvq_type(type);
@@ -227,8 +221,8 @@ static inline void prod_swiglu(Model& m, const Linear& gate, const Linear& up, c
     if (h16) wg::pack(out, gate.rows, gate.rows, T, h16, s);
 }
 
-// y [T][rows] = W . x from chunk_act's activations: on MMQ, or for F8 and NVFP4 planes on the FP8 / FP4 tensor cores with
-// the tensor scale applied
+// y [T][rows] = W . x from chunk_act's activations: a GGUF quant on MMQ or the 16-bit GEMM (DenseGemm::converts), F8 and
+// NVFP4 planes on the FP8 / FP4 tensor cores with the tensor scale applied
 static inline void gemm(Model& m, const Linear& l, float* y, int T, cudaStream_t s) {
     const void* xq = m.cs.xq;
     if (l.type == kTypeF8) {
@@ -239,30 +233,19 @@ static inline void gemm(Model& m, const Linear& l, float* y, int T, cudaStream_t
         prefill::fp4_dense::product(l.w, l.scale, l.rows, l.cols, m.cs.a4, m.cs.gs, T, y, l.rows, false, s);
         return;
     }
-    prefill::mmq::Product p;
-    p.w = l.w;
-    p.type = l.type;
-    p.w_rows = l.rows;
-    p.w_cols = l.cols;
-    p.expert_bytes = prefill::mmq::matrix_bytes(l.type, l.rows, l.cols);
-    p.n = 1;
-    p.xq = xq;
-    p.bounds = m.cs.bounds;
-    p.ids = m.cs.iota;
-    p.total_rows = T;
-    p.max_rows = T;
-    p.dst = y;
-    p.ld_dst = l.rows;
-    m.mmq_chunk->run(p, s);
+    const bool converted = m.blocks.converts(l.type, l.cols, T);
+    if (!m.blocks.block_product(l.type, l.w, xq, y, T, l.rows, l.cols, s))
+        throw std::runtime_error("dense prompt: a product did not run on the 16-bit GEMM");
+    if (converted && l.scale) throw std::logic_error("dense prompt: a scaled matrix on the 16-bit GEMM");
 }
 
-// a prompt chunk's FP32 rows x readied for products of `type`: E4M3 (a scale per row) or MMQ's blocks in cs.xq; for NVFP4
+// a prompt chunk's FP32 rows x readied for products of `type`: E4M3 (a scale per row), FP16 or MMQ's blocks in cs.xq; for NVFP4
 // planes W4A4, E2M1 with a UE4M3 scale per 16 values against a per-row FP32 scale, in cs.a4 and cs.gs
 static inline void chunk_act(Model& m, const float* x, int type, int64_t cols, int T, cudaStream_t s) {
     ChunkScratch& b = m.cs;
     if (type == kTypeF8) prefill::fp8::quantize(x, T, cols, cols, b.xq, s);
     else if (type == kTypeNvfp4Planes) prefill::fp4_dense::quantize(x, T, cols, cols, b.a4, b.gs, s);
-    else prefill::mmq::quantize(x, nullptr, b.xq, type, cols, cols, T, s);
+    else m.blocks.block_input(x, type, cols, T, b.xq, s);
 }
 
 // rope positions [T][3] of cells pos.. for text rows

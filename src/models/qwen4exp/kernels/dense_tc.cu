@@ -14,7 +14,6 @@
 #include "basalt/kernels/ptx_compat.cuh"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/kernels/lora.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/kernels/pdl.hpp"
 
@@ -253,7 +252,6 @@ bool dense_tc_supported(int t, int n_in) noexcept {
 
 bool dense_tc_supported(int t, int n_in, int n_out, const void* w) noexcept {
     if (w == nullptr || n_out < 1 || ((uintptr_t) w & 3) != 0) return false;
-    if (lora_of(w) != nullptr) return false;   // a LoRA adapter's side path is native_mmvq's
     return dense_tc_supported(t, n_in);
 }
 

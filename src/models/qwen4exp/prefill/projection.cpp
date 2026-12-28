@@ -3,7 +3,6 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
-#include "basalt/kernels/lora.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/log.hpp"
 #include <string>
@@ -60,10 +59,8 @@ bool dense_proj(Gemm& gm, bool native, const core::LayerView& v, const uint16_t*
         err = "prefill: " + v.name(outs.begin()->suffix) + ": a native product needs its FP16 rows";
         return false;
     }
-    // (not with a LoRA adapter on one of them: Gemm::native and native_bf16 add its side path, q8_multi does not)
     bool all_q8 = true;
-    for (const DenseOut& p : outs)
-        all_q8 = all_q8 && p.w->native_type == 8 && basalt::kernels::lora_of(p.w->native_data) == nullptr;
+    for (const DenseOut& p : outs) all_q8 = all_q8 && p.w->native_type == 8;
     if (all_q8) {   // X rounded once for every output
         Gemm::Q8Out q[5];
         int nq = 0;
@@ -78,8 +75,7 @@ bool dense_proj(Gemm& gm, bool native, const core::LayerView& v, const uint16_t*
         if (epi == prefill::i8::Epilogue::StoreBF16)
             gm.native_bf16(X, p.w->native_type, p.w->native_data, static_cast<uint16_t*>(p.Y), T, p.w->ne1, p.w->ne0, p.ldy);
         else
-            gm.native(X, p.w->native_type, p.w->native_data, static_cast<float*>(p.Y), T, p.w->ne1, p.w->ne0, p.ldy,
-                      epi == prefill::i8::Epilogue::Add && basalt::kernels::lora_of(p.w->native_data) != nullptr ? 1.0f : 0.0f);
+            gm.native(X, p.w->native_type, p.w->native_data, static_cast<float*>(p.Y), T, p.w->ne1, p.w->ne0, p.ldy);
     }
     return true;
 }

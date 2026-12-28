@@ -1,10 +1,15 @@
 // Device waits with a host writer of mapped flags and payloads.
 #include "basalt/kernels/doorbell.cuh"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/platform/clock.hpp"
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include <atomic>
+#else
+#include <cuda/atomic>
+#endif
 #include <cuda_runtime.h>
 
-#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>

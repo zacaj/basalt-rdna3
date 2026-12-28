@@ -16,6 +16,6 @@ inline uint64_t q8_bytes(uint64_t rows, uint64_t n_in) { return rows * (n_in / 3
 
 inline int64_t ring_cells(const Dflash2Geometry& d) { return (int64_t) d.window + kRingExtra; }
 
-void ws_need(const Dflash2Geometry& d, size_t& partial, size_t& tickets);
+void ws_need(const Dflash2Geometry& d, int64_t head_rows, size_t& partial, size_t& tickets);
 
 }  // namespace basalt::models::inkling2

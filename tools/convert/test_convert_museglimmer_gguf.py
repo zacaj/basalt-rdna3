@@ -49,7 +49,7 @@ def _write_gguf(path: pathlib.Path, *, k_norm: float = 1.0, q_norms: tuple[float
     gw.add("tokenizer.chat_template", "{{ messages }}")
 
     def q4(name: str, n_in: int, n_out: int, type_name: str = "Q4_K") -> None:
-        block = {"Q4_K": 144, "Q5_K": 176}[type_name]
+        block = {"Q4_K": 144, "Q5_K": 176, "Q8_0": 272}[type_name]
         data = rng.randint(0, 256, size=(n_in // 256 * n_out, block)).astype(np.uint8).tobytes()
         gw.add_raw(name, [n_in, n_out], type_name, data)
 
@@ -101,10 +101,18 @@ class MuseGlimmerGgufTest(unittest.TestCase):
             self.assertFalse([k for k in kv if k.startswith("muse-glimmer.")])
 
     @needs_regex
+    def test_other_projection_types_convert(self):
+        with tempfile.TemporaryDirectory() as d:
+            r, out = self._convert(pathlib.Path(d), gate_type="Q5_K")
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            meta = json.loads(ModelFile(str(out)).read("meta"))
+            self.assertEqual(meta["tensors"]["blk.0.ffn_gate.weight"]["type"], "Q5_K")
+
+    @needs_regex
     def test_refusals(self):
         cases = (({"k_norm": 2.0}, "not all ones"),
                  ({"q_norms": (Q_SCALE, 0.5)}, "not one constant"),
-                 ({"gate_type": "Q5_K"}, "ffn_gate.weight is Q5_K, not Q4_K"),
+                 ({"gate_type": "Q8_0"}, "ffn_gate.weight is Q8_0, not one of"),
                  ({"key_length": 64}, "heads of 128"))
         for kw, message in cases:
             with self.subTest(**kw), tempfile.TemporaryDirectory() as d:

@@ -35,7 +35,9 @@ class EngineRun(DraftsPairing):
         self.lines: queue.Queue = queue.Queue()
         self.prompt_q: queue.Queue = queue.Queue()      # the engine's answers to held prompts
         self.trace_q: queue.Queue = queue.Queue()       # the flight recorder's TRACE answers, never a reply line
+        self.cache_pending = False                     # a timed-out clear still owes one reply on this run
         self.cache_q: queue.Queue = queue.Queue()       # the CACHE CLEAR answers, never a reply line
+        self.on_left = None                             # called with the engine's answers to LEFT
         self.slot_ends = 0                              # BDONE lines so far: a request that got BWAIT waits for the next
         self.batch_progress = 0.0                       # batch replies can advance while a slot or admission waits
 
@@ -126,6 +128,11 @@ class EngineRun(DraftsPairing):
                 if line.startswith("CACHE "):               # the answer to CACHE CLEAR; never a reply line
                     cache_q.put(line)
                     continue
+                if line.startswith("ERR engine_exit: "):
+                    # The child is exiting, but its teardown can outlast an immediate retry.
+                    # Publish EOF to every queue only after this run is marked ended.
+                    self.silent_note = line.removeprefix("ERR engine_exit: ").strip() or "the engine is exiting"
+                    break
                 if line.startswith(FATAL_PREFIXES):         # before batch routing
                     self.silent_note = "unrecoverable verification failure: " + line[4:].strip()
                     self.ended = True
@@ -140,7 +147,11 @@ class EngineRun(DraftsPairing):
                 if line.startswith("BDRAFTS "):             # a batch slot's draft figures, printed just before its BDONE
                     self._note_bdrafts_line(line)
                     continue
-                if line.startswith("PROMPT "):              # the answer to a held prompt, for whoever sent it
+                if line.startswith("LEFT "):                # what the engine holds of a waiting prompt
+                    if self.on_left is not None:
+                        self.on_left(line)
+                    continue
+                if line.startswith(("PROMPT ", "PHEAD ")):  # input-thread answers, for whoever sent them
                     prompt_q.put(line)
                     continue
                 if line.startswith("WAIT "):                # bounded heartbeat: the scheduler waits for room, not hung
@@ -175,3 +186,5 @@ class EngineRun(DraftsPairing):
             cache_q.put(None)
             for q in slot_q:
                 q.put(None)
+            with slot_cv:
+                slot_cv.notify_all()

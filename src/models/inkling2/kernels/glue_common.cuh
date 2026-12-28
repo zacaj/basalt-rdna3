@@ -589,7 +589,7 @@ __device__ __forceinline__ void router_ep_finish_last_cta(const RouterFuseArgs& 
                 for (int wi = 0; wi < 4; ++wi) {
                     uint32_t bm = bms[wi];
                     while (bm) {
-                        const int bit = __builtin_ctz(bm);
+                        const int bit = __ffs(bm) - 1;
                         bm &= bm - 1;
                         if (load0 * 100 <= load1 * bias_pct) {
                             load0 += cost;
@@ -644,7 +644,7 @@ __device__ __forceinline__ void router_ep_finish_last_cta(const RouterFuseArgs& 
             int p = p0;
             auto emit_word = [&](uint32_t m, int base) {
                 while (m) {
-                    const int idx = base + __builtin_ctz(m);
+                    const int idx = base + __ffs(m) - 1;
                     m &= m - 1;
                     rf.dst[p] = idx;
                     rf.tok[p] = (k == 8) ? (idx >> 3) : (idx / k);

@@ -4,11 +4,41 @@ State of the C++ test targets on the HIP build (`./build.sh`, gfx1100 / 7900 XT)
 (2026-12-18).  The whole tree builds (`./build.sh` exits 0).  GPU tests need the card: run them under the lock,
 e.g. `llm sh 15 -- ctest -R <name> --timeout 300` from `build-hip/`.
 
+## After the 2026-12-27 upstream merge (f38916900)
+
+New failures that no model in use reaches, noted for later:
+
+| test | why |
+|---|---|
+| `exl3_gpu_parity`, `exl3_band_pair_parity`, `exl3_rows_parity`, `dec_moe_parity_a3b_exl3` | new upstream EXL3 `v8_dev` cases; no EXL3 pack in use |
+| `prefill_moe_combine_peer_test` | two-card path |
+| `vision_layer_stream_test` | new upstream vision path, not looked into |
+| `q8_wide_window_test` | `q8mma` sliced pairs (the engine refuses `q8mma` on HIP) and `wgemm::q8_planes` (`invalid argument`; only hy4flash and dense call it) |
+| `ds41_prefill_index_parity` | new upstream position-independence check; HIP runs the same index kernel as before the merge |
+| `museglimmer_skip_resume` | prints `skip: no pack` and is counted as failed |
+| `museglimmer_attn_parity`, `museglimmer_attn_decode_parity` | upstream's merged `attn_mma_kernel` gives a row 1-3 other bits alone than in a 4-row group (SWA cases, `the same bits alone`); within 0.4% of FP64. `glimmer-q4k`, which decodes on the flash kernel, matches the old build bit for bit |
+
+`elastic_array_test` skips upstream's two full-card blocks on HIP (`BASALT_TEST_FILL_CARD=1` runs them): on 2026-12-28 both runs of
+it with squint's X server on the card hung that server's queues.
+
+`ds41_vision_reserve_test` fills the card too (down to 8 MiB free) and is skipped on HIP the same way: on 2026-12-28 two
+full GPU resets happened while it ran.
+
+Left out or skipped on HIP by the merge (unported or not the same bits there): `gdn_fold_parity` (the fold is off, `fold_rule` returns false),
+`gdn_rec_window_parity`, `tp_decode_parity` / `tp_decode_graph` (two cards), the screened panel selection in `mistral5_sdsa_parity`, the
+`q8mma` block of `cuda_launch_test`.
+
 ## Full suite, 2026-12-25 (default `MODELS`)
 
 429 run.  Known failures: 11 `museglimmer_*` (table below), `pdl_order_museglimmer`, `qsa_scores_parity`, and 6
 `inkling2_*` GPU tests (inkling2 section at the end).  `dec_moe_parity_kq` hit the 300 s timeout once in the full run and
 passed alone in 10 s.
+
+After the drafter and Glimmer work the same day (427 run, the two `museglimmer_vision_*` GPU tests left out): 18
+failed, all on that list but `convert_tests` (it expected `Q5_K` to be refused; fixed, passes).  The two left out
+pass when run alone against a pack with a vision tower.
+`inkling2_dflash2_parity` passes now (FP4 head test skipped on HIP).  The pytest suites did not run: `.venv` has no
+`pytest` (`uv sync --group test`).
 
 ## After the 2026-12-23 upstream integration (501 upstream commits replayed under the fork)
 

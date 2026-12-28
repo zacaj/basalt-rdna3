@@ -63,17 +63,25 @@ class StartFailureLog(unittest.TestCase):
             self.assertEqual(str(cm.exception), "cannot open the pack packs/x")
             self.assertEqual(cm.exception.log, str(log))
 
-    def test_a_silent_exit_still_says_something(self):
+    def test_a_silent_exit_reports_its_code_instead_of_an_earlier_error(self):
         with tempfile.TemporaryDirectory() as d:
             script, log = Path(d) / "fake_engine.py", Path(d) / "engine.log"
             script.write_text("import sys\nsys.exit(3)\n", encoding="utf-8")
+            log.write_text("basalt load: error: an earlier start\n", encoding="utf-8")
             real = subprocess.Popen
             with mock.patch.object(subprocess, "Popen",
                                    lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)), \
                     mock.patch("serve.engine.process.narrate_start", lambda *a, **k: None):
                 with self.assertRaises(EngineStartError) as cm:
                     ProcessEngine("basalt", [], log=str(log))
-            self.assertIn("exited before it was ready", str(cm.exception))
+            self.assertEqual(str(cm.exception), "the engine exited (code 3) before it was ready")
+
+    def test_a_silent_start_reports_the_crash_status_from_wait(self):
+        proc = mock.Mock(stdin=io.StringIO(), stdout=io.StringIO(), stderr=io.StringIO())
+        proc.wait.return_value = 0xC0000135
+        with mock.patch("serve.engine.lifeline.popen", return_value=proc), self.assertRaises(EngineStartError) as cm:
+            ProcessEngine("basalt", [])
+        self.assertEqual(str(cm.exception), "the engine crashed (0xC0000135 STATUS_DLL_NOT_FOUND) before it was ready")
 
     def test_a_failed_reload_says_so_and_raises_engine_died(self):
         eng = mock.Mock(unloaded=True)
@@ -651,7 +659,7 @@ class CancelledRead(unittest.TestCase):
     """A request cancelled mid-read is recorded with the tokens the engine read, not the whole prompt."""
 
     def test_parse_done_read_field(self):
-        e = SimpleNamespace()
+        e = SimpleNamespace(_take_drafts=lambda _done: None)
         ProcessEngine._parse_done(e, "DONE 0 98179 17565.0 0.0 cancel 0 0 0 0 0 0 0 0.0 12288")
         self.assertEqual((e.last["prompt_tokens"], e.last["prompt_read"], e.last["finish"]), (98179, 12288, "cancel"))
         ProcessEngine._parse_done(e, "DONE 0 98179 17565.0 0.0 cancel 0 0 0 0 0 0 0 0.0")

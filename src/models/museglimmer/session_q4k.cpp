@@ -1,10 +1,14 @@
-// src/models/museglimmer/session_q4k.cpp - a Q4_K pack's forward (tools/convert/arch/museglimmer.py): the layers' products run
-// on the native Q4_K MMVQ kernels against q8_1 activation rows, the norms, the attention and the head's softcap on the kernels the
-// NVFP4 forward shares. Unfused: each product reads its own q8_1 rows. Text only, no drafter, one card.
+// src/models/museglimmer/session_q4k.cpp - a GGUF pack's forward (tools/convert/arch/museglimmer.py): the layers' products run
+// on the matrix-vector kernels of each matrix's GGUF type against q8_1 activation rows (prompt windows: the MMQ GEMM), the
+// norms, the attention and the head's softcap on the kernels the NVFP4 forward shares. Unfused: each product reads its own
+// rows. One card.
 #include "models/museglimmer/session_internal.hpp"
 
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 
+
+#include <algorithm>
 
 namespace basalt::models::museglimmer {
 
@@ -13,12 +17,23 @@ constexpr int kQ4K = 12;   // GGML_TYPE_Q4_K
 
 void quantize(const float* x, void* q8, int n_in, int rows, cudaStream_t st) { bk::native_quantize_q8_1(x, q8, n_in, rows, st); }
 
+constexpr int kIQ4XS = 23;   // runs on iq_mmvq, as the dense engine runs it
+// y [rows][m.rows] = m . the q8_1 rows.  Q4_K takes the whole window in one call; the other types 8 columns a call, which
+// every one of their kernels covers.
 void q4_product(const Q4Mat& m, const void* q8, float* y, int rows, cudaStream_t st) {
-    bk::native_mmvq(kQ4K, m.w, q8, y, (int) m.K, (int) m.rows, rows, st);
+    if (m.type == kQ4K) return bk::native_mmvq(kQ4K, m.w, q8, y, (int) m.K, (int) m.rows, rows, st);
+    constexpr int kColumns = 8;
+    for (int r = 0; r < rows; r += kColumns) {
+        const int n = std::min(kColumns, rows - r);
+        const void* x8 = static_cast<const char*>(q8) + (size_t) r * (size_t) (m.K / 32) * 36;
+        float* const out = y + (size_t) r * m.rows;
+        if (bk::native_mmvq_supported(m.type) && m.type != kIQ4XS) bk::native_mmvq(m.type, m.w, x8, out, (int) m.K, (int) m.rows, n, st);
+        else bk::iq_mmvq(m.type, m.w, x8, out, (int) m.K, (int) m.rows, n, st);
+    }
 }
 }  // namespace
 
-void Session::body_q4k(int rows, int head, float* logits, bool tree) {
+void Session::body_q4k(int rows, int head, float* logits, bool tree, int64_t dma_prefix) {
     Shared& x = *x_;
     const int E = g_.n_embd, qd = g_.n_head * g_.hd, kd = g_.n_kv * g_.hd;
     const int32_t* tok = x.io;
@@ -28,26 +43,37 @@ void Session::body_q4k(int rows, int head, float* logits, bool tree) {
     // a prompt window's products go to the MMQ GEMM (mmq_), whose activations have their own q8_1 layout
     namespace mmq = prefill::mmq;
     const bool is_gemm = mmq_ && rows > kRows;
+    // q8_1 rows serve every type's matrix-vector kernel; MMQ's activations are made for a type, when a product needs it
+    const float* act_in = nullptr;
+    int act_n = 0, act_type = -1;
     const auto quant = [&](const float* in, int n_in) {
-        if (is_gemm) mmq::quantize(in, nullptr, mmq_q_, kQ4K, n_in, n_in, rows, st);
-        else quantize(in, x.q8, n_in, rows, st);
+        act_in = in, act_n = n_in, act_type = -1;
+        if (!is_gemm) quantize(in, x.q8, n_in, rows, st);
     };
     const auto product = [&](const Q4Mat& m, float* y) {
         if (!is_gemm) return q4_product(m, x.q8, y, rows, st);
+        if (m.type != act_type) mmq::quantize(act_in, nullptr, mmq_q_, act_type = m.type, act_n, act_n, rows, st);
         mmq::Product p;
-        p.w = m.w, p.type = kQ4K, p.w_rows = m.rows, p.w_cols = m.K, p.expert_bytes = mmq::matrix_bytes(kQ4K, m.rows, m.K);
+        p.w = m.w, p.type = m.type, p.w_rows = m.rows, p.w_cols = m.K, p.expert_bytes = mmq::matrix_bytes(m.type, m.rows, m.K);
         p.n = 1, p.xq = mmq_q_, p.bounds = mmq_bounds_ + 2 * rows, p.ids = mmq_ids_, p.total_rows = rows, p.max_rows = rows;
         p.dst = y, p.ld_dst = m.rows;
         mmq_->run(p, st);
     };
-    const Q4Mat& em = m_.embedding_q4();
-    embed_rows_q4k(em.w, em.rows, tok, rows, E, g_.rms_eps, x.x, st);
+    if (x.img_rows) {   // [vision] a picture's rows, read in place of the embeddings after their norm
+        cudaMemcpyAsync(x.x, x.img_rows, (size_t) rows * E * 4, cudaMemcpyHostToDevice, st);
+        cudaStreamSynchronize(st);   // `img_rows` may be pageable and go away after the call
+    } else {
+        const Q4Mat& em = m_.embedding_q4();
+        embed_rows_q4k(em.w, em.rows, tok, rows, E, g_.rms_eps, x.x, st);
+    }
     rms_norm_rows(x.x, m_.layer(0).attn_norm, g_.rms_eps, rows, E, x.xn, st);   // layer 0's attention input
     // the projections' outputs side by side in x.qg: q, the output gate, k, v ([rows][width] each)
     float* const yq = x.qg;
     float* const yg = yq + (size_t) x.R * qd;
     float* const yk = yg + (size_t) x.R * qd;
     float* const yv = yk + (size_t) x.R * kd;
+    HostKvStage host{x, pos, tree ? x.tree : nullptr, rows, g_.n_layers, dma_prefix, st};
+    host_stage_begin(host, 0);
     for (int l = 0; l < g_.n_layers; ++l) {
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
@@ -66,6 +92,7 @@ void Session::body_q4k(int rows, int head, float* logits, bool tree) {
         p.kv = kv_segs(l);
         p.tree = tree ? x.tree : nullptr;
         attn_prep(p, rows, st);
+        host_stage_layer(host, l, p);
         Attn a;
         a.q = x.qp, a.pos = pos, a.gate = yg, a.ld_gate = qd, a.sh = s, a.kv_type = m_.layer_kv_type(l);
         a.kv = p.kv;
@@ -81,6 +108,7 @@ void Session::body_q4k(int rows, int head, float* logits, bool tree) {
         if (is_prompt || a.flash) a.chunk_min = 128;
         if (is_prompt) a.lo_q = false;
         attn_rows(a, qd, rows, st);
+        host_stage_end(host);
         widen_bf16(static_cast<const uint16_t*>(x.act), x.mlp, (int64_t) rows * qd, st);
         quant(x.mlp, qd);
         product(w.q4_o, x.tmp);
@@ -89,7 +117,7 @@ void Session::body_q4k(int rows, int head, float* logits, bool tree) {
         quant(x.xn, E);
         product(w.q4_gate, x.q4_g);
         product(w.q4_up, x.q4_u);
-        if (is_gemm) mmq::swiglu_clamped_quantize(x.q4_g, x.q4_u, mmq_q_, kQ4K, rows, g_.n_ff, 0.f, st, nullptr, true);
+        if (is_gemm) mmq::swiglu_clamped_quantize(x.q4_g, x.q4_u, mmq_q_, act_type = w.q4_down.type, rows, g_.n_ff, 0.f, st, nullptr, true);
         else bk::native_swiglu_quantize_q8_1(x.q4_g, x.q4_u, x.q8, g_.n_ff, rows, st);
         product(w.q4_down, x.mlp);
         FfnEnd fe;

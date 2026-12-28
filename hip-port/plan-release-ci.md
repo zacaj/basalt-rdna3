@@ -16,6 +16,10 @@ Upstream's workflows are disabled in the GitHub UI, not deleted: `cmake/requirem
 3. Run the container-built binary on the 7900 XT under the GPU lock.
 4. After the user pushes: watch the workflow run, then a test tag.
 
+## Lint and tests (added 2026-12-26)
+`hip.yml` also runs upstream's lint, Python, web and `cpu`-labelled C++ tests; a release needs all of them.
+Left out: the file length limit (the HIP kernels exceed it), two Python tests that depend on it or on upstream's
+README model table, and two C++ tests from `KNOWN_FAILING_TESTS.md`.
+
 ## Not covered
-- C++ and Python tests in this workflow.
-- Other GPUs, Windows.
+- GPU tests, other GPUs, Windows.
