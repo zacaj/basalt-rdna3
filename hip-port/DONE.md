@@ -12,6 +12,10 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
   (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
   BASE needs `experts` and `gguf`.
+- [x] [bug][glimmer][serve] a second long request stalled and `--stall-seconds` ended the engine (2026-12-28): the
+  outgoing conversation's cells came off the card one `hipMemcpy` per 272-byte row (~27 us each), because HIP refuses a
+  pitched copy over the KV pool's separate mappings.  The shim now halves a refused copy (`vmm_copy2d_test`): parking
+  33k tokens 23 s -> 135 ms, 141k over 60 s -> 542 ms.  It was not about the prompt repeating.
 - [x] [perf][prefill][glimmer] Q4_K prompt windows of 1024 rows instead of 128 (2026-12-28): `code-25k` read 583 -> 694
   tok/s, 141k 427 -> 485, for about 400 MiB more VRAM.  Not bit-identical to the 128-row windows (logprobs up to 0.04).
   The drafter's q8_1 rows go in slices of 256.  See [plan-shared-prefill-gemm.md](plan-shared-prefill-gemm.md) step 5.

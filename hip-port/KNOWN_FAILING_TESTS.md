@@ -222,8 +222,9 @@ On kernel 7.3.9 (2026-12-22) neither a standalone repro (8 MiB - 4 GiB, no wait 
 Not fixed at the source: report to ROCm / amdgpu (the kernel should make a new allocation wait for the wipe fence of pages it reuses).
 
 **Fixed: `cudaMemcpy2D` / `cudaMemcpy2DAsync` returned `invalid argument` for a pitched copy whose rows span several mappings of a VMM range**
-(a KV snapshot save, `conversation_snapshot_test` "save a layer"; 576 rows at a 96 KiB pitch).  The shim's wrappers redo a rejected pitched copy
-as one 1D copy per row.  `conversation_snapshot_test` and `prompt_split_state_test` pass now.
+(a KV snapshot save, `conversation_snapshot_test` "save a layer"; 576 rows at a 96 KiB pitch).  The shim's wrappers halve a rejected pitched copy
+until the runtime accepts each block (until 2026-12-28: one 1D copy per row, ~27 us each).  `conversation_snapshot_test`, `prompt_split_state_test`
+and `vmm_copy2d_test` pass.
 
 **Group D, the rest (2026-12-18):** `path_utf8_test` fixed (an atomic distro's `/home` is `/var/home`; the test compared an unresolved path with
 the resolved one).  `pdl_order` gated on HIP (it reads SASS with `cuobjdump`).  **Still failing: `kv_q4_parity`**: steps 1-4 pass, step 5

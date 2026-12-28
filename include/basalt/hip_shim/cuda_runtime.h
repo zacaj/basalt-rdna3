@@ -411,29 +411,27 @@ __device__ __forceinline__ float basalt_fdiv_rn(float a, float b) {
 // runtime names HIP has under a hip prefix
 // hipMemcpy2D / hipMemcpy2DAsync refuse (hipErrorInvalidValue) a pitched copy whose rows span several of a virtual-memory range's separate
 // mappings (hipMemCreate / hipMemMap: ElasticArray, the KV arenas): a snapshot of a 576-row, 96 KiB-pitch KV array failed that way, while
-// the same bytes copy fine as 1D rows.  So a rejected pitched copy is redone one row at a time; a copy the runtime accepts is unchanged.
-inline hipError_t basalt_memcpy2d_rows(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height,
-                                       hipMemcpyKind kind, hipStream_t stream, bool is_async) {
-    for (size_t r = 0; r < height; ++r) {
-        void* d = static_cast<char*>(dst) + r * dpitch;
-        const void* sp = static_cast<const char*>(src) + r * spitch;
-        const hipError_t e = is_async ? hipMemcpyAsync(d, sp, width, kind, stream) : hipMemcpy(d, sp, width, kind);
-        if (e != hipSuccess) return e;
-    }
-    return hipSuccess;
-}
-inline hipError_t cudaMemcpy2D(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height, hipMemcpyKind kind) {
-    const hipError_t e = hipMemcpy2D(dst, dpitch, src, spitch, width, height, kind);
+// the same bytes copy fine as 1D rows.  A rejected pitched copy is halved until the runtime accepts each block (a single row goes 1D);
+// a copy the runtime accepts is unchanged.  Never row by row: ~27 us a call, so parking a 141k-token conversation's cells took ~100 s.
+inline hipError_t basalt_memcpy2d(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height,
+                                  hipMemcpyKind kind, hipStream_t stream, bool is_async) {
+    const hipError_t e = is_async ? hipMemcpy2DAsync(dst, dpitch, src, spitch, width, height, kind, stream)
+                                  : hipMemcpy2D(dst, dpitch, src, spitch, width, height, kind);
     if (e != hipErrorInvalidValue || width == 0 || height == 0 || width > dpitch || width > spitch) return e;
     (void) hipGetLastError();
-    return basalt_memcpy2d_rows(dst, dpitch, src, spitch, width, height, kind, nullptr, false);
+    if (height == 1) return is_async ? hipMemcpyAsync(dst, src, width, kind, stream) : hipMemcpy(dst, src, width, kind);
+    const size_t top = height / 2;
+    const hipError_t te = basalt_memcpy2d(dst, dpitch, src, spitch, width, top, kind, stream, is_async);
+    if (te != hipSuccess) return te;
+    return basalt_memcpy2d(static_cast<char*>(dst) + top * dpitch, dpitch, static_cast<const char*>(src) + top * spitch, spitch,
+                           width, height - top, kind, stream, is_async);
+}
+inline hipError_t cudaMemcpy2D(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height, hipMemcpyKind kind) {
+    return basalt_memcpy2d(dst, dpitch, src, spitch, width, height, kind, nullptr, false);
 }
 inline hipError_t cudaMemcpy2DAsync(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height,
                                     hipMemcpyKind kind, hipStream_t stream = nullptr) {
-    const hipError_t e = hipMemcpy2DAsync(dst, dpitch, src, spitch, width, height, kind, stream);
-    if (e != hipErrorInvalidValue || width == 0 || height == 0 || width > dpitch || width > spitch) return e;
-    (void) hipGetLastError();
-    return basalt_memcpy2d_rows(dst, dpitch, src, spitch, width, height, kind, stream, true);
+    return basalt_memcpy2d(dst, dpitch, src, spitch, width, height, kind, stream, true);
 }
 // hipMemset2DAsync refuses the same ranges: a refused fill is redone one row at a time
 inline hipError_t cudaMemset2DAsync(void* dst, size_t pitch, int value, size_t width, size_t height, hipStream_t stream = nullptr) {

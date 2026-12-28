@@ -6,9 +6,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Todos (higher priority first)
 
-- [ ] [bug][glimmer][serve] sending the same 141k-token prompt a second time stalls: the log shows it read, no token
-      comes, and `--stall-seconds` (60) ends the engine (`bench.py run p125 -n 2`, 2026-12-28, 4 of 4, with resident and
-      host KV).  The first request completes.  Not looked into; not known whether it predates the 2026-12-27 merge.
 - [ ] Upstream paths the merge turned off on HIP, each to port or make bit-exact: mistral5 routed reads
       (`prompt_routed.cpp`: after decode windows, a 512-row chunk goes non-finite from the first routed block; cause not
       found, `BASALT_M5_DENSE_MMQ` also hid it), the Q4_K / Q5_K multi-column row kernel (`launch_kq_rows`, other bits),
