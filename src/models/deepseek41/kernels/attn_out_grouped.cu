@@ -230,6 +230,17 @@ struct Q8Fmt {
     static __device__ __forceinline__ float acc(float a, const Block* w, const Q81Block* x, int iqs) { return q8_q8_acc(a, w, x, iqs); }
 };
 
+// One accumulate, matching the native kernel's bits: HIP's formats write their rounding out; on CUDA the plain sum is
+// left to nvcc, which fuses it as it does in the native dots.
+template <class F>
+__device__ __forceinline__ float dot_acc(float a, const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x, int iqs) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return F::acc(a, w, x, iqs);
+#else
+    return a + F::dot(w, x, iqs);
+#endif
+}
+
 // grid (rows per group, tokens * groups); block (32, 4): one output row per block.
 template <typename F>
 __global__ void __launch_bounds__(WARPS * WARP, 1)
@@ -244,7 +255,7 @@ wo_a_grouped_kernel(const typename F::Block* __restrict__ w, const Q81Block* __r
     const Q81Block* xc = x + (size_t) tg * (kGroupIn / 32);
     float tmp = 0.0f;
     for (int kbx = F::kbx0(tid); kbx < blocks_per_row; kbx += F::kBlocksPerIter)
-        tmp = F::acc(tmp, wg + (size_t) row * blocks_per_row + kbx, xc + kbx * (F::kElems / 32), F::kqs(tid));
+        tmp = dot_acc<F>(tmp, wg + (size_t) row * blocks_per_row + kbx, xc + kbx * (F::kElems / 32), F::kqs(tid));
     __shared__ float partial[WARPS - 1][WARP];
     if (threadIdx.y > 0) partial[threadIdx.y - 1][threadIdx.x] = tmp;
     __syncthreads();
@@ -273,7 +284,7 @@ wo_a_grouped_tokens_kernel(const typename F::Block* __restrict__ w, const Q81Blo
         const typename F::Block* wb = wg + (size_t) row * blocks_per_row + kbx;
 #pragma unroll
         for (int t = 0; t < NT; ++t)
-            tmp[t] = F::acc(tmp[t], wb, x + (size_t) (t * kAttnGroups + g) * (kGroupIn / 32) + kbx * (F::kElems / 32), F::kqs(tid));
+            tmp[t] = dot_acc<F>(tmp[t], wb, x + (size_t) (t * kAttnGroups + g) * (kGroupIn / 32) + kbx * (F::kElems / 32), F::kqs(tid));
     }
     __shared__ float partial[WARPS - 1][NT][WARP];
     if (threadIdx.y > 0) {

@@ -23,10 +23,15 @@ __device__ __forceinline__ uint32_t order_key(float s) {
 }
 
 
-// k.x*q.x + k.y*q.y + k.z*q.z + k.w*q.w with the fusion written out: nvcc contracts the left-to-right sum into this chain, but clang's choice
-// differs between kernels (unrolled head loop vs segment loop), and the reference, tail, segment and decode scorers must agree bitwise.
+// k.x*q.x + k.y*q.y + k.z*q.z + k.w*q.w.  The reference, tail, segment and decode scorers must agree bitwise: on HIP the
+// fusion is written out, as clang's choice differs between kernels (unrolled head loop vs segment loop); on CUDA the plain
+// sum is left to nvcc, which the bits there depend on.
 __device__ __forceinline__ float idx_dot4(float4 k, float4 q) {
+#if defined(__HIP_PLATFORM_AMD__)
     return __fmaf_rn(k.w, q.w, __fmaf_rn(k.z, q.z, __fmaf_rn(k.y, q.y, __fmul_rn(k.x, q.x))));
+#else
+    return k.x * q.x + k.y * q.y + k.z * q.z + k.w * q.w;
+#endif
 }
 
 }  // namespace
