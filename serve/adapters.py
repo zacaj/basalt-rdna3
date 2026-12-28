@@ -41,7 +41,16 @@ def engine_name(alias: str) -> str:
     return quote(alias, safe="/:@+")
 
 
-def read(where: str, value, here: Path, alias: str | None = None) -> tuple[list[str], list[str]]:
+def located(file: str, here: Path, beside: Path | None) -> Path:
+    """A relative path is the config file's folder's, else, with nothing there, the model file's (`beside`), so that
+    configs on machines that keep their files apart can name an adapter the same way. With neither: the config folder's."""
+    name = os.path.expanduser(file)
+    if beside is not None and not os.path.exists(here / name) and os.path.exists(beside / name):
+        return beside / name
+    return here / name
+
+
+def read(where: str, value, here: Path, alias: str | None = None, beside: Path | None = None) -> tuple[list[str], list[str]]:
     """The `--adapter` words of an `adapter` setting, and its files: a file, {"file": ..., "scale": ..., "layers": [A, B],
     "mode": ..., "decode-only": ...}, or a list of these, which are summed. ValueError for anything else."""
     words: list[str] = []
@@ -60,7 +69,7 @@ def read(where: str, value, here: Path, alias: str | None = None) -> tuple[list[
         file, scale, layers, mode, decode_only = (spec.get(k) for k in KEYS)
         if not isinstance(file, str) or not file.strip() or any(c in file for c in "\0\r\n"):
             raise ValueError(f'{where}: "file" names the adapter\'s file or folder')
-        path = str(here / os.path.expanduser(file))
+        path = str(located(file, here, beside))
         if re.search(r",(name|scale|layers|mode|decode-only)=", path):
             raise ValueError(f"{where}: {path}: a path with ,name= ,scale= ,layers= ,mode= or ,decode-only= in it cannot be given to the engine")
         text = path

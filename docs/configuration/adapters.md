@@ -41,7 +41,7 @@ A file name, an object, or a list of these. A list is added up into one adapter.
 
 | Key | Meaning |
 |---|---|
-| `file` | The adapter, relative to the config file. For PEFT, give the folder or its `adapter_model.safetensors` file with `adapter_config.json` beside it. GGUF adapters and control vectors take the file path. |
+| `file` | The adapter, relative to the config file; a relative path with nothing there is looked for beside the model file, so that configs on different machines can name it the same way. For PEFT, give the folder or its `adapter_model.safetensors` file with `adapter_config.json` beside it. GGUF adapters and control vectors take the file path. |
 | `scale` | How strongly it applies. `1` by default; not `0` |
 | `layers` | `[first, last]`: only these layers. All by default |
 | `mode` | For a control vector, and required unless its file names one: `add` adds it to the residual stream, `project` removes its direction from it. A LoRA takes none |

@@ -58,6 +58,20 @@ class Config(Files):
         self.assertEqual([x for x in start_items(words, []) if x.startswith("adapter")], [f"adapter={self.here / 'always'}"])
         self.assertEqual((a.temperature, a.adapter_files), (0.9, [str(self.here / "always")]))
 
+    def test_a_file_not_beside_the_config_is_looked_for_beside_the_model(self):
+        models = self.here / "models"
+        for f in (models / "lora" / "a.gguf", models / "both.gguf", self.here / "both.gguf"):
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(b"x")
+        (models / "peft").mkdir()
+        path = self.file({**BASE, "model": "models/q.basalt", "adapter": "lora/a.gguf"},
+                         {"alias": "x", "base": "Qwen4", "adapter": ["both.gguf", "lora/a.gguf", "peft", "missing.gguf"]})
+        entry = load_config_file(path, build_parser()).models[0]
+        self.assertEqual(entry.adapter_files, [str(models / "lora" / "a.gguf")])
+        # the config's folder wins when both have the name; with neither, the path named is the config folder's
+        self.assertEqual(entry.adapters[0].files, [str(self.here / "both.gguf"), str(models / "lora" / "a.gguf"),
+                                                   str(models / "peft"), str(self.here / "missing.gguf")])
+
     def test_errors_name_the_entry(self):
         one = {"alias": "x", "base": "Qwen4", "adapter": "a"}
         for entries, path, text in (

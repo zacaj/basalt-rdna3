@@ -188,6 +188,11 @@ def option_words(where: str, key, value, act, here: Path) -> list[str]:
     return words
 
 
+def model_dir(here: Path, model) -> Path | None:
+    """The folder of an entry's "model" file, where an adapter not beside the config file is looked for."""
+    return (here / os.path.expanduser(model)).parent if isinstance(model, str) and model.strip() else None
+
+
 def config_name(key) -> str:
     return str(key).strip().lower().replace("_", "-").removeprefix("--")
 
@@ -355,7 +360,8 @@ def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] |
             try:
                 name = config_name(key)
                 if name == "adapter":
-                    entry_engine[name], adapter_files = adapters.read(f"{where}.{key}", value, here)
+                    entry_engine[name], adapter_files = adapters.read(f"{where}.{key}", value, here,
+                                                                      beside=model_dir(here, entry["model"]))
                 elif name in ENTRY_OPTIONS or name in MODEL_OPTIONS:
                     entry_model[name] = option_words(where, key, value, known[name], here)
                 elif name in known:
@@ -384,7 +390,7 @@ def adapter_entry(i: int, entries: list[dict], shared: dict[str, list[str]], kno
     """Entry `i`, which names a `base`, as a list of one; empty when something in it is wrong, each error given to `refuse`.
     `shared`: the option words of the top-level "engine", of which it takes those an adapter entry may set."""
     where, entry = f"models[{i}]", entries[i]
-    good, base, words, files, alias = True, 0, [], [], entry.get("alias")
+    good, base, words, files, alias, beside = True, 0, [], [], entry.get("alias"), None
     argv = {k: w for k, w in shared.items() if k in adapters.OPTIONS}
 
     def wrong(message: str) -> None:
@@ -393,6 +399,7 @@ def adapter_entry(i: int, entries: list[dict], shared: dict[str, list[str]], kno
         refuse(ValueError(message))
     try:
         base = adapters.base_of_entry(i, entries)
+        beside = model_dir(here, entries[base].get("model"))
     except ValueError as e:
         wrong(str(e))
     if not isinstance(alias, str) or not alias.strip():
@@ -405,7 +412,7 @@ def adapter_entry(i: int, entries: list[dict], shared: dict[str, list[str]], kno
         try:
             name = config_name(key)
             if name == "adapter":
-                words, files = adapters.read(f"{where}.{key}", value, here, alias if isinstance(alias, str) else "?")
+                words, files = adapters.read(f"{where}.{key}", value, here, alias if isinstance(alias, str) else "?", beside)
             elif name == "model":
                 raise ValueError(f'{where}.{key}: an entry with a "base" runs on that entry\'s model: leave "model" out')
             elif name in adapters.OPTIONS:
