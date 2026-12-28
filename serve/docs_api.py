@@ -19,7 +19,7 @@ from serve import ROOT
 DOCS = ROOT / "docs"
 SKIP = {"community", "img", "assets"}
 TOP = 8                                   # sections a search returns
-LOW = ("changelog/", "architecture/", "precision/", "ci/")   # pages that rank after all others
+LOW = ("changelog/", "architecture/", "precision/", "ci/", "rocm-gfx1201.md")   # pages that rank after all others
 SNIPPET = 300                             # characters of each
 READ_CAP = 16000                          # characters of one read
 HEADING = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t#]*$")
