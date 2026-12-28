@@ -98,12 +98,54 @@ std::vector<hipMemAccessDesc> device_access_descs(int dev, bool read_only = fals
     return desc;
 }
 
+// Host memory as hipMemCreate places it: pinned, on NUMA node 0.
+hipMemAllocationProp host_prop() {
+    hipMemAllocationProp prop = device_prop(0);
+    prop.location.type = hipMemLocationTypeHost;
+    return prop;
+}
+
+uint64_t prop_granularity(const hipMemAllocationProp& prop) {
+    size_t g = 0;
+    if (hipMemGetAllocationGranularity(&g, &prop, hipMemAllocationGranularityRecommended) != hipSuccess) {
+        (void) hipGetLastError();
+        return 0;
+    }
+    constexpr uint64_t kMinGran = 2ull << 20;
+    return g ? ((kMinGran + g - 1) / g) * g : 0;
+}
+
 unsigned long long group_to_ull(HandleGroup* g) {
     return static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(g));
 }
 
 HandleGroup* ull_to_group(unsigned long long h) {
     return reinterpret_cast<HandleGroup*>(static_cast<uintptr_t>(h));
+}
+
+// `bytes` of `prop`'s memory in equal pieces of `gran` (HandleGroup), or 0.
+unsigned long long create_group(uint64_t bytes, uint64_t gran, const hipMemAllocationProp& prop, bool* out_of_memory) {
+    if (out_of_memory != nullptr) *out_of_memory = false;
+    if (bytes == 0 || gran == 0) return 0;
+    const uint64_t piece = (bytes % gran == 0) ? gran : bytes;
+    const size_t n_parts = static_cast<size_t>(bytes / piece);
+    auto* grp = new HandleGroup();
+    grp->piece = static_cast<size_t>(piece);
+    grp->parts.reserve(n_parts);
+    for (size_t i = 0; i < n_parts; ++i) {
+        hipMemGenericAllocationHandle_t h = nullptr;
+        if (const hipError_t r = create_page(&h, static_cast<size_t>(piece), &prop, 0); r != hipSuccess) {
+            (void) hipGetLastError();
+            if (out_of_memory != nullptr && r == hipErrorOutOfMemory) *out_of_memory = true;
+            for (hipMemGenericAllocationHandle_t prev : grp->parts) {
+                if (release_page(prev, static_cast<size_t>(piece)) != hipSuccess) (void) hipGetLastError();
+            }
+            delete grp;
+            return 0;
+        }
+        grp->parts.push_back(h);
+    }
+    return group_to_ull(grp);
 }
 }  // namespace
 
@@ -117,26 +159,24 @@ bool supported() {
     return supported != 0;
 }
 
-uint64_t granularity() {
-    const hipMemAllocationProp prop = device_prop(current_device());
-    size_t g = 0;
-    if (hipMemGetAllocationGranularity(&g, &prop, hipMemAllocationGranularityRecommended) != hipSuccess) {
-        (void) hipGetLastError();
-        return 0;
-    }
-    constexpr uint64_t kMinGran = 2ull << 20;
-    return g ? ((kMinGran + g - 1) / g) * g : 0;
-}
+uint64_t granularity() { return prop_granularity(device_prop(current_device())); }
 
-uint64_t host_granularity() { return 0; }
-// No host VMM on HIP yet: the callers fall back to pinned allocations, and the host KV path finds no mapping.
+uint64_t host_granularity() { return prop_granularity(host_prop()); }
+// Only the KV arrays' pieces (map_host) are host VMM on HIP.  The whole-range allocations of alloc_host are used by
+// Windows's RAM tiers and by the shared direct slots (off on HIP): the callers fall back to pinned allocations.
 uint8_t* alloc_host(uint64_t /*bytes*/, uint64_t& mapped, bool /*all_devices*/, const std::vector<int>* /*devices*/, uint8_t* /*at*/) {
     mapped = 0;
     return nullptr;
 }
 void free_host(uint8_t* /*ptr*/, uint64_t /*mapped*/, bool /*own_range*/) {}
-unsigned long long map_host(uint8_t* /*va*/, uint64_t /*bytes*/, bool* out_of_memory) {
-    if (out_of_memory) *out_of_memory = false;
+unsigned long long map_host(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
+    const unsigned long long h = create_group(bytes, host_granularity(), host_prop(), out_of_memory);
+    if (h == 0) return 0;
+    if (map_only(va, bytes, h)) {
+        if (set_access(va, bytes, false, out_of_memory)) return h;
+        (void) unmap_only(va, bytes);
+    }
+    (void) release(h);
     return 0;
 }
 
@@ -235,30 +275,7 @@ bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle) {
 }
 
 unsigned long long create(uint64_t bytes, bool* out_of_memory) {
-    if (out_of_memory != nullptr) *out_of_memory = false;
-    if (bytes == 0) return 0;
-    const uint64_t gran = granularity();
-    if (gran == 0) return 0;
-    const uint64_t piece = (bytes % gran == 0) ? gran : bytes;
-    const size_t n_parts = static_cast<size_t>(bytes / piece);
-    const hipMemAllocationProp prop = device_prop(current_device());
-    auto* grp = new HandleGroup();
-    grp->piece = static_cast<size_t>(piece);
-    grp->parts.reserve(n_parts);
-    for (size_t i = 0; i < n_parts; ++i) {
-        hipMemGenericAllocationHandle_t h = nullptr;
-        if (const hipError_t r = create_page(&h, static_cast<size_t>(piece), &prop, 0); r != hipSuccess) {
-            (void) hipGetLastError();
-            if (out_of_memory != nullptr && r == hipErrorOutOfMemory) *out_of_memory = true;
-            for (hipMemGenericAllocationHandle_t prev : grp->parts) {
-                if (release_page(prev, static_cast<size_t>(piece)) != hipSuccess) (void) hipGetLastError();
-            }
-            delete grp;
-            return 0;
-        }
-        grp->parts.push_back(h);
-    }
-    return group_to_ull(grp);
+    return create_group(bytes, granularity(), device_prop(current_device()), out_of_memory);
 }
 
 bool map_only(uint8_t* va, uint64_t bytes, unsigned long long handle) {

@@ -33,7 +33,12 @@ bool ExpertTier::open_direct_base(std::vector<int64_t>& sizes, bool segmented, s
     logical_owner_.clear();
     logical_res_.clear();
     slot_prefix_.clear();
-    if (shared_base() && !segmented && !base_cap_.empty() && vmm::host_granularity()) {
+#if defined(__HIP_PLATFORM_AMD__)
+    constexpr bool kSharedHostSlots = false;   // they live in vmm::alloc_host memory, which HIP does not have (vmm.cpp)
+#else
+    constexpr bool kSharedHostSlots = true;
+#endif
+    if (kSharedHostSlots && shared_base() && !segmented && !base_cap_.empty() && vmm::host_granularity()) {
         auto padded = sizes;
         for (auto& bytes : padded) bytes = (int64_t) direct_capacity(bytes);
         cache_.request_shared(true);

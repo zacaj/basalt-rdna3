@@ -6,6 +6,21 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Todos (higher priority first)
 
+- [ ] [bug][glimmer][serve] sending the same 141k-token prompt a second time stalls: the log shows it read, no token
+      comes, and `--stall-seconds` (60) ends the engine (`bench.py run p125 -n 2`, 2026-12-28, 4 of 4, with resident and
+      host KV).  The first request completes.  Not looked into; not known whether it predates the 2026-12-27 merge.
+- [ ] Upstream paths the merge turned off on HIP, each to port or make bit-exact: mistral5 routed reads
+      (`prompt_routed.cpp`: after decode windows, a 512-row chunk goes non-finite from the first routed block; cause not
+      found, `BASALT_M5_DENSE_MMQ` also hid it), the Q4_K / Q5_K multi-column row kernel (`launch_kq_rows`, other bits),
+      museglimmer's 8-row `attn_mma_kernel` (other bits, and 72 KB of LDS for an fp16 tree).
+- [ ] qwen4exp hyper-connection slicing (`hc_slice_tokens`) is off on HIP: sized to L2 it gave 256-token slices on the
+      7900 XT, ~1 s more on a 16.7k prompt (qwen4 and swift). A HIP slice size that helps, if any, is untried.
+- [ ] mistral5 (NemoChonk): draft acceptance fell after the merge (0.68 -> 0.61 on the 25k prompt, 0.67 -> 0.54 short;
+      generation ~11% slower with drafting). With drafting off both builds generate equally fast, so it is the numbers,
+      not kernel speed; the source of the change is not found.
+- [ ] Check the `BASALT_HIP_NO_CONTRACT_SOURCES` entries moved to upstream's successor files with the parity tests.
+- [ ] New upstream paths with no HIP body (they take the older path or refuse): INT8 `moe_iq` prefill, deepseek41
+      `index_weights_kernel`, the `qsa` prompt stream, the CUB panel screen in mistral5, the i8 planes dispatch.
 - [ ] [perf][decode][qwen4] native packs (thin, spliced, trellis) never have the GPU read missed experts over PCIe:
   decode shows `pcie=0.0%`.  Cause: the device-planned MoE tail marks each routed expert as VRAM or CPU only, and
   `ExpertDispatch` takes the PCIe share only in its host-planned branch.  `--exp dm_tail=0` turns the tail off:
@@ -40,6 +55,15 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   likely need a smaller `max-context` (~64k; it is per slot).  Known, 2 slots, `max-context 150000`, 2026-12-24, total
   tok/s from 1 -> 2 slots: MTP 116 -> 151 code, 113 -> 140 prose; `spec 0` 94 -> 138, 94 -> 137 (DONE).  4 slots passes
   `--diag-batch-check`; its speed was never measured.  The card ran nearly full and squint crashed once.
+- [ ] [correctness][kv][mistral5] `--kv-resident host` runs on HIP since `map_host`; its output is not yet shown
+      bit-identical to the resident cache, and its decode cost is only rough (2026-12-28).  See
+      [plan-glimmer-kv-stream.md](plan-glimmer-kv-stream.md).
+- [ ] [perf][kv][glimmer] host KV decode at long context (2026-12-28, 141k tokens): drafted 77 -> 48 tok/s, undrafted
+      26 -> 12.  Each window copies about 1 GB; only part hides behind compute (+34 ms a drafted window of a 52 ms copy).
+      First check whether HIP runs that `hipMemcpyAsync` from mapped host memory on SDMA or as a compute blit.
+- [ ] [perf][kv][glimmer][mistral5] Make `--kv-resident` cost nothing while the context fits the resident size (user,
+      2026-12-28): `host` loses speed even on short prompts like `code` (drafted: Glimmer 81 -> 78, NemoChonk 113.6 ->
+      110.8 tok/s).  Both engines take no resident size yet, only `host` / `auto` / 0.
 - [ ] [perf][decode][mistral5] Better multi-slot throughput, after the investigation.  Leads, none profiled: MTP's gain
   falls from ~1.2x to 1.02-1.09x at 2 slots (narrow or drop drafts when several slots decode, if that measures faster);
   long prompts gain nothing (two 25k prompts: 38 s together against 39 s one after the other, the first decoding at ~29
@@ -70,6 +94,9 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [perf][dsv4] Small, output unchanged, gain not measured: `dspark_moe` / ds41 attention on HIP use the compat
   cp.async helpers (synchronous loads: they work).  Give them native vector loads.  The drafter is a small share of a
   round (2026-12-21 profile).
+- [ ] [perf][inkling2] at `max-running 2` both drafters lose to drafting off on prose (total tok/s: DFlash2 94, DSpark
+  88, off 118; 2026-12-25, `bench.py -j 2`), while code gains (136 / 131 / 115).  A drafting threshold or shorter window
+  for low acceptance might keep both.
 - [ ] [perf][prefill] Small, output unchanged: unpack Q3_K / Q6_K weights with `vsub4_nosat` (dp4a.hpp) in the MMQ
   prefill tile loads too, as the decode kernels do: 1-4% on the kernel, under 1% served (DONE 2026-12-24).
 - [ ] [perf][mtp][mistral5] Tree drafting (Carnelian v2026.12.14: multi-branch draft trees, `T <= 8`, from the MTP top-8
@@ -90,6 +117,11 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [perf][decode][prefill] Kernel fusions like qwen4exp's (gated residual, GDN, attention) in the other engines: the
   kernels fit that architecture and do not carry over, so look for launch chains in each engine's own trace.  Its MoE
   gate/up fusion was judged under 1% (DONE 2026-12-24) (2026-12-26).
+- [ ] Glimmer Q4_K: upstream's inline-picture prefill chunks (`PrefillImageSpan`) are not handled by `body_q4k`.
+- [ ] `dequant_bf16_test` uses the removed `dequant_f32` / `dequant_bf16`.
+- [ ] [correctness][inkling2] the long prompt (4k tokens) gets different greedy logits at `max-running 2` than at 1 (up to
+  0.67 in logprob at token 1, different reply), one request at a time or two at once, drafting or not (2026-12-25).
+  Short prompts match.  Not looked into.
 - [ ] [perf][prefill][qwen27] 16-bit prompt products below 2500 rows: they would need the weights converted inside the
   GEMM's tile loads (a chunk now converts all of them).  See [plan-dense-gemm16.md](plan-dense-gemm16.md) (2026-12-26).
 - [ ] [perf][prefill][swift][serve] Flash-Next: the short-read path was slower than the prompt path it replaces.
@@ -105,53 +137,25 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   part of `prefill::Gemm` (`f16`, `bf16`: `prefill_width_test`, `prefill_mmq_kq_test`; `native_bf16`:
   `prefill_native_bf16_test`; `bf16_w`: `prefill_hc_up_mix_test`, `hc8_parity`), and none compares with the bits from
   before the move.  Not covered through the class: `native`, `q8_multi`, `i8` / `i8_multi`, `bf16_multi`: add a test.
-- [ ] [feat][kv][glimmer] KV streaming (`--kv-resident`) for Muse Glimmer on HIP (user, 2026-12-27: saving ~1 GiB of
-  VRAM is worth it; upstream has added it).  Plan: [plan-glimmer-kv-stream.md](plan-glimmer-kv-stream.md).
-
-### After the 2026-12-27 upstream merge (f38916900)
-
-- [ ] Host virtual memory on HIP: `map_host` / `alloc_host` in `vmm.cpp` are stubs, so host KV falls back to pinned
-      memory. A probe showed `hipMemCreate` for host memory works. Once it does, Glimmer Q4_K (`body_q4k`) must honor
-      `dma_prefix` or refuse host KV.
-- [ ] Glimmer Q4_K: upstream's inline-picture prefill chunks (`PrefillImageSpan`) are not handled by `body_q4k`.
-- [ ] `dequant_bf16_test` uses the removed `dequant_f32` / `dequant_bf16`.
-- [ ] Upstream paths the merge turned off on HIP, each to port or make bit-exact: mistral5 routed reads
-      (`prompt_routed.cpp`: after decode windows, a 512-row chunk goes non-finite from the first routed block; cause not
-      found, `BASALT_M5_DENSE_MMQ` also hid it), the Q4_K / Q5_K multi-column row kernel (`launch_kq_rows`, other bits),
-      museglimmer's 8-row `attn_mma_kernel` (other bits, and 72 KB of LDS for an fp16 tree).
-- [ ] qwen4exp hyper-connection slicing (`hc_slice_tokens`) is off on HIP: sized to L2 it gave 256-token slices on the
-      7900 XT, ~1 s more on a 16.7k prompt (qwen4 and swift). A HIP slice size that helps, if any, is untried.
-- [ ] mistral5 (NemoChonk): draft acceptance fell after the merge (0.68 -> 0.61 on the 25k prompt, 0.67 -> 0.54 short;
-      generation ~11% slower with drafting). With drafting off both builds generate equally fast, so it is the numbers,
-      not kernel speed; the source of the change is not found.
-- [ ] Check the `BASALT_HIP_NO_CONTRACT_SOURCES` entries moved to upstream's successor files with the parity tests.
-- [ ] New upstream paths with no HIP body (they take the older path or refuse): INT8 `moe_iq` prefill, deepseek41
-      `index_weights_kernel`, the `qsa` prompt stream, the CUB panel screen in mistral5, the i8 planes dispatch.
-
-## Deferred (parked on purpose)
-
 - [ ] [deferred][perf][prefill] `mul_mat_q` (src/prefill/mmq): dense 5120x2816x4096 is ~50 TOPS against ~92 raw int8 WMMA and
   ~78 with a scale epilogue; weight-tile loads ~0.4-0.5 of ~2.5 ms.  It is 69% of qwen27's prefill kernel time and 44% of
-  inkling2's.  Why not now: no LDS bank conflict to remove (DONE 2026-12-25), and what is left is the D4 scale epilogue (~48
-  cvt + ~50 mul/fma per 12 WMMAs) and the load/compute barriers, which the 2026-12-24 passes already worked over.  Unexplored:
-  MoE launches of a few tiles spend as long in the stream-k fixup as in the products.  Tools: `~/tmp/llama-ab/basalt-mmq/`
+  inkling2's.  Tools: `~/tmp/llama-ab/basalt-mmq/`
+- [ ] [deferred][feat][qwen4] `gdn_window` `rec_tree32`, `dec_gdnf` fused recurrences and the qsa cluster top-k
+  (`query_active_clusters` -> `kUnsupported`): no RDNA3 form (checked 2026-12-25: they need thread-block clusters / DSMEM,
+  and `dec_gdnf` also needs `dense_tc`'s wgmma).  The unfused and non-cluster paths run.
   (`mmqbench.cpp TYPE W K T [EXPERTS] [REPS] [--hash]`, `mk.sh`, `sweep.sh`, `ab.sh`).
 - [ ] [deferred][dense][perf][qwen27] qwen35 dense speed.  Prefill kernel time (16.7k tokens): `mul_mat_q` 68.8% (item above),
   prompt attention 9.9%, mmvq 4.8%, gdn_chunk 2.6%: nothing but MMQ can give 5%.  Decode attention is latency bound (~15 us a
-  32-cell chunk; prefetching the next chunk was slower).  Drafted prose ~47 tok/s against code ~74 is acceptance (0.47 vs
-  0.70): needs a better drafter, not a kernel.
+  32-cell chunk; prefetching the next chunk was slower).  
 - [ ] [deferred][dense][perf][inkling2] prefill (~2100 tok/s, 15.8k tokens, kernel time): `mul_mat_q` 43.9%, Q8 GEMM 10.9%,
   attention 10.2%, `ctrl_down_prompt_kernel` 5.3% (emulated tf32 MMA: a WMMA rewrite cannot reach +5% overall), projections
-  4.2%.  Decode: `native_q8p_chain_gemv` ~3.8 ms a token, and 16-byte loads in the same chain order gave no speed.  Why not
-  now: no part clears 5% without MMQ-class work.
-- [ ] [perf][inkling2] at `max-running 2` both drafters lose to drafting off on prose (total tok/s: DFlash2 94, DSpark
-  88, off 118; 2026-12-25, `bench.py -j 2`), while code gains (136 / 131 / 115).  A drafting threshold or shorter window
-  for low acceptance might keep both.
-- [ ] [correctness][inkling2] the long prompt (4k tokens) gets different greedy logits at `max-running 2` than at 1 (up to
-  0.67 in logprob at token 1, different reply), one request at a time or two at once, drafting or not (2026-12-25).
-  Short prompts match.  Not looked into.
-- [ ] [deferred][feat][inkling2] not covered on HIP: the nvfp4 KV cache, vision (mmproj), the NVFP4 pack the NAS runs,
-  `experts.cu`'s tile kernels (fault; only all-NVFP4 / all-MXFP8 packs).
+  4.2%.  Decode: `native_q8p_chain_gemv` ~3.8 ms a token, and 16-byte loads in the same chain order gave no speed.  
+- [ ] [deferred][feat][mtp][qwen4] build the pack's MTP section from Strata's `mtp-Qwen4-35B-A3B-Q4_0.gguf` (on S980; blk.40 with
+  llama.cpp names). 
+- [ ] [perf][qwen4] examine the qwen4-specific code for any optimized structures/paths like the now-shared Gemm prefill which should be moved to a common area and utilized on more models
+
+## Deferred (parked on purpose)
+
 - [ ] [deferred][perf][prefill][kv][qwen4] `--kv nvfp4` reads prompts ~40% slower than int8 (code-25k 2440 vs 4150 tok/s,
   2026-12-25): `split_d_nvfp4_kernel` / `prompt_attn_warp_kernel<2, true>` are the emulated MMA.  Why not now: nvfp4 is
   also the least accurate format measured (DONE, "K/V formats"), so it is only for a context that does not fit in int8.
@@ -160,23 +164,9 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   engine runs, is fine.)
 - [ ] [deferred][perf][prefill][kv][qwen4] `--kv fp16` reads prompts at ~0.72x int8: its union kernel is not ported
   (warp-pair barriers are PTX only), so the FP32 decode chunk kernel reads them.  Why not now: int8 is the format to use.
-- [ ] [deferred][feat][qwen4] `gdn_window` `rec_tree32`, `dec_gdnf` fused recurrences and the qsa cluster top-k
-  (`query_active_clusters` -> `kUnsupported`): no RDNA3 form (checked 2026-12-25: they need thread-block clusters / DSMEM,
-  and `dec_gdnf` also needs `dense_tc`'s wgmma).  The unfused and non-cluster paths run.
 - [ ] [deferred][feat][mistral5] `--gpu-mode tensor` two-card TP2 (`plan_tp2`, `gdp_scan_tc`, `prefill_tp2_ops`, `tp_ops`,
   `tp_ar_wire`): refused with an error on HIP (`model.cpp`), and every `asm` there is `BASALT_HIP_BODY_UNPORTED`.  Why not
   now: this box has one card to run it on.
-- [ ] [deferred][feat][mtp][qwen4] build the pack's MTP section from Strata's `mtp-Qwen4-35B-A3B-Q4_0.gguf` (on S980; blk.40 with
-  llama.cpp names).  Why not now (2026-12-24): the engine's MTP experts are Q2_0 only, so a Q4_0 source would be
-  dequantized and requantized to Q2_0 (rounded twice; the current Q2_0 comes straight from BF16), and its dense layer is
-  4-bit where the pack's is BF16: acceptance can only fall.  Worth it only together with Q4_0 MTP expert kernels.  The same
-  importer would let `convert.py --for-pack` take an MTP GGUF as a `--drafter-file`.
-
-- [ ] [deferred][feat][mistral5] kv streaming (`--kv-resident`): low need (deferred 2026-12-24).  Not in basalt's mistral5
-      (`--kv fp8|int8` only); the pool is ~6.4 KB a position (docs/models/mistral5.md), ~0.8 GiB at 128K, ~6.4 GiB at 1M.
-      If wanted it is the Glimmer kv-resident work (a far-cells view in the sparse attention, a pinned alloc beside the
-      pool, `kv_back`/`kv_trim` learning the far range).  Strata's NemoChonk has none either; its `--kv-resident` for
-      Inkling (docs/BATCHING.md: a 32K window in VRAM, each slot's whole K/V pinned in RAM) is the design reference.
 - [ ] [deferred][correctness][mistral5] three NVIDIA-frozen hash checks skipped on HIP in `mistral5_kernels_parity` (the
       second `stream_step` read `a1` and its q8_1 codes, and the taps==4 hashes of `gdp_conv` / `gdp_prep`); their FP64 and
       GPU-vs-GPU checks hold, no user-visible effect.  Compile flags do not reproduce them (`-ffp-contract=off` fails 8

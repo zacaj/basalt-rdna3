@@ -756,6 +756,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                 kv_stage_slots_ = 2;
             } else if (staging_fits(one_conv_with(2), free_b, floor_shape_.plan, kv_floor_)) {
                 kv_stage_slots_ = alloc_slots = 2;
+            } else if (g.q4k) {
+                kv_stage_slots_ = alloc_slots = 1;
             } else {
                 kv_alias_prompt_ = true;
                 kv_stage_slots_ = 1;
@@ -998,7 +1000,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows, gran, 0, -1, true, kv_host_vmm);
     const int alloc_slots = !kv_host_vmm ? 0
                           : (n_sess == 1 && prompt_aliases_two(g, want, kv)) ? 0
-                          : (staging_fits(need_with(2), free_b, shape.plan, req.kv_floor) ? 2 : (n_sess == 1 ? 0 : 1));
+                          : (staging_fits(need_with(2), free_b, shape.plan, req.kv_floor) ? 2 : (n_sess == 1 && !g.q4k ? 0 : 1));
     const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, alloc_slots);
     c.workspace = shared;
     const uint64_t need = shared + c.reserve + c.kv_full;

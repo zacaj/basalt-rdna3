@@ -13,7 +13,7 @@ Speeds in tok/s, measured 2026-12-25 (265K CPU): 600 generated tokens on the `co
 | Qwen3.8 Flash-Next | `qwen4exp` | IQ3_XXS + MTP | replies can differ with draft width (experts run on the CPU) | 100 | 2300 | 100 | 2400 |
 | Qwen4-35B-A3B | `qwen4exp` | IQ3_XXS, IQ4_XS, EXL3, Gyro-M/L, Q5_K_M + MTP | DFlash2 runs but is mostly slower than MTP | 190 | 3900 | 150 | 3400 |
 | DeepSeek V4.1 Flash | `deepseek41` | 128G packs | | 38 | 640 | | |
-| Mistral 5 Nano | `mistral5` | APEX-I-Mini (K-quant trunk, IQ3 experts) + MTP | no KV streaming (same as upstream); 2 slots work | 120 | 1900 | | |
+| Mistral 5 Nano | `mistral5` | APEX-I-Mini (K-quant trunk, IQ3 experts) + MTP | KV can stay in host memory (`--kv-resident host`); 2 slots work | 120 | 1900 | | |
 | Muse Glimmer 1.5 (30B dense) | `museglimmer` | meta's INT4-Q4_K GGUF + DFlash 2 | slow prefill; vision by graft; IQ3_XXS is 2.4 GiB smaller but slower; drafted replies differ from undrafted | 80 | 570 | 65 | 550 |
 | Inkling 2 Mini | `inkling2` | unsloth UD-IQ3_XXS GGUF + DFlash2 drafter | vision and NVFP4 / FP8 K/V untested | 114 | 2100 | 105 (SQ-15) | 2100 |
 | Qwen3.8-27B (dense) | `qwen35` | unsloth IQ4_XS GGUF + DFlash2 (`llm basalt qwen38-27b`) | 33 without drafting (llama.cpp 35); no MTP; 2 slots work | 72 | 740 | | |

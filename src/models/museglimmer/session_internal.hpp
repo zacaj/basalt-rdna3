@@ -318,7 +318,24 @@ private:
     void product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st);
     void mx8_mlp(const Shared& x, const LayerWeights& w, int rows, cudaStream_t st);
     void body(int rows, int head, float* logits, bool tree = false, int64_t dma_prefix = 0);
-    void body_q4k(int rows, int head, float* logits, bool tree);   // session_q4k.cpp
+    void body_q4k(int rows, int head, float* logits, bool tree, int64_t dma_prefix);   // session_q4k.cpp
+    /// Host-resident global K/V (`--kv-resident host`) over one pass of a window's rows up to layer l1: each such layer's
+    /// cells are copied into x's VRAM slots before its attention, the prefix a layer ahead on x.kv_copy where two slots fit.
+    struct HostKvStage {
+        Shared& x;
+        const int32_t* pos;
+        const int32_t* tree;
+        int rows, l1;
+        int64_t dma_prefix;
+        cudaStream_t st;
+        int g_idx = 0, used_buf = -1;
+        bool async = false;
+    };
+    int next_host_layer(int from, int l1) const;
+    void host_stage_prefix(HostKvStage& h, int l, int buf);
+    void host_stage_begin(HostKvStage& h, int l0);
+    void host_stage_layer(HostKvStage& h, int l, Prep& p);   // after attn_prep(p): p.kv becomes the staged copy
+    void host_stage_end(HostKvStage& h);                     // after that layer's attention
     // layers l0 .. l1 - 1 on the rows in x (x.act holds layer l0's attention input; after the last layer x.xn holds the
     // final norm's output, else x.act the next layer's attention input), on stream st
     void layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree = false, int64_t dma_prefix = 0,

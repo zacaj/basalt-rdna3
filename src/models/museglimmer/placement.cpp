@@ -193,6 +193,7 @@ int global_layers(const Geometry& g) {
 }
 
 bool prompt_aliases_two(const Geometry& g, int64_t context, KvType kv) {
+    if (g.q4k) return false;   // no prompt path (PromptPath::bytes), so no planes to stage in
     const size_t kd = (size_t) g.n_kv * g.hd;
     const size_t min_b = host_vmm_alias_bytes(g, context, kv);
     const size_t min_floats = (min_b + sizeof(float) - 1) / sizeof(float);
@@ -226,7 +227,8 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
             const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows,
                                                             core::vmm::supported() ? core::vmm::granularity() : 0, 0, -1, true, kv_host_vmm);
             const uint64_t need2 = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, 2) + res_b + conv_b;
-            alloc_slots = staging_fits(need2, free_b0, shape.plan, req.kv_floor) ? 2 : (n_sess == 1 ? 0 : 1);
+            // 0: one slot in the prompt path's planes, which a Q4_K pack has not got
+            alloc_slots = staging_fits(need2, free_b0, shape.plan, req.kv_floor) ? 2 : (n_sess == 1 && !g.q4k ? 0 : 1);
         }
     }
     std::optional<uint64_t> embd_pinnable = host_pinnable;

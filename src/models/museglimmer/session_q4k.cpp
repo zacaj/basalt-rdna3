@@ -33,7 +33,7 @@ void q4_product(const Q4Mat& m, const void* q8, float* y, int rows, cudaStream_t
 }
 }  // namespace
 
-void Session::body_q4k(int rows, int head, float* logits, bool tree) {
+void Session::body_q4k(int rows, int head, float* logits, bool tree, int64_t dma_prefix) {
     Shared& x = *x_;
     const int E = g_.n_embd, qd = g_.n_head * g_.hd, kd = g_.n_kv * g_.hd;
     const int32_t* tok = x.io;
@@ -72,6 +72,8 @@ void Session::body_q4k(int rows, int head, float* logits, bool tree) {
     float* const yg = yq + (size_t) x.R * qd;
     float* const yk = yg + (size_t) x.R * qd;
     float* const yv = yk + (size_t) x.R * kd;
+    HostKvStage host{x, pos, tree ? x.tree : nullptr, rows, g_.n_layers, dma_prefix, st};
+    host_stage_begin(host, 0);
     for (int l = 0; l < g_.n_layers; ++l) {
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
@@ -90,6 +92,7 @@ void Session::body_q4k(int rows, int head, float* logits, bool tree) {
         p.kv = kv_segs(l);
         p.tree = tree ? x.tree : nullptr;
         attn_prep(p, rows, st);
+        host_stage_layer(host, l, p);
         Attn a;
         a.q = x.qp, a.pos = pos, a.gate = yg, a.ld_gate = qd, a.sh = s, a.kv_type = m_.layer_kv_type(l);
         a.kv = p.kv;
@@ -105,6 +108,7 @@ void Session::body_q4k(int rows, int head, float* logits, bool tree) {
         if (is_prompt || a.flash) a.chunk_min = 128;
         if (is_prompt) a.lo_q = false;
         attn_rows(a, qd, rows, st);
+        host_stage_end(host);
         widen_bf16(static_cast<const uint16_t*>(x.act), x.mlp, (int64_t) rows * qd, st);
         quant(x.mlp, qd);
         product(w.q4_o, x.tmp);

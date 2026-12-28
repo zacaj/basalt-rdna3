@@ -4,6 +4,11 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [feat][kv][glimmer][mistral5] `--kv-resident host` on HIP (2026-12-28): `vmm::map_host` maps pinned host memory
+  into the card (`host_vmm_test`), and Glimmer's Q4_K path stages host layers as upstream's other packs do.  Glimmer is
+  bit-identical to the resident cache (17 prompts to 38k tokens, 64 drafted tokens each), about 1 GiB less VRAM at
+  180k, and much slower to decode at long context (141k: 77 -> 48 tok/s drafted, 26 -> 12 undrafted).  NemoChonk runs,
+  identity not shown yet (TODO.md).  Numbers: [plan-glimmer-kv-stream.md](plan-glimmer-kv-stream.md).
 - [x] [perf][prefill][qwen27] the dense engine's prompt products on the 16-bit GEMM for chunks of 2500 rows or more
   (2026-12-26; `BASALT_DENSE_PROMPT16_ROWS`, 0: off).  `code-25k` prompt +11.6%.  Shorter chunks stay on MMQ: each
   16-bit chunk converts all the weights.  See [plan-dense-gemm16.md](plan-dense-gemm16.md).

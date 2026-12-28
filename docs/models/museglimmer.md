@@ -114,6 +114,10 @@ quantize the rings too. Every reader decodes the cells to fp16 tiles for the sam
 quantized) and a tree window's kept path. A conversation on disk belongs to the cut that saved it: under another one its rings would lie
 in another order, so it is not used there and the prompt is read again.
 
+`--kv-resident host` keeps the global layers' cells in host memory and copies them to the card every decode window, so
+decode slows as the conversation grows. On a 7900 XT (HIP, int8, Q4_K pack, 141k tokens) drafted decode fell from 77 to
+48 tok/s and undrafted from 26 to 12; at 25k tokens, 72 to 63.
+
 For late corrections to a long tool result, `--late-edit-checkpoint` (off by default) saves the last complete
 4,096-token chunk boundary before the turn when it is still in the sliding rings. The boundary must cover at least
 8,192 new tokens and lie at most 4,096 tokens behind the completed read. The extra save copies the window state
