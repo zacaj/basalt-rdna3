@@ -12,6 +12,11 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
   (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
   BASE needs `experts` and `gguf`.
+- [x] [perf][prefill][mistral5] NemoChonk's BF16 prompt products (`gemm_xb`: the router, the decay projections) on
+  `gemm16` instead of the library (2026-12-28): 402 ms of kernel time -> about 60 in a 16.7k read (CLI 8394/8420 ->
+  7945/7977 ms), cold 25k served 2159-2161 -> 2250-2276.  Logprobs move by up to 0.27 from 512 tokens on; against
+  llama.cpp (15 prompts, 1000-2000 tokens) the new build is as close as the old (top-1 15/15, mean |dlogp| 0.067
+  against 0.073).
 - [x] [perf][prefill][mistral5] NemoChonk's prompt read was 9-12% slower after the upstream merge (2026-12-28):
   upstream's `panel_score_grid` gives the indexer scorer about one block per query panel on a 7900 XT, looping over
   every key tile (`idx_panel_scores_kernel` 446 -> 1045 ms in a 16.7k read).  HIP keeps a block per tile and panel and

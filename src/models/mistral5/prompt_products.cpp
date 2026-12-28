@@ -12,6 +12,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
+#include "basalt/prefill/gemm16.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
 #include "models/mistral5/experts.hpp"
@@ -122,6 +123,14 @@ void PromptPath::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* 
 // y [rows][ld_y] (+)= x [rows][K] . w^T on the BF16 tensor cores, FP32 accumulation.
 void PromptPath::gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, float* y, int64_t ld_y,
                          bool accumulate, cudaStream_t st) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // the 16-bit GEMM, as DenseGemm takes a BF16 product on RDNA3; the library where it does not fit
+    if (prefill::gemm16_fits(x, w, rows, n_out, K, accumulate ? 1.0f : 0.0f)) {
+        if (!prefill::gemm16(false, x, w, y, rows, n_out, K, ld_y, accumulate ? 1.0f : 0.0f, st))
+            throw std::runtime_error("mistral5 prompt bf16: the 16-bit GEMM did not run");
+        return;
+    }
+#endif
     const cublasHandle_t h = (cublasHandle_t) blas_;
     // after the stream, which resets a handle to the default pool this model's start shrinks (blas_own_workspaces)
     cublasSetStream(h, st);

@@ -104,9 +104,11 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   1.2x gain, against their ~2.25 for 1.56x, so a round costs ~1.7 plain tokens' time against ~1.45 (other card, quant
   and prompts: rough).
 - [ ] [perf][prefill][mistral5] CPU experts during the prompt read, as qwen4exp has (`prefill/cpu_experts.cpp`): the
-  CPU takes cold experts outside VRAM, sized to finish with the GPU's streaming.  mistral5's prompt path copies them
-  all to the card.  Try NemoChonk first (42% of experts on the card).  Gain not measured; the CPU rounds an expert
-  differently, so placement changes a row's bits.  Other models' prompt paths not checked (2026-12-26).
+  CPU takes cold experts outside VRAM, sized to finish with the GPU's streaming.  The 2026-12-27 merge brought
+  upstream's form of it (`prompt_routed.cpp`, `routed_pays`), off on HIP for the non-finite chunk (the merge item
+  above): fix that rather than write another.  Try NemoChonk first (42-46% of experts on the card).  Gain not
+  measured; the CPU rounds an expert differently, so placement changes a row's bits.  Other models' prompt paths not
+  checked (2026-12-26, 2026-12-28).
 - [ ] [perf][prefill][mistral5] Copy the next layer's experts ahead by a routing guess, as qwen4exp does
   (`prefill/ahead.cpp`: uses the link while it would idle; only for chunks below `stream_all_min()`).  Measure first how
   long the PCIe link idles in a NemoChonk prompt read (2026-12-26).
