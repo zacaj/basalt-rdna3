@@ -6,6 +6,7 @@
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/tq_cpu.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
+#include "dequant_forms.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

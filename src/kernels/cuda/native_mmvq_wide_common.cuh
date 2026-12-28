@@ -3,6 +3,7 @@
 #pragma once
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 #include "basalt/kernels/ptx_compat.cuh"
 
 #include <cuda_fp16.h>
@@ -11,8 +12,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::kernels::detail {
 
@@ -120,7 +119,7 @@ inline int wide_device_sms() {
 inline void wide_launch_check() {
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
-        throw std::runtime_error(std::string("native MMVQ wide launch: ") + cudaGetErrorString(err));
+        basalt::throw_runtime("native MMVQ wide launch: %s", cudaGetErrorString(err));
     }
 }
 

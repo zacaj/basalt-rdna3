@@ -108,6 +108,26 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [feat][kv][glimmer] KV streaming (`--kv-resident`) for Muse Glimmer on HIP (user, 2026-12-27: saving ~1 GiB of
   VRAM is worth it; upstream has added it).  Plan: [plan-glimmer-kv-stream.md](plan-glimmer-kv-stream.md).
 
+### After the 2026-12-27 upstream merge (f38916900)
+
+- [ ] Host virtual memory on HIP: `map_host` / `alloc_host` in `vmm.cpp` are stubs, so host KV falls back to pinned
+      memory. A probe showed `hipMemCreate` for host memory works. Once it does, Glimmer Q4_K (`body_q4k`) must honor
+      `dma_prefix` or refuse host KV.
+- [ ] Glimmer Q4_K: upstream's inline-picture prefill chunks (`PrefillImageSpan`) are not handled by `body_q4k`.
+- [ ] `dequant_bf16_test` uses the removed `dequant_f32` / `dequant_bf16`.
+- [ ] Upstream paths the merge turned off on HIP, each to port or make bit-exact: mistral5 routed reads
+      (`prompt_routed.cpp`: after decode windows, a 512-row chunk goes non-finite from the first routed block; cause not
+      found, `BASALT_M5_DENSE_MMQ` also hid it), the Q4_K / Q5_K multi-column row kernel (`launch_kq_rows`, other bits),
+      museglimmer's 8-row `attn_mma_kernel` (other bits, and 72 KB of LDS for an fp16 tree).
+- [ ] qwen4exp hyper-connection slicing (`hc_slice_tokens`) is off on HIP: sized to L2 it gave 256-token slices on the
+      7900 XT, ~1 s more on a 16.7k prompt (qwen4 and swift). A HIP slice size that helps, if any, is untried.
+- [ ] mistral5 (NemoChonk): draft acceptance fell after the merge (0.68 -> 0.61 on the 25k prompt, 0.67 -> 0.54 short;
+      generation ~11% slower with drafting). With drafting off both builds generate equally fast, so it is the numbers,
+      not kernel speed; the source of the change is not found.
+- [ ] Check the `BASALT_HIP_NO_CONTRACT_SOURCES` entries moved to upstream's successor files with the parity tests.
+- [ ] New upstream paths with no HIP body (they take the older path or refuse): INT8 `moe_iq` prefill, deepseek41
+      `index_weights_kernel`, the `qsa` prompt stream, the CUB panel screen in mistral5, the i8 planes dispatch.
+
 ## Deferred (parked on purpose)
 
 - [ ] [deferred][perf][prefill] `mul_mat_q` (src/prefill/mmq): dense 5120x2816x4096 is ~50 TOPS against ~92 raw int8 WMMA and

@@ -88,6 +88,8 @@ using cudaFunction_t = hipFunction_t;
 #define cudaHostRegisterMapped hipHostRegisterMapped
 #define cudaHostRegisterPortable hipHostRegisterPortable
 #define cudaMemoryTypeHost hipMemoryTypeHost
+#define cudaMemoryTypeUnregistered hipMemoryTypeUnregistered
+#define cudaGetErrorName hipGetErrorName
 #define cudaStreamCaptureModeThreadLocal hipStreamCaptureModeThreadLocal
 #define cudaStreamCaptureModeRelaxed hipStreamCaptureModeRelaxed
 #define cudaStreamCaptureModeGlobal hipStreamCaptureModeGlobal

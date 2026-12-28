@@ -30,9 +30,12 @@
 
 #include "native_mmvq_small.cuh"
 
+#include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/ptx_async.cuh"
 #include "basalt/kernels/q8_1_finite.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -40,7 +43,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
 
 namespace basalt::kernels {
 
@@ -75,18 +77,20 @@ __device__ __forceinline__ Q8Planes seg_planes(const Q8Planes& w, const SegArgs&
 __device__ __forceinline__ void qc_mma(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
     (void) (d[0] = 0, d[1] = 0, d[2] = 0, d[3] = 0), ::basalt::kernels::mma_m16n8k32_s8_acc(d[0], d[1], d[2], d[3], a0, a1, a2, a3, b0, b1);
 }
-__device__ __forceinline__ void qc_copy16(void* dst, const void* src) {
-    ::basalt::kernels::cp_async<16, false>((unsigned) __cvta_generic_to_shared(dst), src);
-}
-__device__ __forceinline__ void qc_copy8(void* dst, const void* src) {
-    ::basalt::kernels::cp_async<8, false>((unsigned) __cvta_generic_to_shared(dst), src);
-}
+__device__ __forceinline__ void qc_copy16(void* dst, const void* src) { ptx::cp_async_ca_16(dst, src); }
+__device__ __forceinline__ void qc_copy8(void* dst, const void* src) { ptx::cp_async_ca_8(dst, src); }
 // four 8 x 16-byte matrices of shared memory, lane L naming row L % 8 of matrix L / 8: an m16n8k32 int8 A fragment
 __device__ __forceinline__ void qc_ldsm_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* p) {
+#if defined(__HIP_PLATFORM_AMD__)
     ::basalt::kernels::ldsm_x4(r0, r1, r2, r3, (unsigned) __cvta_generic_to_shared(p));
+#else
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(ptx::smem_u32(p)));
+#endif
 }
-__device__ __forceinline__ void qc_commit() { ::basalt::kernels::cp_async_commit(); }
-template<int N> __device__ __forceinline__ void qc_wait() { ::basalt::kernels::cp_async_wait<N>(); }
+__device__ __forceinline__ void qc_commit() { ptx::cp_async_commit(); }
+template<int N> __device__ __forceinline__ void qc_wait() { ptx::cp_async_wait<N>(); }
 #endif
 __device__ __forceinline__ float qc_out(float v, float softcap) { return softcap > 0.0f ? softcap * tanhf(v * (1.0f / softcap)) : v; }
 
@@ -392,15 +396,9 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
 
 template<int CT, int CG, int RW, int MT, class W>
 void launch_q8p_chain_as(const W& w, const SegArgs& a, int tiles, int n_in, int ncols, cudaStream_t s, float softcap) {
-    static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (!raised[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(native_q8p_chain_kernel<CT, CG, RW, MT, W>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 kQcSmemBytes<CT, CG, RW>) != cudaSuccess)
-            throw std::runtime_error("native MMVQ: shared-memory opt-in failed");
-        raised[dev].store(true, std::memory_order_release);
-    }
+    if (cuda_launch::ensure_dynamic_smem<native_q8p_chain_kernel<CT, CG, RW, MT, W>>(kQcSmemBytes<CT, CG, RW>) !=
+        cudaSuccess)
+        basalt::throw_runtime("native MMVQ: shared-memory opt-in failed");
     constexpr int COLS = 8 * CT * CG;
     launch_pdl(native_q8p_chain_kernel<CT, CG, RW, MT, W>, dim3(unsigned((ncols + COLS - 1) / COLS), unsigned(tiles)), dim3(32 * CG * RW / MT),
                kQcSmemBytes<CT, CG, RW>, s, w, a, n_in, ncols, softcap);
@@ -417,17 +415,7 @@ void launch_q8p_chain_wide(const W& w, const SegArgs& a, int shape, int tiles, i
 }
 
 // The card's SMs, once per device
-int sm_count() {
-    static std::atomic<int> sms[64];
-    int dev = 0;
-    cudaGetDevice(&dev);
-    int n = sms[dev].load(std::memory_order_relaxed);
-    if (n == 0) {
-        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
-        sms[dev].store(n, std::memory_order_relaxed);
-    }
-    return n;
-}
+int sm_count() { return cuda_launch::device_sms(); }
 
 // The segments' (up to 3) rows for ncols columns, in the order above: 4 rows a block up to 3 columns, 32 x 8 up to 8,
 // 32 x 16 up to 16, else the widest of 128 x 64, 64 x 64 and 64 x 32 whose blocks fill the card, or 32 x 64 (a small
@@ -438,7 +426,6 @@ int sm_count() {
 void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, const Q81Block* const* x, float* const* y, int n_seg, int n_in,
                       int ncols, cudaStream_t s, float softcap, bool tiles = false) {
     const bool gemv = ncols <= 3 && !tiles;
-    if (n_in % 256 != 0) throw std::invalid_argument("native MMVQ: Q8_0 planes need K a multiple of 256");
 #if defined(__HIP_PLATFORM_AMD__)
     if (!gemv) {   // the tensor-core blocks have no AMD body: each segment alone, 3 columns a launch (the same bits)
         for (int i = 0; i < n_seg; ++i) {
@@ -462,6 +449,7 @@ void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, cons
         return;
     }
 #endif
+    if (n_in % 256 != 0) basalt::throw_invalid("native MMVQ: Q8_0 planes need K a multiple of 256");
     // shape: 0 = 128 x 64, 1 = 64 x 64, 2 = 64 x 32, 3 = 32 x 64 (rows x columns)
     int shape = 3;
     if (ncols > 16) {
@@ -487,9 +475,9 @@ void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, cons
         a.n_out[i] = n_out[k];
         a.x[i] = x[k];
         a.y[i] = y[k];
-        if (((uintptr_t) x[k] & 15) != 0) throw std::invalid_argument("native MMVQ: Q8_1 columns must be 16-byte aligned");
+        if (((uintptr_t) x[k] & 15) != 0) basalt::throw_invalid("native MMVQ: Q8_1 columns must be 16-byte aligned");
     }
-    if (gemv && !one) throw std::invalid_argument("native MMVQ: the four-row blocks take one matrix's segments");
+    if (gemv && !one) basalt::throw_invalid("native MMVQ: the four-row blocks take one matrix's segments");
     if (gemv) {
         switch (ncols) {
         case 1: launch_pdl(native_q8p_chain_gemv_kernel<1>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;

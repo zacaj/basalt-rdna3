@@ -1,5 +1,8 @@
 # Plan: rebase `zac` onto `upstream/main`
 
+**Superseded (2026-12-27): upstream was merged, not rebased.** See "How upstream is integrated" in
+[README.md](README.md).  Kept for the conflict analysis.
+
 Status: for review, 2026-12-27.  Not started.
 
 ## Size

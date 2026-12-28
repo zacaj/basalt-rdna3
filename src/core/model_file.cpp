@@ -129,6 +129,7 @@ struct JsonParser {
     const char* end;
     const char* begin;
     std::string err;
+    const std::function<bool(const std::string&)>& keep;
 
     bool fail(const char* what) {
         if (err.empty()) err = std::string(what) + " at byte " + std::to_string((size_t) (p - begin));
@@ -236,7 +237,7 @@ struct JsonParser {
         v.f = std::strtod(tok.c_str(), nullptr);
         return true;
     }
-    bool value(Json& v, int depth, size_t keep = Json::kJsonArrayKeep) {
+    bool value(Json& v, int depth, size_t array_keep = Json::kJsonArrayKeep) {
         if (depth > 64) return fail("nesting too deep");
         ws();
         if (p >= end) return fail("unexpected end");
@@ -258,7 +259,7 @@ struct JsonParser {
                 // the trellis experts' rotation signs (prism.hadamard.*, thousands of items) are read whole
                 if (!value(child, depth + 1, key.rfind("prism.", 0) == 0 ? Json::kJsonArrayKeepWhole : Json::kJsonArrayKeep))
                     return false;
-                v.members[std::move(key)] = std::move(child);
+                if (depth || !keep || keep(key)) v.members[std::move(key)] = std::move(child);
                 ws();
                 if (p < end && *p == ',') { ++p; continue; }
                 if (p < end && *p == '}') { ++p; return true; }
@@ -273,7 +274,7 @@ struct JsonParser {
             for (;;) {
                 Json child;
                 if (!value(child, depth + 1)) return false;
-                if (v.items.size() < keep) v.items.push_back(std::move(child));
+                if (v.items.size() < array_keep) v.items.push_back(std::move(child));
                 ++v.count;
                 ws();
                 if (p < end && *p == ',') { ++p; continue; }
@@ -292,8 +293,9 @@ struct JsonParser {
 
 }  // namespace
 
-bool parse_json(const char* text, size_t n, Json& out, std::string& err) {
-    JsonParser ps{text, text + n, text, {}};
+bool parse_json(const char* text, size_t n, Json& out, std::string& err,
+                const std::function<bool(const std::string&)>& keep) {
+    JsonParser ps{text, text + n, text, {}, keep};
     out = Json{};
     if (!ps.value(out, 0)) { err = "json: " + ps.err; return false; }
     ps.ws();

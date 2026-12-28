@@ -30,8 +30,8 @@ of other Glimmer rewrites, so they do not cherry-pick on their own.
 1. **Probe** host VMM on gfx1100: map, grow in pieces, read and write from a kernel, copy rate.  If it fails, the
    fallback is whole host layers in `hipHostAlloc` memory (a flat mapped pointer, full context up front).
 2. **`core/vmm.cpp` on HIP**: the host functions, with their tests.  Needed by upstream's code whichever way it comes.
-3. **Rebase onto upstream** ([plan-upstream-rebase.md](plan-upstream-rebase.md)).  Its own project.
-4. **Glimmer streaming on HIP** after the rebase: the kernels upstream added or changed for host layers, the flag, and
+3. **Merge upstream** (done 2026-12-27, f38916900).
+4. **Glimmer streaming on HIP** after the merge: the kernels upstream added or changed for host layers, the flag, and
    the Q4_K route's K/V views.  Output bitwise the resident cache's (as upstream requires), decode speed measured at
    long context.
 
