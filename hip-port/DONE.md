@@ -12,6 +12,12 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
   (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
   BASE needs `experts` and `gguf`.
+- [x] [bug][mistral5][serve] Drafted NemoChonk crashed with 2 or more running slots (found 2026-12-29 by the slot sweep:
+  `SIGABRT in batch window`, a GPU page fault).  A merge-integration bug: upstream's `history_flush` embedded the queued
+  MTP history rows with `embed_rows`, the BF16 kernel, and the thin pack's embedding is Q4_K.  Large token ids read
+  past the table (the fault), small ones gave the drafter garbage.  It now calls `embed_plain`.  2 slots, `code` /
+  `code-25k` all slots: 154 / 145 tok/s (before the merge 139-154 / 136), acceptance as before.
+  `session_tp2_draft.cpp` makes the same BF16 assumption: two-card TP2 only, NVIDIA, not touched.
 - [x] [perf][qwen4] Which qwen4exp-only paths should move to common code (read through 2026-12-29, nothing built):
 
   | path | who has it | worth moving? |

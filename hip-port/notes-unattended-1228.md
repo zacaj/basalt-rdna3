@@ -42,3 +42,6 @@ PENDING.
     attempted (needs a different allocation or HSA copies; ~10 ms of 34 a window at best).  `copyprobe/`.
 --. **qwen4-only paths to share**: DONE as a read-through (table in DONE); the one not already on the list is moving
     inkling2 onto `prefill::DenseGemm`.
+!!  **Drafted NemoChonk at 2+ slots crashed** (GPU page fault), since the upstream merge.  FIXED and committed
+    (`history_flush` embedded Q4_K rows as BF16).  Upstream has no Q4_K embedding path there; `session_tp2_draft.cpp`
+    would need the same if TP2 ever ran a thin pack.  `crash/`.
