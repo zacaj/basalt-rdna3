@@ -12,9 +12,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
       256-column blocks (K 1280, 2304, 6144) and no model on disk has one (3, 6, 12, 16, 48; 16, 26, 78; 2, 8, 16).  The
       8-row kernel only serves batched segments of over 4 rows and 4096 keys, which would go to the flash kernel if the
       batched-reply item below is fixed that way.
-- [ ] mistral5 (NemoChonk): draft acceptance fell after the merge (0.68 -> 0.61 on the 25k prompt, 0.67 -> 0.54 short;
-      generation ~11% slower with drafting). With drafting off both builds generate equally fast, so it is the numbers,
-      not kernel speed; the source of the change is not found.
 - [ ] New upstream paths with no HIP body (they take the older path or refuse): INT8 `moe_iq` prefill, deepseek41
       `index_weights_kernel`, the `qsa` prompt stream, the CUB panel screen in mistral5, the i8 planes dispatch.
 - [ ] [perf][decode][qwen4] native packs (thin, spliced, trellis) never have the GPU read missed experts over PCIe:

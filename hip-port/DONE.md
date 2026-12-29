@@ -12,6 +12,11 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
   (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
   BASE needs `experts` and `gguf`.
+- [x] [bug][mtp][mistral5] NemoChonk draft acceptance fell after the merge (0.66 -> 0.62 served; 2026-12-28).  Upstream's
+  keys-only shortcut in `sdsa_keys` skipped the query rows of the QKV weight as MXFP8 rows; a thin pack's K-quants are
+  another size, so every row the drafter's cache got from accepted tokens was wrong.  Served `code` / `code-25k`, two
+  starts each, pre-merge / merged / fixed: acceptance 0.664 / 0.617 / 0.665, tokens a window 2.15 / 1.97 / 2.23, tok/s
+  114 / 109 / 119.  The fix matches the full product token for token.  Upstream has the same code.
 - [x] `BASALT_HIP_NO_CONTRACT_SOURCES` against upstream's successor files (2026-12-28): every unit that compiles the
   shared MoE code is listed; `iq_*`, `mmvq_multi`, `dec_moe_*`, `mistral5_{kernels,sdsa}` parity fail only on the known
   `dec_moe_parity_kq` peer-math rows (31) and the new EXL3 `v8_dev` cases.
