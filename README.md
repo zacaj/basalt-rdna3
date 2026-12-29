@@ -94,7 +94,9 @@ python3 tools/convert/museglimmer_vision_graft.py --mmproj mmproj-Muse-Glimmer-1
     --config Muse-Glimmer-1.5-30B-config --into Glimmer.basalt --undo-dir glimmer-vision-undo
 ```
 
-IQ3_XXS takes 2.4 GiB less VRAM than Q4_K (13.0 against 15.4 GiB at 32k context) and matches llama.cpp as closely, but drafts at about two thirds of the speed (50 against 79 tok/s on `code`, 38 against 57 on prose): its drafted windows multiply eight columns a kernel call, where Q4_K has one kernel for the window. Without drafting it is slightly faster (35 against 32 tok/s); prompts read at the same speed.
+A smaller GGUF saves VRAM (IQ3_XXS: 13.0 against 15.4 GiB at 32k context) and matches llama.cpp as closely. The GGUF types Q2_K to Q6_K, IQ1, IQ2, IQ3 and IQ4_XS may be mixed, Q8_0 too, with a Q4_K or BF16 embedding. Without drafting they decode slightly faster than Q4_K (35 against 32 tok/s); drafted they are slower on short contexts (IQ3_XXS 70 / 49 / 64 tok/s on `code` / `prose` / `code-25k`, GSQ-RCO IQ3_S 62 / 51 / 65, Q4_K 82 / 57 / 70; `spec 12`). Prompts read at the same speed.
+
+There is no EXL3 path for Muse Glimmer. An EXL3 release can be run by decoding it to a BF16 GGUF and requantizing that with `llama-quantize --pure` to Q4_K (a second quantization step, so slightly worse than the EXL3 original). `--pure` matters on a 20 GB card: plain `Q4_K` means Q4_K_M, whose Q6_K tensors add 1.2 GiB, too much to fit beside the drafter and the image encoder.
 
 Inkling 2 Mini runs best with incoai's DFlash2 drafter in place of the DSpark drafter: one request at a time, 116 against 114 tok/s on `code` and 88 against 85 on prose; two at once (`max-running` 2), 136 against 131 and 94 against 88 in total. With two requests on prose, drafting off is faster still (118):
 

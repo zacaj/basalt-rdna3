@@ -68,3 +68,12 @@ PENDING.
 ## qwen27 PROMPT16 threshold (2026-12-29) - done
 - Crossover is now between 256 and 384 rows (was ~2500 with 8 MiB slices).  Default set to 384.  Data: `$S/p16/`,
   odd-length identity check `$S/odd/` (`$S` = ~/tmp/llama-ab/basalt-unattended-1228).
+
+## Glimmer uncensored EXL3 (2026-12-29) - done
+- Decoder written for this (`$S/exl3/exl3glm.py`, not in the repo), tensor mapping checked against meta's Q4_K
+  (correlation 0.98-0.99).  GGUF -> pack -> `museglimmer_vision_graft.py` (the EXL3 config folder is refused by the
+  graft: use the release config folder `Muse-Glimmer-1.5-30B-config`).
+- `llama-quantize Q4_K` = Q4_K_M; `--pure` needed (see DONE).
+- With vision: max-running 2 and 4 refuse to load even at 100k context (3335 MiB needed, 3084 available).  The config
+  has 1 slot at 250k; without "vision" 4 slots should fit as the usual Glimmer pack does (not tried).
+- The EXL3 download (17 GB, `/var/mnt/3TB-D/models/Muse-Glimmer-1.5-30B-Uncensored-exl3-SC-4.0bpw/`) can be deleted.

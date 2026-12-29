@@ -12,6 +12,13 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
   (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
   BASE needs `experts` and `gguf`.
+- [x] [glimmer][exl3] Muse-Glimmer-1.5-30B-Uncensored (Honkware, EXL3 4.0bpw) runs as a Q4_K pack with DFlash and
+  vision (2026-12-29): `llm basalt glimmer-uncensored` (local config).  No EXL3 path for this model: decoded to a BF16
+  GGUF and requantized with `llama-quantize --pure ... Q4_K` (plain `Q4_K` is Q4_K_M, 1.16 GiB bigger: too big with
+  drafter + vision).  Files in `/var/mnt/3TB-D/models/` (`...Uncensored-exl3sc4-Q4_K.gguf`, `...-Q4K-dflash-vision.basalt`).
+  Greedy basalt vs llama.cpp on the GGUF: 9/15 prompts identical for 48 tokens, the rest near-ties.  Pictures and chat
+  work.  `spec 12`: code 82.7, prose 58.5, code-25k 57-120 tok/s (follows the draft acceptance, 0.26-0.55).  With vision
+  the VRAM reserve is 1591 MiB, so 250k context fits with 1 slot only.
 - [x] [perf][prefill][qwen27] `BASALT_DENSE_PROMPT16_ROWS` re-measured with the 64 MiB conversion slices
   (2026-12-29): default 2500 -> 384.  Served prompt chunks on the 27B, ms, MMQ / 16-bit: 192 rows 257 / 339, 256
   351 / 354, 384 485 / 465, 512 823 / 690, 1024 1259 / 984, 2048 2417 / 1889, 4096 4912 / 3861.  Real-text prompts of
