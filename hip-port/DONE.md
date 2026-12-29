@@ -12,6 +12,11 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
   (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
   BASE needs `experts` and `gguf`.
+- [x] [perf][decode][qwen4] Should HIP turn the device-planned MoE tail off to get PCIe expert reads?  No (2026-12-29,
+  7900 XT + 265K, MTP, one slot, `code` 6 x 600 / `prose` 4 x 600, 2 server starts, IQ3_XXS thin packs, sampled).
+  Flash-Next: default 97, 96 / 75, 76 tok/s; `dm_tail=0` 79, 80 / 65, 61 (6-7% of routed experts over PCIe);
+  `dm_tail=0,pcie_admit=1` 83, 80 / 66, 67 (4.8% over PCIe, hit 96.0 -> 97.0%).  So the host plan costs ~18% and
+  admission wins back little of it.  Qwen4-35B holds every expert in VRAM here: all three alike (186 / 124).
 - [x] [perf][correctness][glimmer] Batched segments take the flash attention kernel, as lone windows do (2026-12-28; was
   the deferred "flash attention for batched segments").  2 undrafted slots are bit-identical to solo now (all differed).
   All slots' tok/s, `batch_identity` 300 tokens, 2 / 4 / 8 slots: undrafted 39 / 68 / 112 -> 46 / 80 / 127, `spec 12`

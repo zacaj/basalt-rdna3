@@ -33,3 +33,5 @@ PENDING.
 23. **Glimmer batched != solo**: PARTLY DONE.  Segments now take the flash kernel (2 undrafted slots identical,
     batched speed +7 to +18%).  The rest is the Q4_K window WMMA (exact with it off, at half speed: your call) and
     something else when drafting.  `bid.sh`, `bid2.sh`, `bid-*.json`.
+6/7. **PCIe expert reads on HIP**: DONE, not worth it: `dm_tail=0` is ~18% slower than the default on Flash-Next, and
+    `pcie_admit` wins back 0-4%.  `pcie.sh`, `pcie-*.log`.

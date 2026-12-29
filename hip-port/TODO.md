@@ -18,21 +18,12 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
       go through MMQ; the CUB screen needs a 2048-row chunk and a 512k or 1M key bucket (past the configs' 200k); the
       stream scorer runs only above 16384 score blocks (~65k tokens), where Qwen4 / Flash-Next prompts take
       `qsa_block_scores_bf16`: the one of these that may cost something, not measured.
-- [ ] [perf][decode][qwen4] native packs (thin, spliced, trellis) never have the GPU read missed experts over PCIe:
-  decode shows `pcie=0.0%`.  Cause: the device-planned MoE tail marks each routed expert as VRAM or CPU only, and
-  `ExpertDispatch` takes the PCIe share only in its host-planned branch.  `--exp dm_tail=0` turns the tail off:
-  a Gyro (TQ2_T) Flash-Next thin pack went 34 -> 41.5 t/s with 4-9% of routed experts over PCIe (RTX 5060 Ti + 8-core
-  Zen+, CUDA, 2026-12-24, MTP, 8 x 500 tokens).  An IQ3_XXS Flash-Next thin pack went 45.5 -> 49.3 t/s
-  (7-12% over PCIe; 32k context).  Still to do: teach the device plan the PCIe share, or pick the host
-  plan by itself where it is faster.  Not measured on HIP or on a fast CPU.  STQ's per-expert layout is excluded from
-  the PCIe share as well (`has_per_expert`).
-- [ ] [perf][decode][qwen4] `--exp pcie_admit=1` (with `dm_tail=0`): an expert read over PCIe takes a less used one's VRAM
-  slot, beside the swap rounds (`=2`: in their place).  Gyro (TQ2_T) Flash-Next thin pack, 4 server starts each, 8 x 500
-  tokens, MTP, RTX 5060 Ti + 8-core Zen+, CUDA, 2026-12-24: 42.0 -> 49.8 t/s, CPU share of routed experts 11.8 -> 10.4%.
-  `=2` gained only 3%; `pcie_admit_margin` 0 is like the default 0.5, 4 and up lose the gain, `adapt-decay` 0.97 loses it.
-  Long prompts answer correctly; their decode rate was not measured properly.  Still to do before it can be a default:
-  greedy and quality checks (the GPU and CPU round differently, so placement changes a row's bits), an IQ pack, a fast
-  CPU, more than one slot or card, and a HIP build.
+- [ ] [deferred][perf][decode][qwen4][nas] PCIe expert reads for native packs, CUDA only now (measured on HIP
+  2026-12-29, `hip-port/DONE.md`: no use on this box).  On the NAS (RTX 5060 Ti + 8-core Zen+, 2026-12-24) `--exp
+  dm_tail=0` (the host plan, which reads over PCIe) went 34 -> 41.5 t/s on a Gyro Flash-Next thin pack and 45.5 -> 49.3
+  on IQ3_XXS, and `pcie_admit=1` on top 42.0 -> 49.8.  Still to do there: teach the device plan the PCIe share or pick
+  the host plan by itself where it is faster; before `pcie_admit` is a default, greedy and quality checks, an IQ pack,
+  more than one slot or card.  STQ's per-expert layout is excluded from the PCIe share (`has_per_expert`).
 - [ ] [perf][decode][exl3][qwen4] the STQ packs with a rate per expert (2.0 and 3.0 bpw, spliced `-same-*` packs) miss
   far more than their slot count implies: with the same experts asked into VRAM (shipped profile) the hit rate is 77-78%
   against 89% at 5,900 and 32-38% against 55-57% at 1,024, and decode falls to about half on the short code and edit
