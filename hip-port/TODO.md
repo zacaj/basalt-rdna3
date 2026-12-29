@@ -65,10 +65,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   `ROC_ACTIVE_WAIT_TIMEOUT`.  Next: HIP events at the `wmma -> add_norm -> rms -> quantize` boundaries inside the engine
   (confirm unprofiled, then bisect); and one run with `squint-igpu-mirrors` stopped (**you**: it blanks or freezes the
   mirrored screens, so I did not).
-- [ ] [perf][decode] Other models' drafted windows could use `native_wmma_window` (the GGUF-type WMMA kernel, 2026-12-29,
-  wired into Glimmer's `q4_product` only): callers of `native_mmvq` / `iq_mmvq` with more than 2 columns are in the
-  deepseek41 attention and DSpark paths, qwen4exp's MTP, hy4flash and glm5next.  Its sums run in another order than the
-  one-column kernels', so each needs its own drafted against `spec 0` check.
 - [ ] [perf][prefill][mistral5] NemoChonk prompt scan: `gdp_scan_prompt_kernel` is 9.4% of prefill kernel time (CLI,
       16.7k tokens, 2026-12-24).  The window path's `gdp_scan` measured 2.2 ms against its 3.3 (2048 rows x 24 heads,
       2026-12-20): give `gdp_scan` a conv row stride and use it on the HIP prompt path in place of `gdp_gram` +

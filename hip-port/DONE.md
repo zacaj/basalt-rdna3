@@ -12,6 +12,12 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
   (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
   BASE needs `experts` and `gguf`.
+- [x] [perf][decode] `native_wmma_window` in other models' drafted windows: **not taken** (2026-12-29).  Tried on the
+  dense engine (qwen3.6-27B IQ4_XS): `code` 70 -> 77 tok/s, `prose` and `code-25k` level, but drafted output stops
+  being bit-identical to `spec 0` (today 10/10 prompts x 64 tokens match to the bit; with it up to 0.17 in logprob, two
+  replies part) and the draft rate falls 67 -> 62%.  The other engines named keep the same property (qwen4exp says so
+  in `verify/projection.cpp`), so the same applies.  **Your call** if 10% on code is worth it anywhere.  Glimmer's GGUF
+  packs, which do use the kernel, never had the property: drafted differs from `spec 0` with `BASALT_GGUF_WMMA=0` too.
 - [x] [serve] Expert placement reaches `bench.py` (2026-12-29): basalt sent nothing.  `basalt_effective.experts` in a
   reply now has `total`, `vram_slots`, `vram_pct`, `ram_gib`, `ssd`, `ssd_gib` (and the hit and PCIe shares);
   `bench.py` prints "Experts in VRAM" / "Experts in RAM: X GiB (N on disk only)".  The `bench.py` half is in
