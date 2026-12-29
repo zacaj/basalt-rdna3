@@ -251,8 +251,13 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         const bool tc_used = tc_scr && gdp_scan_tc_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_, tc_scr, tc_bytes);
         if (prompt_) prompt_->note_gdp_tc(tc_used);
         if (!tc_used) {
+#if defined(__HIP_PLATFORM_AMD__)
+            // gdp_scan_prompt's body here is a plain-load port of a TMA kernel: the window's scan is faster on the 7900 XT
+            gdp_scan(w.proj, ab, lab, st, st, rows, s, w.go, stream_, P);
+#else
             gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
             gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
+#endif
         }
     }
     const bool chunk = w.prompt_rows(rows);

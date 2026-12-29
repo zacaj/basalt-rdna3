@@ -12,6 +12,12 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
   (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
   BASE needs `experts` and `gguf`.
+- [x] [perf][prefill][mistral5] NemoChonk prompt scan (2026-12-29): the HIP prompt path now uses the window's
+  `gdp_scan` (given a conv row stride) in place of `gdp_gram` + `gdp_scan_prompt`.  Cold reads: 4.5k tokens 2273 ->
+  2183 ms, 9k 4109 -> 3917, 17k 8072 -> 7769 (+4-5%).  Strided and packed scans are bit-identical
+  (`mistral5_kernels_parity`).  Greedy output differs from before (another summation order).  Neither version is
+  bit-exact drafted against `spec 0` or cold against a cached prefix; over 12 prompts they are alike (3 of 12 replies
+  part either way, mean logprob gap 0.011).  Strata's wave kernel: not looked at again.
 - [x] [perf][decode] `native_wmma_window` in other models' drafted windows: **not taken** (2026-12-29).  Tried on the
   dense engine (qwen3.6-27B IQ4_XS): `code` 70 -> 77 tok/s, `prose` and `code-25k` level, but drafted output stops
   being bit-identical to `spec 0` (today 10/10 prompts x 64 tokens match to the bit; with it up to 0.17 in logprob, two

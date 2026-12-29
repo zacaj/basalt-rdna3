@@ -65,11 +65,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   `ROC_ACTIVE_WAIT_TIMEOUT`.  Next: HIP events at the `wmma -> add_norm -> rms -> quantize` boundaries inside the engine
   (confirm unprofiled, then bisect); and one run with `squint-igpu-mirrors` stopped (**you**: it blanks or freezes the
   mirrored screens, so I did not).
-- [ ] [perf][prefill][mistral5] NemoChonk prompt scan: `gdp_scan_prompt_kernel` is 9.4% of prefill kernel time (CLI,
-      16.7k tokens, 2026-12-24).  The window path's `gdp_scan` measured 2.2 ms against its 3.3 (2048 rows x 24 heads,
-      2026-12-20): give `gdp_scan` a conv row stride and use it on the HIP prompt path in place of `gdp_gram` +
-      `gdp_scan_prompt`.  Expected ~3% (under the 5% bar, small change).  Strata's wave kernel only if the scan is still
-      over 5% after that.  Nothing built or measured yet: see [plan-nemo-scan.md](plan-nemo-scan.md).
 - [ ] [correctness][mistral5] the prompt read is not bit-identical across chunk lengths: greedy `spec 0` output on
   `data/bench/prefill.ids` differs between a 16384 and a 4096 chunk (2026-12-26, repeatable per length, also on a binary
   from before the 16-bit dense products).  Not localized; see the output identity notes in CLAUDE.md.  A cached prefix

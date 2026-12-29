@@ -217,7 +217,7 @@ void gdp_conv_prompt(float* proj, int64_t ld, const float* w, float* state, int 
 /// along k_j by beta_j; the row's output is state . q / sqrt(kGdpK) into out [rows][heads][kGdpV] (null: none). conv and
 /// ab as gdp_prep leaves them.
 void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
-              const GdpShape& s, float* out, void* stream);
+              const GdpShape& s, float* out, void* stream, int64_t ld_conv = 0);   // conv rows ld_conv apart (0: packed)
 /// Replay the kept prefix of a window in place across the layers, each with kRows of conv and ab records.
 void gdp_commit(const float* conv, const float* ab, float* state, int layers, int kept, const GdpShape& s, void* stream);
 /// A prompt slice's records for gdp_scan_prompt: per row and head the decay, the betas, the inner products k_i . k_j (i < j,

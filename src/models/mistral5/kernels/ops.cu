@@ -617,7 +617,7 @@ void gdp_prep(float* conv, float* ab, int64_t ld_ab, const float* a_log, const f
 }
 
 void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
-              const GdpShape& s, float* out, void* stream) {
+              const GdpShape& s, float* out, void* stream, int64_t ld_conv) {
     if (rows <= 0) return;
     const int warps = s.heads * kGdpV;
     const dim3 grid((unsigned) ((warps + kScanWarps - 1) / kScanWarps));
@@ -625,11 +625,11 @@ void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* st
     switch (s.n) {
     case 1:
         bk::launch_pdl(gdp_scan_kernel<1>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
-                       s.heads, out);
+                       s.heads, out, ld_conv);
         break;
     case 2:
         bk::launch_pdl(gdp_scan_kernel<2>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
-                       s.heads, out);
+                       s.heads, out, ld_conv);
         break;
     case 3: {
         // A multi-row scan keeps two sets of inputs live. Four warps per
@@ -637,15 +637,15 @@ void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* st
         constexpr int W = 4;
         if (rows > 1)
             bk::launch_pdl(gdp_scan_kernel<3, W>, dim3((warps + W - 1) / W), dim3(W * 32), 0, st, conv, ab, ld_ab,
-                           state, state_out, rows, s.heads, out);
+                           state, state_out, rows, s.heads, out, ld_conv);
         else
             bk::launch_pdl(gdp_scan_kernel<3>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
-                           s.heads, out);
+                           s.heads, out, ld_conv);
         break;
     }
     case 4:
         bk::launch_pdl(gdp_scan_kernel<4>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
-                       s.heads, out);
+                       s.heads, out, ld_conv);
         break;
     default: basalt::throw_runtime("mistral5 gdp_scan: 1 to 4 Householder steps");
     }

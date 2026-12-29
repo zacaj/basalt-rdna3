@@ -29,12 +29,12 @@ constexpr int kScanWarps = 8;
 template <int N, int Warps = kScanWarps>
 __device__ __forceinline__ void scan_rows(const float* __restrict__ conv, const float* __restrict__ ab, int64_t ld_ab,
                                           const float* state, float* state_out, int rows, int heads,
-                                          float* __restrict__ out) {
+                                          float* __restrict__ out, int64_t ld_conv = 0) {   // 0: conv rows packed
     const int lane = threadIdx.x & 31;
     const int gw = blockIdx.x * Warps + (threadIdx.x >> 5);   // head * kGdpV + v
     if (gw >= heads * kGdpV) return;
     const int h = gw / kGdpV, v = gw % kGdpV;
-    const int cols = heads * kGdpK + heads * N * kGdpK + heads * N * kGdpV;
+    const size_t cols = ld_conv ? (size_t) ld_conv : (size_t) heads * ((N + 1) * kGdpK + N * kGdpV);
     const float* srow = state + ((size_t) h * kGdpV + v) * kGdpK;
     float* orow = state_out + ((size_t) h * kGdpV + v) * kGdpK;
     float s[4];
@@ -71,9 +71,9 @@ __device__ __forceinline__ void scan_rows(const float* __restrict__ conv, const 
 template <int N, int Warps = kScanWarps>
 __global__ void __launch_bounds__(Warps * 32)
 gdp_scan_kernel(const float* __restrict__ conv, const float* __restrict__ ab, int64_t ld_ab, const float* state,
-                float* state_out, int rows, int heads, float* __restrict__ out) {
+                float* state_out, int rows, int heads, float* __restrict__ out, int64_t ld_conv) {
     bk::pdl_wait();
-    scan_rows<N, Warps>(conv, ab, ld_ab, state, state_out, rows, heads, out);
+    scan_rows<N, Warps>(conv, ab, ld_ab, state, state_out, rows, heads, out, ld_conv);
 }
 
 // The kept prefix is the same for every layer. Replay the layers together without writing the window's outputs.

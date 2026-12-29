@@ -290,6 +290,18 @@ void test_gdp() {
                  d_o1 + (size_t) r * H * kGdpV, nullptr);
     expect(host(d_o1, oref.size()) == out, "gdp_scan row by row is bitwise the call");
     expect(host(d_S1, S.size()) == host(d_S, S.size()), "gdp_scan state row by row is bitwise the call");
+    {   // conv rows farther apart than they are wide, as a prompt slice's projections are
+        const size_t wide = (size_t) C + 37;
+        float* d_wide = zeros<float>((size_t) R * wide);
+        for (int r = 0; r < R; ++r) cudaMemcpy(d_wide + (size_t) r * wide, d_conv + (size_t) r * C, (size_t) C * sizeof(float), cudaMemcpyDeviceToDevice);
+        float* d_S2 = zeros<float>(S.size());
+        cudaMemcpy(d_S2, S0.data(), S0.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemset(d_o1, 0, oref.size() * sizeof(float));
+        gdp_scan(d_wide, d_ab, ABW, d_S2, d_S2, R, s, d_o1, nullptr, (int64_t) wide);
+        expect(host(d_o1, oref.size()) == out, "gdp_scan over strided conv rows is bitwise the packed one");
+        expect(host(d_S2, S.size()) == host(d_S, S.size()), "gdp_scan state over strided conv rows");
+        cudaFree(d_wide), cudaFree(d_S2);
+    }
 
     // Alternate the multi-row launch and its single-row tail on the same state.
     cudaMemcpy(d_S1, S0.data(), S0.size() * sizeof(float), cudaMemcpyHostToDevice);
