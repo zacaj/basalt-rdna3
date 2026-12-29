@@ -65,6 +65,10 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   `ROC_ACTIVE_WAIT_TIMEOUT`.  Traced again the same day, 1 slot, share of the decode window in gaps over 1 ms (most common length): Glimmer Q4_K
   51% (6 ms), Glimmer GSQ-RCO IQ3_S 43% (5.5-6 ms), qwen3.6-27B (the dense engine) 40% (6 ms), Qwen4-35B 13% (1-3.5 ms,
   no 6 ms group).  So not Glimmer's alone, and not one engine's.
+  Third pass, same day, the MoEs at 1 slot, share of the window in gaps over 1 ms: NemoChonk (44% of experts in VRAM) 3%,
+  Swift Flash-Next (35%) 3%, Qwen4-35B 0%, Inkling-2 12% (6% in 4-8 ms, many at 4 ms), against Glimmer 52% (42%) in the
+  same session.  So the long gaps go with the two dense models; Inkling-2 is in between.  A CPU expert wait cannot make a
+  gap: it is a kernel spinning on the GPU (`wait_word_kernel`), so it counts as busy.  `$S/prof/gap2.sh`, `gapshare.py`.
   Next: HIP events at the `wmma -> add_norm -> rms -> quantize` boundaries inside the engine
   (confirm unprofiled, then bisect); and one run with `squint-igpu-mirrors` stopped (**you**: it blanks or freezes the
   mirrored screens, so I did not).
