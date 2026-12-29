@@ -35,3 +35,5 @@ PENDING.
     something else when drafting.  `bid.sh`, `bid2.sh`, `bid-*.json`.
 6/7. **PCIe expert reads on HIP**: DONE, not worth it: `dm_tail=0` is ~18% slower than the default on Flash-Next, and
     `pcie_admit` wins back 0-4%.  `pcie.sh`, `pcie-*.log`.
+8. **STQ per-expert packs' low hit rate**: DONE, a real bug (upstream's too, CUDA paths the same): size-blind swap
+    pairing.  `stq2` with 5,900 VRAM experts 75% -> 96% on `code`; table in DONE.  `stqhit.py`.

@@ -57,6 +57,12 @@ private:
     }
 };
 
+/// Whether expert `in` of a layer fits the slot that `out` holds.  Layers of one expert size (`sized` false) always do.
+struct AnyFit {
+    bool sized(int32_t) const { return false; }
+    bool operator()(int32_t, int32_t, int32_t) const { return true; }
+};
+
 class SwapRanker {
 public:
     // The cap covers the base share; saturation counts main pairs, not the once fill.
@@ -112,8 +118,10 @@ public:
         return ranked >= saturation;
     }
 
+    // In a `sized` layer each candidate, hottest first, takes the coldest untaken victim whose slot holds it.
+    template <class Fit = AnyFit>
     bool by_layer(const SwapRankInput& input, float promote_load, size_t cap, size_t saturation,
-                  std::vector<Swap>& swaps) {
+                  std::vector<Swap>& swaps, const Fit& fits = {}) {
         swaps.clear();
         swaps.reserve(input.usage.size() / 2);
         layer_cand_.reserve((size_t) input.experts);
@@ -142,6 +150,21 @@ public:
             if (layer_cand_.empty() || layer_vict_.empty()) continue;
             // Keep the full sort ranges and comparators: ties in the per-layer path use their sort order.
             std::sort(layer_cand_.begin(), layer_cand_.end(), [](auto& a, auto& b) { return a.first > b.first; });
+            if (fits.sized(l)) {
+                std::sort(layer_vict_.begin(), layer_vict_.end(), [](auto& a, auto& b) { return a.first < b.first; });
+                taken_.assign(layer_vict_.size(), 0);
+                for (const auto& c : layer_cand_) {
+                    for (size_t j = 0; j < layer_vict_.size(); ++j) {
+                        const auto& v = layer_vict_[j];
+                        if (c.first < v.first + 1.5f) break;
+                        if (taken_[j] || !fits(l, c.second, v.second)) continue;
+                        taken_[j] = 1;
+                        swaps.push_back({c.first - v.first, l, c.second, v.second, l});
+                        break;
+                    }
+                }
+                continue;
+            }
             const size_t pairs = std::min(layer_cand_.size(), layer_vict_.size());
             std::partial_sort(layer_vict_.begin(), layer_vict_.begin() + (std::ptrdiff_t) pairs, layer_vict_.end(),
                               [](auto& a, auto& b) { return a.first < b.first; });
@@ -162,6 +185,7 @@ private:
     struct Entry { float usage; int32_t rank, layer, expert; };
     std::vector<Entry> cand_, vict_, once_;
     std::vector<std::pair<float, int32_t>> layer_cand_, layer_vict_;
+    std::vector<uint8_t> taken_;
 
     static auto key(const Entry& e) { return std::tie(e.rank, e.layer, e.expert); }
     static bool better(const Entry& a, const Entry& b) {

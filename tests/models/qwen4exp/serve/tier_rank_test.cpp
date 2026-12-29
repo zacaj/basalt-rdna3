@@ -178,6 +178,30 @@ bool snapshot_checks(const Fixture& f) {
            differs("geometry", [&](Fixture& g) { g.layers = 1; g.experts = (int) g.usage.size(); });
 }
 
+// Slots of unequal lengths: a hot expert takes the coldest victim whose slot holds it, and one that no slot holds
+// leaves the others their turns.
+struct SlotSizes {
+    std::vector<int> need, room;   // per expert: its length, and the length of the slot it sits in
+    bool sized(int32_t) const { return true; }
+    bool operator()(int32_t, int32_t in, int32_t out) const { return need[(size_t) in] <= room[(size_t) out]; }
+};
+
+bool sized_slot_checks() {
+    Fixture f(1, 8);
+    f.res = {0, 1, 2, 3, -1, -1, -1, -1};
+    f.usage = {0.0f, 1.0f, 2.0f, 3.0f, 40.0f, 30.0f, 20.0f, 2.0f};
+    const SlotSizes sizes{{0, 0, 0, 0, 30, 40, 10, 10}, {10, 30, 30, 10, 0, 0, 0, 0}};
+    SwapRanker ranker;
+    std::vector<Swap> got;
+    ranker.by_layer(f.input(), 0.0f, 8, 16, got, sizes);
+    // 4 (30 long) skips victim 0's short slot; 5 (40) fits nowhere; 6 takes victim 0; 7 (usage 2) has no gain left
+    const std::vector<Swap> want = {{39.0f, 0, 4, 1, 0}, {20.0f, 0, 6, 0, 0}};
+    if (std::equal(want.begin(), want.end(), got.begin(), got.end(), same)) return true;
+    std::printf("tier rank sized slots: %zu swaps, want %zu\n", got.size(), want.size());
+    for (const Swap& s : got) std::printf("  in %d out %d gain %g\n", s.in, s.out, s.gain);
+    return false;
+}
+
 void randomize(Fixture& f, std::mt19937& rng, unsigned kind, unsigned resident_percent, bool with_peer) {
     if (with_peer) f.peer.resize(f.res.size(), -1);
     for (size_t i = 0; i < f.usage.size(); ++i) {
@@ -280,6 +304,7 @@ int main() {
             bench_tables.push_back(std::move(f));
         }
     }
+    if (!sized_slot_checks()) return 1;
     if (!snapshot_checks(bench_tables.front())) return 1;
     benchmark(bench_tables);
     std::printf("tier rank: %d ordered parity comparisons passed\n", compare.comparisons);

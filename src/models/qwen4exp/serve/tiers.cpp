@@ -198,7 +198,25 @@ SwapRankInput Engine::rank_input() {
 bool Engine::rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,
                            std::vector<Swap>& swaps) {
     if (across) return swap_ranker_.across(input, base, cap, saturation, swaps);
-    return swap_ranker_.by_layer(input, promote_load, cap, saturation, swaps);
+    // STQ / EXL3 packs with a rate per expert: a slot is as long as the expert the start placed in it, so the
+    // incoming one has to fit its victim's (host_res, which the ranking also reads, names the slot)
+    struct SlotFit {
+        Engine& e;
+        const basalt::kernels::cpu::ExpertLayout& lay;
+        bool sized(int32_t l) const { return lay.has_per_expert(l); }
+        bool operator()(int32_t l, int32_t in, int32_t out) const {
+            const int stn = e.multi_gpu ? e.stage_of(l) : 0;
+            const basalt::core::ExpertCache& c = stn > 0 ? e.stages[(size_t) stn - 1]->cache : e.xcache;
+            const uint64_t* soff = c.slot_offsets();
+            if (soff == nullptr) return true;
+            const int32_t sl = e.host_res[(size_t) l * e.g.n_expert + out];
+            if (sl < 0) return false;
+            const uint64_t cap = (sl + 1 < c.full_slots() ? soff[sl + 1] : (uint64_t) c.full_bytes()) - soff[sl];
+            return lay.blob_size(l, in) <= cap;
+        }
+    };
+    return swap_ranker_.by_layer(input, promote_load, cap, saturation, swaps,
+                                 SlotFit{*this, basalt::kernels::cpu::expert_layout()});
 }
 
 // When the next round_begin starts a round, its ranking is made here, while the host waits on the lone slot's
@@ -224,20 +242,6 @@ bool Engine::adapt() {
     rank_swaps(rank_input(), false, cap, cap, 0, ranked_swaps_);
     auto& swaps = ranked_swaps_;
     std::vector<int> staged_on;   // the devices whose adapt streams hold copies back (-1: CUDA0)
-    {
-        const auto& lay_sw = basalt::kernels::cpu::expert_layout();
-        swaps.erase(std::remove_if(swaps.begin(), swaps.end(), [&](const Swap& s) {
-            if (!lay_sw.has_per_expert(s.layer)) return false;
-            const int stn = multi_gpu ? stage_of(s.layer) : 0;
-            const basalt::core::ExpertCache& c = stn > 0 ? stages[(size_t) stn - 1]->cache : xcache;
-            const uint64_t* soff = c.slot_offsets();
-            if (soff == nullptr) return false;
-            const int32_t sl = host_res[(size_t) s.layer * g.n_expert + s.out];
-            if (sl < 0) return true;
-            const uint64_t cap = (sl + 1 < c.full_slots() ? soff[sl + 1] : (uint64_t) c.full_bytes()) - soff[sl];
-            return lay_sw.blob_size(s.layer, s.in) > cap;
-        }), swaps.end());
-    }
     const auto copy_back = [&](int32_t layer, int32_t out, int32_t slot, uint8_t* dst) -> bool {
         const int stn = multi_gpu ? stage_of(layer) : 0;
         GpuStage* gs = stn > 0 ? stages[(size_t) stn - 1].get() : nullptr;

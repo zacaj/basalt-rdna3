@@ -24,17 +24,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   on IQ3_XXS, and `pcie_admit=1` on top 42.0 -> 49.8.  Still to do there: teach the device plan the PCIe share or pick
   the host plan by itself where it is faster; before `pcie_admit` is a default, greedy and quality checks, an IQ pack,
   more than one slot or card.  STQ's per-expert layout is excluded from the PCIe share (`has_per_expert`).
-- [ ] [perf][decode][exl3][qwen4] the STQ packs with a rate per expert (2.0 and 3.0 bpw, spliced `-same-*` packs) miss
-  far more than their slot count implies: with the same experts asked into VRAM (shipped profile) the hit rate is 77-78%
-  against 89% at 5,900 and 32-38% against 55-57% at 1,024, and decode falls to about half on the short code and edit
-  prompts (RTX 5060 Ti, CUDA, 2026-12-24).  STQ 4.0 (one rate everywhere) behaves like the others.  Cause not found:
-  `--prefill 256`, which more than halves the slots the prompt path borrows, left the first requests' hit rate as it
-  was.  Unchecked suspects, from reading code: per-expert layers skip the tail trades (`serve/kv.cpp`) and swap an expert
-  in only where its blob fits the slot (`serve/tiers.cpp`).
-  On HIP (7900 XT + 265K, 2026-12-25, the NAS's packs, configs and prompts) the hit rate is as low (78% and 80% against
-  93% with 5,900 experts asked into VRAM, 42% and 49% against 58% with 1,024) but costs far less speed: STQ 2.0 code
-  132 tok/s against EXL3 2.0's 154 (NAS: 53 against 126).  Results: `~/tmp/llama-ab/trellis-1225/results.txt`.  Gyro
-  thin packs read misses from the mapped GGUF: with it not in page cache they ran at half speed.
 - [ ] [perf][decode][mistral5][serve] NemoChonk slot investigation (the user wants to use several slots if they are fast
   enough).  Measure 1, 2 and 4 slots, MTP and `spec 0`, with per-request speed, VRAM and squint's health; 4 slots will
   likely need a smaller `max-context` (~64k; it is per slot).  Known, 2 slots, `max-context 150000`, 2026-12-24, total

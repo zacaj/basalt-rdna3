@@ -12,6 +12,24 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
   (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
   BASE needs `experts` and `gguf`.
+- [x] [perf][decode][exl3][qwen4] STQ packs with a rate per expert (2.0 / 3.0 bpw, `-same-*` splices) missed far more
+  than their slot count implies (2026-12-29).  Their VRAM slots are as long as the expert the start put there, and the
+  swap ranking paired the i-th hottest cold expert with the i-th coldest resident whatever the sizes; the pairs that did
+  not fit were then dropped, and paired the same way next round.  Each hot expert now takes the coldest resident whose
+  slot holds it (`tier_rank.hpp` `by_layer`; layers of one size rank as before).  7900 XT, `spec 0` greedy, hit % of the
+  last `code` request / `code-25k`, and `code-25k` tok/s:
+
+  | pack, VRAM experts | hit before | after | tok/s before -> after |
+  |---|---|---|---|
+  | STQ 2.0, 1,024 | 46 / 15 | 56 / 56 | 45 -> 57 |
+  | STQ 3.0, 1,024 | 50 / 23 | 57 / 58 | 45 -> 55 |
+  | STQ 2.0, 5,900 | 75 / 68 | 96 / 92 | 61 -> 68 |
+  | STQ 3.0, 5,900 | 80 / 71 | 96 / 93 | 61 -> 67 |
+  | EXL3 2.0 (one size; control) | 62 / 63, 97 / 94 | the same | - |
+
+  Short `code` / `prose` gain 0-11%.  On the HDD the packs' n-gram table stalls long prompts into the watchdog; these
+  runs used `ple-io ram`.  The tail trades a prompt loan makes still skip per-expert layers (`serve/kv.cpp`), not
+  measured.  `~/tmp/llama-ab/basalt-unattended-1228/stqhit.py`, `stqhit.jsonl`.
 - [x] [perf][decode][qwen4] Should HIP turn the device-planned MoE tail off to get PCIe expert reads?  No (2026-12-29,
   7900 XT + 265K, MTP, one slot, `code` 6 x 600 / `prose` 4 x 600, 2 server starts, IQ3_XXS thin packs, sampled).
   Flash-Next: default 97, 96 / 75, 76 tok/s; `dm_tail=0` 79, 80 / 65, 61 (6-7% of routed experts over PCIe);
