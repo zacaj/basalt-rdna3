@@ -99,7 +99,8 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [perf][prefill][glimmer] The GPU idles about 4 s of a 19 s read (CLI 16.5k tokens, 2026-12-28; the unprofiled
   time matches, so it is not the profiler): 2.5 s between the attention's chunk launches (`attn_flash` / `attn_merge`,
   67k gaps of ~37 us) and 0.9 s between converting a slice and multiplying it.  Try larger key chunks for prompt
-  windows first.  (2026-12-29: `gpu_busy_percent` reads 100% over an unprofiled prompt read, but it also does for a
+  windows first.  (2026-12-29: larger key chunks do not help: a cold 17.7k-token read took 20.9-21.1 s at the
+  128-key minimum, 21.2 at 256, 21.2-21.4 at 512, 21.4-21.5 at 1024.  And `gpu_busy_percent` reads 100% over an unprofiled prompt read, but it also does for a
   waiting queue, so it says nothing either way.)
 - [ ] [correctness][prefill][glimmer] a Q4_K prompt's logits depend on the window width (128 against 1024 rows: up to
   0.04 in logprob, same first token, 2026-12-28).  Find whether the MMQ product or the attention sums by width; a cached
