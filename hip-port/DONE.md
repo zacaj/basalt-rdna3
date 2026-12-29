@@ -12,6 +12,10 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
   (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
   BASE needs `experts` and `gguf`.
+- [x] [perf][correctness][glimmer] Batched segments take the flash attention kernel, as lone windows do (2026-12-28; was
+  the deferred "flash attention for batched segments").  2 undrafted slots are bit-identical to solo now (all differed).
+  All slots' tok/s, `batch_identity` 300 tokens, 2 / 4 / 8 slots: undrafted 39 / 68 / 112 -> 46 / 80 / 127, `spec 12`
+  84 / 113 / 110 -> 93 / 121 / 118.  The museglimmer parity tests fail as before, no new ones.
 - [x] [bug][mtp][mistral5] NemoChonk draft acceptance fell after the merge (0.66 -> 0.62 served; 2026-12-28).  Upstream's
   keys-only shortcut in `sdsa_keys` skipped the query rows of the QKV weight as MXFP8 rows; a thin pack's K-quants are
   another size, so every row the drafter's cache got from accepted tokens was wrong.  Served `code` / `code-25k`, two

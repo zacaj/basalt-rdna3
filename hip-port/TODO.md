@@ -14,6 +14,10 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
       batched-reply item below is fixed that way.
 - [ ] New upstream paths with no HIP body (they take the older path or refuse): INT8 `moe_iq` prefill, deepseek41
       `index_weights_kernel`, the `qsa` prompt stream, the CUB panel screen in mistral5, the i8 planes dispatch.
+      Read through 2026-12-28, nothing built: `index_weights` already takes `gemm_bf16_kernel` on HIP; `moe_iq` experts
+      go through MMQ; the CUB screen needs a 2048-row chunk and a 512k or 1M key bucket (past the configs' 200k); the
+      stream scorer runs only above 16384 score blocks (~65k tokens), where Qwen4 / Flash-Next prompts take
+      `qsa_block_scores_bf16`: the one of these that may cost something, not measured.
 - [ ] [perf][decode][qwen4] native packs (thin, spliced, trellis) never have the GPU read missed experts over PCIe:
   decode shows `pcie=0.0%`.  Cause: the device-planned MoE tail marks each routed expert as VRAM or CPU only, and
   `ExpertDispatch` takes the PCIe share only in its host-planned branch.  `--exp dm_tail=0` turns the tail off:
@@ -85,15 +89,15 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   and serving items follow ([plan-carnelian-port.md](plan-carnelian-port.md)).
 - [ ] [glimmer] make a pack for glimmer GSQ-RCO and get it running and optimized.
 - [ ] [glimmer][exl3] make a pack/gguf for https://huggingface.co/Honkware/Muse-Glimmer-1.5-30B-Uncensored-exl3-SC-4.0bpw and get it running
-- [ ] [correctness][glimmer] Batched replies are not bit-identical to solo ones (served Q4_K, 2026-12-28: temp 0, 8
-  prompts of 300 tokens, thinking off, cold, a fresh server per pass).  2 and 4 slots drafted and 8 undrafted: replies
-  split at tokens 6 to 213 after agreeing within 0.15 in logprob (median about 0); the first token differs by up to
-  0.045, so prompt reads under load differ already.  The same with the batch buffers at their old width (8 undrafted),
-  so not from that fix.  Solo repeats are bit-identical, concurrent ones are not (5 of 8): batch make-up follows arrival
-  times.  `batch_draft` (four slots, 16-row windows) shows more: the same pick's logprob up to 0.6 nats apart batch
-  against alone, and drafter confidences 0.3395 against 0.3336, the same with `BASALT_GLIMMER_MMQ=0` and
-  `BASALT_Q4K_WMMA=0`.  Not localized.  Candidate, untested: batched segments take `attn_mma_kernel`, lone windows the
-  flash kernel.
+- [ ] [correctness][glimmer] Batched replies are not bit-identical to solo ones (served Q4_K).  Since 2026-12-28 batched
+  segments take the flash attention kernel, and 2 undrafted slots are identical (`tools/batch_identity.py`, 3 prompts,
+  300 tokens, logprobs).  What is left:
+  - 4 and 8 slots undrafted: the Q4_K window WMMA kernel takes products from 3 columns up and sums in another order than
+    the one-column kernel.  `BASALT_Q4K_WMMA=0` makes 2, 4 and 8 slots identical and halves them (8 slots 127 -> 67
+    tok/s): **the user's call**, or a WMMA kernel with the one-column kernel's order (fp16 WMMA is inexact on zeros, so
+    I don't know that one exists).
+  - drafted: still differs at 2, 4 and 8 slots with `BASALT_Q4K_WMMA=0` too, a further cause (not localized; drafted
+    verify windows of 64+ rows over the slots would go to MMQ, `BASALT_Q4K_MMQ_MIN`, not tried).
 - [ ] [bug][glimmer] Pack tests that now start on 20 GB and fail, the same at 64 and 128 batch rows (2026-12-28).
   `draft` (12): lookup windows of 17-64 rows do not give the regular blocks' logits or the reference's draft ids (same
   with `BASALT_GLIMMER_MMQ=0`, `BASALT_Q4K_WMMA=0`, `BASALT_GLIMMER_PROMPT16=0`; only `spec` 16 and up reaches that
@@ -249,8 +253,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   logprob still differs (0.013, same text): mostly the Q4_K window WMMA kernel, which is not bit-identical to the
   one-column kernel (glimmer-q4k-plan.md), plus something smaller.  Raw `/v1/completions` texts matched.
 - [ ] [deferred][feat][glimmer] vision with `gpu-mode split` is untested (one card here).
-- [ ] [deferred][perf][glimmer] flash attention for batched segments (`max-running` > 1 drafting windows, `kv.at.n > 0`):
-  they still take `attn_mma_kernel`.  Tree windows moved 2026-12-24 (DONE); the Glimmer config here runs one request.
 - [ ] [deferred][perf][glimmer] `attn_prompt` on HIP runs `attn_decode` per row and upstream's staged-KV prompt path is bypassed (15
   `prompt staged` checks in `museglimmer_kv_nvfp4_parity` fail by design).  Parked 2026-12-24: no pack that runs on this card reaches it.
   `attn_prompt` serves only non-Q4_K packs; the STQ pack here loads and fails on the first prompt ("STQ-Trellis packs are not supported

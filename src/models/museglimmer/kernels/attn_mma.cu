@@ -663,12 +663,15 @@ __global__ void __launch_bounds__(kFlRows * 32) attn_flash_kernel(MmaArgs a, int
     constexpr int G = 16;
     const int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, n = lane & 15, hk = lane >> 4;
     const int W = sh.window;
-    const int r0 = (blockIdx.y / sh.n_kv) * kFlRows, h = blockIdx.y % sh.n_kv, ch = blockIdx.x;
+    const int gi = blockIdx.y / sh.n_kv, h = blockIdx.y % sh.n_kv, ch = blockIdx.x;
+    // the block's rows: kFlRows in a run, or of a batch those of one segment (grp_*, launch below)
+    const bool seg = a.kv.at.n > 0;
+    const int r0 = seg ? a.grp_r0[gi] : gi * kFlRows, rn = seg ? a.grp_rn[gi] : min(kFlRows, rows - r0);
     int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1;
     int row_lo[kFlRows], row_hi[kFlRows];   // each row's keys of this chunk (none: hi < 0)
     for (int j = 0; j < kFlRows; ++j) {
         row_lo[j] = INT_MAX, row_hi[j] = -1;
-        if (r0 + j >= rows) continue;
+        if (j >= rn) continue;
         const Split sp = split_of(a.pos[r0 + j], W, a.chunk_min);
         if (ch >= sp.chunks) continue;
         const int lo = (int) (sp.lo + ch * sp.len), hi = (int) min(sp.lo + (ch + 1) * sp.len, sp.lo + sp.n) - 1;
@@ -678,9 +681,9 @@ __global__ void __launch_bounds__(kFlRows * 32) attn_flash_kernel(MmaArgs a, int
     }
     if (kmax < 0) return;
     const int w0 = a.tree ? a.tree[(size_t) r0 * kTreeSlots] : INT_MAX;   // a tree window's first position
-    const bool wact = r0 + wp < rows && whi >= 0;
+    const bool wact = wp < rn && whi >= 0;
     const int r = wact ? r0 + wp : r0;
-    const SegKv cache = a.kv.c[0];
+    const SegKv cache = a.kv.c[seg ? a.grp_seg[gi] : 0];
     const int head = h * G + n;
     FlV16 qb[HD / 16];   // the queries as B fragments: column = head n, 16 dims a step
     FlV16 ql[LO ? HD / 16 : 1];
@@ -858,8 +861,20 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     // a window's rows share their tiles: kDecRows rows of one segment a block (a tree's rows each read their own keys; the
     // flash kernel stages only the stages reaching a tree window's keys per row)
 #if defined(__HIP_PLATFORM_AMD__)
-    if (d.flash && d.kv.at.n == 0 && d.sh.n_head == 16 * d.sh.n_kv) {
-        const dim3 fgrid((unsigned) chunk_bound(keys, d.chunk_min), (unsigned) ((rows + kFlRows - 1) / kFlRows * d.sh.n_kv));
+    // (a batch's segments too: a row sums in the same order as alone)
+    if (d.flash && d.sh.n_head == 16 * d.sh.n_kv) {
+        int groups = (rows + kFlRows - 1) / kFlRows;
+        if (d.kv.at.n > 0) {
+            groups = 0;
+            for (int s = 0; s < d.kv.at.n; ++s)
+                for (int r = d.kv.at.row0[s], e = d.kv.at.row0[s + 1]; r < e; r += kFlRows) {
+                    a.grp_r0[groups] = (uint8_t) r;
+                    a.grp_rn[groups] = (uint8_t) std::min(kFlRows, e - r);
+                    a.grp_seg[groups] = (uint8_t) s;
+                    ++groups;
+                }
+        }
+        const dim3 fgrid((unsigned) chunk_bound(keys, d.chunk_min), (unsigned) (groups * d.sh.n_kv));
         if (d.kv_type == KvType::N4) launch_flash<(int) KvType::N4>(a, rows, fgrid, st);
         else if (d.kv_type == KvType::F8) launch_flash<(int) KvType::F8>(a, rows, fgrid, st);
         else if (d.kv_type == KvType::I8) launch_flash<(int) KvType::I8>(a, rows, fgrid, st);

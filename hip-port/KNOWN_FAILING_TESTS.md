@@ -21,6 +21,8 @@ New failures that no model in use reaches, noted for later:
 | `museglimmer_draft` with the Q4_K pack | 12 checks: `every logit matches the regular blocks at lookup width N` (17-64), then the path's draft ids and confidences (2026-12-28, TODO.md) |
 | `museglimmer_skip_resume` with the Q4_K pack | 4 checks: `the first read stopped after the chunks it had started (1024)` (2026-12-28, TODO.md) |
 | `museglimmer_batch_draft` with the Q4_K pack | aborts: `the KV pool has no room for 256 positions`; with `BASALT_GLIMMER_MMQ=0` it runs further and fails batch-against-alone bit checks (2026-12-28, TODO.md) |
+| `museglimmer_kv_state` with the Q4_K pack | runs past the 300 s ctest timeout (2026-12-28, not looked into) |
+| `museglimmer_attn_w4a4` with the Q4_K pack | aborts (2026-12-28, not looked into) |
 | `museglimmer_attn_parity`, `museglimmer_attn_decode_parity` | upstream's merged `attn_mma_kernel` gives a row 1-3 other bits alone than in a 4-row group (SWA cases, `the same bits alone`); within 0.4% of FP64. `glimmer-q4k`, which decodes on the flash kernel, matches the old build bit for bit |
 
 `elastic_array_test` skips upstream's two full-card blocks on HIP (`BASALT_TEST_FILL_CARD=1` runs them): on 2026-12-28 both runs of

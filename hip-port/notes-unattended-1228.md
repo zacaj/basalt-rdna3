@@ -28,3 +28,8 @@ PENDING.
     ones are still in TODO.md.
 38. **Glimmer Q4_K pictures**: DONE (bug: pictures were ignored).  `vis.sh`, `vis-{old,new}.out`.
 39. **dequant_bf16_test**: DONE (already fixed before this run).
+5. **Upstream paths with no HIP body**: NOTED.  Only the qsa stream scorer (Qwen4 prompts past ~65k tokens) might be
+   worth porting; findings in TODO.md.
+23. **Glimmer batched != solo**: PARTLY DONE.  Segments now take the flash kernel (2 undrafted slots identical,
+    batched speed +7 to +18%).  The rest is the Q4_K window WMMA (exact with it off, at half speed: your call) and
+    something else when drafting.  `bid.sh`, `bid2.sh`, `bid-*.json`.
