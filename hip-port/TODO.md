@@ -36,7 +36,7 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
       stay in VRAM and the rest go to host memory, so a context under N costs nothing.  Today `host` slows even `code`
       (drafted: Glimmer 81 -> 78, NemoChonk 113.6 -> 110.8 tok/s), neither engine takes a number, and Glimmer's `auto`
       (what its config uses now) splits by whole layers.  On a model with sliding-window caches, N concerns only the
-      non-sliding (full-context) caches; the sliding ones stay as they are.
+      non-sliding (full-context) caches; the sliding ones stay as they are.  Plan, not built: [plan-kv-resident-n.md](plan-kv-resident-n.md) (one question for you there).
 - [ ] [perf][decode][mistral5] Better multi-slot throughput, after the investigation.  Leads, none profiled: MTP's gain
   falls from ~1.2x to 1.02-1.09x at 2 slots (narrow or drop drafts when several slots decode, if that measures faster);
   long prompts gain nothing (two 25k prompts: 38 s together against 39 s one after the other, the first decoding at ~29

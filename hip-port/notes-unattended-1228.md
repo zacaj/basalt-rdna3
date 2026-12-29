@@ -53,3 +53,5 @@ PENDING.
 20. **Qwen4 8-slot profile**: profiled; Carnelian's wide-batch kernels not ported (a kernel port of its own).
 12. **mistral5 host KV identity**: DONE, identical at equal expert placement (to 300 tokens; longer prompts don't
     repeat in either mode).  `kvh/`.
+14. **--kv-resident N**: PLANNED, not built (`plan-kv-resident-n.md`): memory-planning changes in two engines and one
+    open choice (Glimmer `auto`).
