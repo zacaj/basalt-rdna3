@@ -12,6 +12,10 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
   (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
   BASE needs `experts` and `gguf`.
+- [x] [perf][prefill][qwen27] `BASALT_DENSE_PROMPT16_ROWS` re-measured with the 64 MiB conversion slices
+  (2026-12-29): default 2500 -> 384.  Served prompt chunks on the 27B, ms, MMQ / 16-bit: 192 rows 257 / 339, 256
+  351 / 354, 384 485 / 465, 512 823 / 690, 1024 1259 / 984, 2048 2417 / 1889, 4096 4912 / 3861.  Real-text prompts of
+  385..4481 tokens give the same greedy ids for 24 tokens with 16-bit on and off (9/10; the tenth parts at a near-tie).
 - [x] [correctness][kv][mistral5] `--kv-resident host` output against the resident cache (2026-12-29, NemoChonk, greedy,
   48 tokens with logprobs, `spec 0`, 50k).  **Bit-identical** up to 300-token prompts once both place the same experts:
   host mode leaves more VRAM free and places one or two more per layer, which changes which rows the CPU computes, so

@@ -12,6 +12,9 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
       256-column blocks (K 1280, 2304, 6144) and no model on disk has one (3, 6, 12, 16, 48; 16, 26, 78; 2, 8, 16).  The
       8-row kernel only serves batched segments of over 4 rows and 4096 keys, which would go to the flash kernel if the
       batched-reply item below is fixed that way.
+- [ ] at least deepseek, maybe others, are't reporting how many experts they have in ram to bench.py ?
+- [ ] [perf][dsv4] performance seems to have degraded significantly compared to earlier benchmarks?
+- [ ] [perf][FN] j=1 performance in the parallel sweep seems to have degraded  compared to earlier benchmarks?  70 reported there but we have past results that are 90-100+
 - [ ] New upstream paths with no HIP body (they take the older path or refuse): INT8 `moe_iq` prefill, deepseek41
       `index_weights_kernel`, the `qsa` prompt stream, the CUB panel screen in mistral5, the i8 planes dispatch.
       Read through 2026-12-28, nothing built: `index_weights` already takes `gemm_bf16_kernel` on HIP; `moe_iq` experts
@@ -93,8 +96,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
       26).  **Not built: your call** on the form (a per-model config value such as `spec-max-running`, checked per
       window as slots come and go, or nothing).
 
-- [ ] [perf][prefill][qwen27] Re-measure `BASALT_DENSE_PROMPT16_ROWS` (2500): chunks under it stay on MMQ, a crossover
-  measured with 8 MiB conversion slices.  With 64 MiB it is probably lower, which would reach short and mid prompts.
 - [ ] [perf][prefill][glimmer] The GPU idles about 4 s of a 19 s read (CLI 16.5k tokens, 2026-12-28; the unprofiled
   time matches, so it is not the profiler): 2.5 s between the attention's chunk launches (`attn_flash` / `attn_merge`,
   67k gaps of ~37 us) and 0.9 s between converting a slice and multiplying it.  Try larger key chunks for prompt
@@ -130,7 +131,7 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [correctness][inkling2] the long prompt (4k tokens) gets different greedy logits at `max-running 2` than at 1 (up to
   0.67 in logprob at token 1, different reply), one request at a time or two at once, drafting or not (2026-12-25).
   Short prompts match.  Not looked into.
-- [ ] [perf][prefill][qwen27] 16-bit prompt products below 2500 rows: they would need the weights converted inside the
+- [ ] [perf][prefill][qwen27] 16-bit prompt products below 384 rows (the default threshold): they would need the weights converted inside the
   GEMM's tile loads (a chunk now converts all of them).  See [plan-dense-gemm16.md](plan-dense-gemm16.md) (2026-12-26).
 - [ ] [perf][prefill][swift][serve] Flash-Next: the short-read path was slower than the prompt path it replaces.
   Fresh prompts sent straight to the engine (2026-12-26, IQ3_XXS thin pack, 7900 XT, two reads each): with drafting on,

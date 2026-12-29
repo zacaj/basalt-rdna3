@@ -64,3 +64,7 @@ PENDING.
     4096-row chunks) and now pass on Q4_K; `batch_draft` cannot fit eight drafted slots on 20 GB.  `acc/` holds the
     llama.cpp against basalt draft acceptance run.
 
+
+## qwen27 PROMPT16 threshold (2026-12-29) - done
+- Crossover is now between 256 and 384 rows (was ~2500 with 8 MiB slices).  Default set to 384.  Data: `$S/p16/`,
+  odd-length identity check `$S/odd/` (`$S` = ~/tmp/llama-ab/basalt-unattended-1228).

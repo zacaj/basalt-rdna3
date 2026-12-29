@@ -31,12 +31,13 @@ constexpr int64_t kMtpVocab = 65536;      // and the MTP drafter's: its picks ar
 constexpr int kChunk = 4096;      // tokens a prompt chunk reads at once (at most: see Model::chunk)
 constexpr size_t kW16Bytes = 64u << 20;   // ChunkScratch::w16: small slices of a wide matrix reread the activations per slice
 // A prompt chunk of at least this many rows runs its GGUF-quant products on the 16-bit GEMM
-// (DenseGemm::converts): BASALT_DENSE_PROMPT16_ROWS, 2500 unless set; 0: none does.  Every such chunk converts all of the
-// model's weights, so below about 2500 rows MMQ is faster (the 27B on a 7900 XT).
+// (DenseGemm::converts): BASALT_DENSE_PROMPT16_ROWS, 384 unless set; 0: none does.  Every such chunk converts all of the
+// model's weights and is still the faster one from there (the 27B on a 7900 XT, ms per chunk, MMQ / 16-bit: 256 rows
+// 351 / 354, 384 485 / 465, 512 823 / 690, 4096 4912 / 3861; at 192 MMQ wins 257 / 339).
 inline int prompt16_rows() {
     static const int rows = [] {
         const char* e = std::getenv("BASALT_DENSE_PROMPT16_ROWS");
-        return e ? std::atoi(e) : 2500;
+        return e ? std::atoi(e) : 384;
     }();
     return rows;
 }
