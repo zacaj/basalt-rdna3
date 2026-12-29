@@ -52,6 +52,12 @@ def qwen4_draft_vocab(n_vocab: int) -> bytes | None:
     return struct.pack(f"<{len(ids)}i", *ids)
 
 
+def refuse_thin_base(src, base_meta: dict) -> None:
+    """A thin pack reads its experts and tensors from GGUF shards beside it: it lacks the sections these paths replace."""
+    if base_meta.get("external") is not None:
+        die(f"{src} is a thin pack (its weights stay in the source GGUF); --sections-from needs a full pack here")
+
+
 def from_checkpoint(a) -> None:
     """The language model straight from an NVFP4 safetensors checkpoint (routed experts moved into Basalt's layout,
     every other tensor converted once from BF16, the n-gram table from FP8 or NVFP4, metadata and tokenizer from the
@@ -72,6 +78,7 @@ def from_checkpoint(a) -> None:
         die(f"missing input: {src}")
     base = ModelFile(str(src), one_file=True) if src is not None else None
     base_meta = json.loads(base.read("meta")) if base is not None else {}
+    refuse_thin_base(src, base_meta)
     q6k = not a.dense_q8_0
     try:
         ck = C.Checkpoint(a.checkpoint)
@@ -376,6 +383,7 @@ def from_exl3(a) -> None:
     missing = [n for n in ("experts", "gguf") if base is not None and n not in base.names()]
     if missing:
         die(f"{src} has no {' or '.join(missing)} section: --exl3 needs a full pack as --sections-from, not a thin one")
+    refuse_thin_base(src, base_meta)
     q6k = not a.dense_q8_0
     try:
         ck = E.Exl3Checkpoint(a.exl3)
