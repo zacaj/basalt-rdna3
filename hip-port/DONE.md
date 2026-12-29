@@ -12,6 +12,12 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
   (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
   BASE needs `experts` and `gguf`.
+- [x] [bug][glimmer] Drafted Q4_K did not load with 2+ slots, and undrafted took 1226 MiB of scratch (2026-12-28,
+  from `0fcc2bcdb`): the batch logits and the drafter's block were sized by the 1024-row prompt window.  They now have
+  the batch window's rows (64 at most).  Main scratch at 16k context, 2 and 4 slots drafted: ~2700 -> 608 MiB.  `code`
+  at 1 / 2 / 4 slots, all slots' tok/s: drafted 87 / 105 / 162, `spec 0` 32 / 42 / 79.  The 16-bit prompt products now
+  also need 256 rows or more (`kPrompt16Rows`): lookup and batch windows of 17-64 rows were converting whole weights.
+  Batched output was not bit-identical to solo before or after (TODO.md).
 - [x] [perf][prefill][qwen27][mistral5] 64 MiB conversion slices for the 16-bit GEMM in the dense engine and NemoChonk
   too (were 8 MiB; 2026-12-28).  Served cold `code-25k` read, two starts each, alternating: qwen3.6-27B 799/804 ->
   877/882 tok/s (+10%), NemoChonk 2100/2101 -> 2110/2135 (+1%).  Same bits (a slice split does not change a sum).

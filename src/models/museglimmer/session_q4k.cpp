@@ -49,7 +49,7 @@ void Session::body_q4k(int rows, int head, float* logits, bool tree, int64_t dma
     // q8_1 rows serve every type's matrix-vector kernel; MMQ's activations are made for a type, when a product needs it
     const float* act_in = nullptr;
     int act_n = 0, act_type = -1;
-    const bool is16 = is_gemm && w16_;   // (converting the weights: FP16 activations serve every type)
+    const bool is16 = is_gemm && w16_ && rows >= kPrompt16Rows;   // (converting the weights: FP16 activations serve every type)
     constexpr int kF16 = -2;
     uint16_t* const x16 = static_cast<uint16_t*>(mmq_q_);
     const auto quant = [&](const float* in, int n_in) {

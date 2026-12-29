@@ -48,6 +48,7 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   likely need a smaller `max-context` (~64k; it is per slot).  Known, 2 slots, `max-context 150000`, 2026-12-24, total
   tok/s from 1 -> 2 slots: MTP 116 -> 151 code, 113 -> 140 prose; `spec 0` 94 -> 138, 94 -> 137 (DONE).  4 slots passes
   `--diag-batch-check`; its speed was never measured.  The card ran nearly full and squint crashed once.
+- [ ] [perf] do a code-25k benchmark on each model, with max context = 50k, that we support at max-running 1 to as high as we can get without aggregate decode performance suffering.  if turning off drafting seems to help at higher counts, test that too.  at the highest parallel we support, do a profile and report findings as far as what could help with performance.   if there are already existing results from a recent build for some of these benchmarks, you can use those instead of redoing them
 - [ ] [correctness][kv][mistral5] `--kv-resident host` runs on HIP since `map_host`; its output is not yet shown
       bit-identical to the resident cache, and its decode cost is only rough (2026-12-28).  See
       [plan-glimmer-kv-stream.md](plan-glimmer-kv-stream.md).
@@ -85,12 +86,23 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [perf][decode][qwen4] Batched decode: 290 tok/s at 8 slots undrafted against 101 alone, and Carnelian claims about
   twice that at 10 (2026-12-28).  Profile at 8 slots, then port what applies of its wide-batch kernels; its other decode
   and serving items follow ([plan-carnelian-port.md](plan-carnelian-port.md)).
-- [ ] [bug][glimmer] With 2+ slots, `lay_shared` sizes the batch logits (`blog`) and the drafter block by the window
-  `R`, which for a Q4_K pack is the 1024-row prompt window (`0fcc2bcdb`, was 128); a batch has at most `kBatchRows`
-  (64).  Main scratch at 16k context: 2700 MiB drafted, 1226 undrafted, against 518 for one slot, so drafted Glimmer
-  no longer loads at 2+ slots.  Capping both at `min(R, kBatchRows)` gave 608 MiB and loaded at 2 and 4 slots (load
-  only: no batch was run, so check nothing writes past 64 rows).  Also per slot and in no plan: the 16-bit path's 64 MiB
-  `w16_` plus 40 MiB of activations; they could be shared (2026-12-28).
+- [ ] [correctness][glimmer] Batched replies are not bit-identical to solo ones (served Q4_K, 2026-12-28: temp 0, 8
+  prompts of 300 tokens, thinking off, cold, a fresh server per pass).  2 and 4 slots drafted and 8 undrafted: replies
+  split at tokens 6 to 213 after agreeing within 0.15 in logprob (median about 0); the first token differs by up to
+  0.045, so prompt reads under load differ already.  The same with the batch buffers at their old width (8 undrafted),
+  so not from that fix.  Solo repeats are bit-identical, concurrent ones are not (5 of 8): batch make-up follows arrival
+  times.  `batch_draft` (four slots, 16-row windows) shows more: the same pick's logprob up to 0.6 nats apart batch
+  against alone, and drafter confidences 0.3395 against 0.3336, the same with `BASALT_GLIMMER_MMQ=0` and
+  `BASALT_Q4K_WMMA=0`.  Not localized.  Candidate, untested: batched segments take `attn_mma_kernel`, lone windows the
+  flash kernel.
+- [ ] [bug][glimmer] Pack tests that now start on 20 GB and fail, the same at 64 and 128 batch rows (2026-12-28).
+  `draft` (12): lookup windows of 17-64 rows do not give the regular blocks' logits or the reference's draft ids (same
+  with `BASALT_GLIMMER_MMQ=0`, `BASALT_Q4K_WMMA=0`, `BASALT_GLIMMER_PROMPT16=0`; only `spec` 16 and up reaches that
+  width).  `skip_resume` (4): a stopped first read reports 1024 rows, the Q4_K window, where the test expects whole
+  4096-row chunks.  `batch_draft`: its eight slots at 1024 context run out of KV pool (48 MiB free, 116 needed).
+- [ ] [perf][kv][glimmer] Buffers in no VRAM plan, allocated per slot in `Session::init`: the 16-bit path's 64 MiB
+  `w16_` plus 40 MiB of activations, and MMQ's 23 MiB.  Plan them, or share one set.  Separately, 8 drafted slots do not
+  load on 20 GB (4096 tokens each: 214 MiB of KV needed, 164 left).
 - [ ] [perf][mtp][serve] Look into turning drafting off above X running slots (user, 2026-12-28), per model.  Measured:
   Qwen4 IQ3_XXS drafted against `spec 0`, all slots' tok/s: 1 slot 173 / 101, 2: 230 / 160, 4: 246 / 247, 8: 307 / 290.
   Glimmer `spec 0` at 8 slots does 150 against 81 drafted alone.  NemoChonk's MTP gain falls from 1.2x to 1.02-1.09x at

@@ -26,6 +26,10 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
                 bool mx8, size_t kv_stage_bytes = 0, int kv_stage_slots = 0, bool text_split = false, bool split = false) {
     const bool main = role == Shared::Role::Main;
     const bool blog = main && sessions > 1;
+    // Rows one batch window holds, apart from R: a Q4_K pack's R is its prompt window, far wider than any batch (and than
+    // the slots' kBatchRows pick buffers)
+    const int64_t width = blog ? std::min<int64_t>(R, window_rows(sessions)) : R;
+    s.batch_width = (int) width;
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, QG = 2 * qd + 2 * (int64_t) g.n_kv * g.hd;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     s.x = f(R * E), s.tmp = f(R * E), s.mlp = f(R * E), s.xn = f(R * E);
@@ -49,7 +53,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
     // capture a pointer into them with vision enabled.
     const bool reuse = text_split && sessions == 1 && R > kRows && R * g.vocab_rows() <= (int64_t) kChunk * E;
     const bool drafts = role != Shared::Role::Later && drafter && g.draft.layers > 0;
-    const int64_t B = main ? (blog ? R : kRows) : 0;
+    const int64_t B = main ? (blog ? width : kRows) : 0;
     const int64_t attn = (int64_t) attn_scratch_floats(kRows, g.n_head, g.hd);   // (attn_rows' groups)
     const int64_t hraw = main && !reuse ? (g.q4k ? std::min<int64_t>(R, kBatchRows) : R) * g.vocab_rows() : 0;
     float* battn = nullptr;
@@ -63,7 +67,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
         s.attn_scr = f(attn);
         s.hraw = hraw > 0 ? f(hraw) : nullptr;
     }
-    s.blog = blog ? f(R * g.n_vocab) : nullptr;
+    s.blog = blog ? f(width * g.n_vocab) : nullptr;
     s.io = (int32_t*) a((g.adapter_rank > 0 ? 3 : 2) * R * 4);
     if (g.adapter_rank > 0) {
         s.gu = f(2 * R * g.n_ff);

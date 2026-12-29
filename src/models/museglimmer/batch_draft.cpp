@@ -147,7 +147,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     Session& first = *ss[act[0].slot];
     const bool solo = tree && first.graphs_drafts() && !g_.q4k;   // (draft_solo has no Q4_K head)
     if (solo) first.draft_solo(anchors[act[0].slot], pos[act[0].slot], B);
-    const int per = std::max(1, std::min(sh.R / B, kernels::kWindowSegsMax));
+    const int per = std::max(1, std::min(sh.batch_width / B, kernels::kWindowSegsMax));
     // The layers need B rows per block, but the head and selector only need the chosen prefixes.
     // Keep them in the context projection's idle BF16 buffer across passes when they fit one window.
     const bool combine = !g_.q4k && act.size() > (size_t) per && total <= sh.R && total <= wg::kRows;

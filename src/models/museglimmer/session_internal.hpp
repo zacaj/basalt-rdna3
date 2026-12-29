@@ -90,7 +90,8 @@ struct Shared {
     void* q8 = nullptr;                                                  // a Q4_K pack's q8_1 activation rows (native_q8_1_bytes of the widest input)
     float* attn_scr = nullptr;                                           // on one card also hraw and draft.battn (lay_shared)
     float* hraw = nullptr;                                               // raw head rows, reused by the drafter
-    float* blog = nullptr;                                               // a batch's logits [R][V]
+    float* blog = nullptr;                                               // a batch's logits [batch_width][V]
+    int batch_width = 0;                                                 // rows one batch window holds (lay_shared)
     bool batch_draw_sampled = false;                                     // batch_draw_together selected sample_rows_sorted
     bk::SamplerParams batch_row_p[kBatchRows];                           // per-row params for batch_draw_all
     int32_t* io = nullptr;                                               // tokens [R], positions [R]; with adapters each row's [R]
@@ -147,7 +148,7 @@ public:
     void drafter_tap_into(int j, const float* x, int rows, void* act, float* dacc, float* tmp, const wg::Workspace& ws,
                           cudaStream_t st);
 
-    int batch_rows() const override { return sh_->R; }
+    int batch_rows() const override { return sh_->batch_width; }
     static constexpr int kOneRowSlots = 16;
     static constexpr int one_row_slots(bool piped) { return piped ? 2 * kOneRowSlots : kOneRowSlots; }
     static constexpr bool stage0_capable(int adapter, bool adapted, int cards, int dev0, int dev1, int sessions,
@@ -449,6 +450,9 @@ private:
     // one slice of a weight in FP16 for the 16-bit GEMM; null: MMQ. 8 MiB would cut a 19968-wide matrix into 208-row
     // slices, each reading every activation again (4x slower)
     static constexpr int64_t kW16Elems = (int64_t) 32 << 20;   // 64 MiB
+    // and only for windows this wide: converting costs the same at any row count, so MMQ wins below about 256 rows, and a
+    // lone session's lookup windows and the batch windows (both up to 64 rows) also come this way
+    static constexpr int kPrompt16Rows = 256;
     uint16_t* w16_ = nullptr;
     int32_t* mmq_bounds_ = nullptr;          // [kQ4Rows + 1][2]: {0, rows}, fixed so a captured graph can replay it
     int32_t* mmq_ids_ = nullptr;             // [kQ4Rows]: the identity row map

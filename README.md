@@ -156,7 +156,7 @@ These environment variables are for diagnostics or for falling back to an older 
 | `BASALT_DRAFT_TRACE=1` | Prints one line per MTP draft round. |
 | `BASALT_NO_FLASH=1` | Turns off the flash attention kernel (Glimmer, every K/V format). |
 | `BASALT_GLIMMER_MMQ=0` | Runs the Glimmer prompt read on the older GEMM. |
-| `BASALT_GLIMMER_PROMPT16=0` | Keeps the Glimmer prompt read on the int8 (MMQ) products instead of the 16-bit GEMM. |
+| `BASALT_GLIMMER_PROMPT16=0` | Keeps the Glimmer prompt read on the int8 (MMQ) products instead of the 16-bit GEMM (used for windows of 256 rows and up). |
 | `BASALT_UNION_EMU=1` | Uses the older union prompt-attention kernel (Qwen4). |
 | `BASALT_M5_DENSE_MMQ=1` | gfx11, NemoChonk thin packs: the prompt read's dense K-quant products on MMQ, not the 16-bit GEMM. |
 | `BASALT_DENSE_PROMPT16_ROWS=N` | gfx11, dense engine (qwen35): prompt chunks of N rows or more run their GGUF-quant products on the 16-bit GEMM (default 2500; 0: none). Shorter chunks are faster on MMQ. The two round differently, so a reply can depend on how much of the prompt was cached. |

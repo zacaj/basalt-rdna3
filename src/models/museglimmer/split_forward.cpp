@@ -14,12 +14,12 @@ namespace basalt::models::museglimmer {
 namespace {
 
 template <class A>
-void lay_pipe_card0(SplitShared& sp, const Geometry& g, int64_t R, bool drafter, bool mx8, A&& a) {
+void lay_pipe_card0(SplitShared& sp, const Geometry& g, int64_t R, int64_t batch_width, bool drafter, bool mx8, A&& a) {
     const int64_t E = g.n_embd;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     auto i = [&](int64_t n) { return (int32_t*) a((size_t) n * 4); };
     // Chain 0 aliases main_sh.blog and main_sh.draft.dacc; chain 1 owns isolated copies.
-    sp.pipe[1].blog = f(R * g.n_vocab);
+    sp.pipe[1].blog = f(batch_width * g.n_vocab);   // as main_sh.blog
     sp.pipe[0].io0 = i(2 * R);
     sp.pipe[1].io0 = i(2 * R);
     sp.head_xn = f(R * E);
@@ -58,7 +58,7 @@ uint64_t split_pipe_bytes(const Geometry& g, int sessions, bool drafter, bool mx
         return mark;
     };
     SplitShared sp;
-    lay_pipe_card0(sp, g, window_rows(sessions), drafter, mx8, count);
+    lay_pipe_card0(sp, g, window_rows(sessions), window_rows(sessions), drafter, mx8, count);
     return sum;
 }
 
@@ -198,7 +198,7 @@ bool SplitShared::init(const MuseGlimmerModel& m, Shared& main_sh, int rows, std
         pipe_bufs.push_back(q);
         return q;
     };
-    lay_pipe_card0(*this, m.geo(), rows, m.has_drafter(), m.pack().mx8, alloc0);
+    lay_pipe_card0(*this, m.geo(), rows, main_sh.batch_width, m.has_drafter(), m.pack().mx8, alloc0);
     if (ok && head_ws.tickets_n && cudaMemset(head_ws.tickets, 0, head_ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (!ok) {
         cudaGetLastError();
