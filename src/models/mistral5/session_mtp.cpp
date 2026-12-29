@@ -80,7 +80,7 @@ bool Session::history_flush(std::string& err) {
     stage_row_kv(slot, true);   // the MTP block's row table for these rows: each row's own session's cache
     cudaEventRecord(b.stage_ev[slot], stream_);
     try {
-        embed_rows(m_.embedding(), w.io, rows, E, w.xr, stream_);
+        embed_plain(w.io, rows, w.xr);
         mtp_concat(w.xr, b.dr.cat, mt.enorm, mt.hnorm, g_.rms_eps, rows, E, w.proj, stream_);
         mx8(w, mt.eh, w.proj, rows, w.xf);
         bk::rms_norm_rows(w.xf, mt.attn_norm, rows, E, g_.rms_eps, w.xa, stream_);
