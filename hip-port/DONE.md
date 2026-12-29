@@ -12,6 +12,15 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
   (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
   BASE needs `experts` and `gguf`.
+- [x] [perf][qwen4] Which qwen4exp-only paths should move to common code (read through 2026-12-29, nothing built):
+
+  | path | who has it | worth moving? |
+  |---|---|---|
+  | dense prompt product (`prefill::DenseGemm`) | Flash-Next, Qwen4, qwen35, mistral5 (Glimmer partly) | **inkling2** is the one to add: `mul_mat_q` is 44% of its prefill kernel time (deferred item); deepseek41, hy4flash, ernie55, gemma4, glm5next not looked at |
+  | device-planned MoE tail | Flash-Next, Qwen4 | yes for mistral5 / inkling2 (already a TODO item); on Flash-Next it is ~18% of decode against the host plan |
+  | expert copy-ahead on prompts | Flash-Next, Qwen4 | maybe (already a TODO item: measure link idle first) |
+  | kernel fusions (gated residual, GDN, attention) | Flash-Next, Qwen4 | maybe (already a TODO item) |
+  | usage-ranked VRAM swaps (`SwapRanker`), PCIe admission | Flash-Next, Qwen4 | no: the other engines learn placement through `core::ExpertTier` |
 - [x] [perf][decode][stq][exl3][qwen4] Stage the trellis codebook in LDS in the grouped down kernel?  No (2026-12-29):
   tried with `stage_iq_grid` in `native_down_multi_kernel`, and on the 7900 XT the launch got slower, 30.9 -> 33.5 us
   (Gyro-L thin pack) and 28.9 -> 32.0 us (Gyro-M), ~3,700 launches each under rocprofv3.  A down block does 8 rows,

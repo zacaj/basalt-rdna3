@@ -40,3 +40,5 @@ PENDING.
 18. **Trellis codebook in LDS (grouped down)**: TRIED, not worth it (8-11% slower kernel), reverted.  `lds.sh`.
 13. **Host KV copy engine**: ANSWERED: compute blit for VMM host memory, SDMA only for registered / pinned.  Fix not
     attempted (needs a different allocation or HSA copies; ~10 ms of 34 a window at best).  `copyprobe/`.
+--. **qwen4-only paths to share**: DONE as a read-through (table in DONE); the one not already on the list is moving
+    inkling2 onto `prefill::DenseGemm`.

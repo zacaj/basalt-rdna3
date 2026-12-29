@@ -156,7 +156,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   4.2%.  Decode: `native_q8p_chain_gemv` ~3.8 ms a token, and 16-byte loads in the same chain order gave no speed.  
 - [ ] [deferred][feat][mtp][qwen4] build the pack's MTP section from Strata's `mtp-Qwen4-35B-A3B-Q4_0.gguf` (on S980; blk.40 with
   llama.cpp names). 
-- [ ] [perf][qwen4] examine the qwen4-specific code for any optimized structures/paths like the now-shared Gemm prefill which should be moved to a common area and utilized on more models
 
 ## Deferred (parked on purpose)
 
