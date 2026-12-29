@@ -55,6 +55,16 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   `HIP_FORCE_DEV_KERNARG=1`, `HSA_NO_SCRATCH_RECLAIM=1`, `HSA_ENABLE_SDMA=0`, `AMD_DIRECT_DISPATCH=0`,
   `HSA_CWSR_ENABLE=0`.  If it is not a profiler effect (tok/s is within 6% with and without
   it), removing it would about double decode.  `~/tmp/llama-ab/basalt-unattended-1228/prof/`, `hip.py`.
+  Second pass, same day, nothing fixed: every model's trace has the GPU only 34-64% busy, so it is likely not Glimmer's
+  alone.  The gaps follow no fixed period (not the 60 Hz of `squint`, which keeps ~10% of the card's gfx engine) and the
+  kernels on both sides use no scratch.  `gpu_busy_percent` cannot settle it: it reads 100% during an unprofiled decode
+  but also 99% for a queue that only waits on a signal.  Kernel time (profiled) is ~5.4 ms of the ~12.4 ms an
+  unprofiled token takes, so I think the gaps are real.  A plain HIP stream of 40k kernels (1 us to 4 ms each) has no
+  hole over 2 ms under the same desktop load (`$S/busy/gaps.cpp`), so it takes something the engine does.  No gain from
+  `AMD_OPT_FLUSH=0`, `ROC_SIGNAL_POOL_SIZE`, `DEBUG_CLR_MAX_BATCH_SIZE=1`, `ROC_SYSTEM_SCOPE_SIGNAL=0`,
+  `ROC_ACTIVE_WAIT_TIMEOUT`.  Next: HIP events at the `wmma -> add_norm -> rms -> quantize` boundaries inside the engine
+  (confirm unprofiled, then bisect); and one run with `squint-igpu-mirrors` stopped (**you**: it blanks or freezes the
+  mirrored screens, so I did not).
 - [ ] [perf][decode] Other models' drafted windows could use `native_wmma_window` (the GGUF-type WMMA kernel, 2026-12-29,
   wired into Glimmer's `q4_product` only): callers of `native_mmvq` / `iq_mmvq` with more than 2 columns are in the
   deepseek41 attention and DSpark paths, qwen4exp's MTP, hy4flash and glm5next.  Its sums run in another order than the
@@ -98,7 +108,8 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [perf][prefill][glimmer] The GPU idles about 4 s of a 19 s read (CLI 16.5k tokens, 2026-12-28; the unprofiled
   time matches, so it is not the profiler): 2.5 s between the attention's chunk launches (`attn_flash` / `attn_merge`,
   67k gaps of ~37 us) and 0.9 s between converting a slice and multiplying it.  Try larger key chunks for prompt
-  windows first.
+  windows first.  (2026-12-29: `gpu_busy_percent` reads 100% over an unprofiled prompt read, but it also does for a
+  waiting queue, so it says nothing either way.)
 - [ ] [correctness][prefill][glimmer] a Q4_K prompt's logits depend on the window width (128 against 1024 rows: up to
   0.04 in logprob, same first token, 2026-12-28).  Find whether the MMQ product or the attention sums by width; a cached
   prefix splits a prompt into other windows, so cold and cached replies may differ too (not checked).

@@ -81,3 +81,6 @@ PENDING.
 ## Expert reporting, dsv4 / FN "degraded" (2026-12-29) - done, details in DONE.md
 - Verdict: not an engine regression (the pre-merge build is as slow today).  Data and scripts: `$S/regr/`.  The old
   build is in `/var/mnt/3TB-D/tmp/basalt-7b1/` (a `git archive` export, not a worktree; safe to delete).
+
+## Glimmer decode gaps, second pass (2026-12-29) - not solved
+- Findings are in the TODO item.  Scripts: `$S/busy/`.  Lesson: `gpu_busy_percent` counts a waiting queue as busy.
