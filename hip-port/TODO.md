@@ -62,7 +62,10 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   unprofiled token takes, so I think the gaps are real.  A plain HIP stream of 40k kernels (1 us to 4 ms each) has no
   hole over 2 ms under the same desktop load (`$S/busy/gaps.cpp`), so it takes something the engine does.  No gain from
   `AMD_OPT_FLUSH=0`, `ROC_SIGNAL_POOL_SIZE`, `DEBUG_CLR_MAX_BATCH_SIZE=1`, `ROC_SYSTEM_SCOPE_SIGNAL=0`,
-  `ROC_ACTIVE_WAIT_TIMEOUT`.  Next: HIP events at the `wmma -> add_norm -> rms -> quantize` boundaries inside the engine
+  `ROC_ACTIVE_WAIT_TIMEOUT`.  Traced again the same day, 1 slot, share of the decode window in gaps over 1 ms (most common length): Glimmer Q4_K
+  51% (6 ms), Glimmer GSQ-RCO IQ3_S 43% (5.5-6 ms), qwen3.6-27B (the dense engine) 40% (6 ms), Qwen4-35B 13% (1-3.5 ms,
+  no 6 ms group).  So not Glimmer's alone, and not one engine's.
+  Next: HIP events at the `wmma -> add_norm -> rms -> quantize` boundaries inside the engine
   (confirm unprofiled, then bisect); and one run with `squint-igpu-mirrors` stopped (**you**: it blanks or freezes the
   mirrored screens, so I did not).
 - [ ] [correctness][mistral5] the prompt read is not bit-identical across chunk lengths: greedy `spec 0` output on

@@ -87,14 +87,17 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
   | model | 1 | 2 | 4 | 8 | 16 | best |
   |---|---|---|---|---|---|---|
-  | Qwen4-35B IQ3_XXS | 163 | 175 / 150 | 210 / 195 | 170 / **242** | 186 / 177 | `spec 0` at 8 |
-  | NemoChonk | 110 | 137 / 120 | **147** / 141 | 107 / 126 | - | drafted at 4 |
-  | Swift Flash-Next IQ3_XXS | 70 | 91 / 87 | 90 / 118 | 105 / 124 | 117 / **125** | `spec 0` at 4-8 |
-  | Inkling-2 mini | 82 | 95 / 84 | **104** / 100 | 64 / 61 | - | drafted at 4 |
-  | Glimmer Q4_K | 71 | 75 / 48 | 80 / **88** | 26 / 53 | - | `spec 0` at 4 |
-  | DeepSeek V4.1 Flash | 22 | 34 / 21 | 35 / 33 | 43 / 44 | 50 / **52** | 16 slots, 3.3 each |
-  | Qwen3.8-27B (48k: 50k is 12 MiB short of KV) | 43 | 44 / 44 | - / 41 | - | - | 1 |
+  | Qwen4-35B IQ3_XXS | 153 | 175 / 150 | 210 / 195 | 170 / **242** | 186 / 177 | `spec 0` at 8 |
+  | NemoChonk | 114 | 137 / 120 | **147** / 141 | 107 / 126 | - | drafted at 4 |
+  | Swift Flash-Next IQ3_XXS | 80 | 91 / 87 | 90 / 118 | 105 / 124 | 117 / **125** | `spec 0` at 4-8 |
+  | Inkling-2 mini | 86 | 95 / 84 | **104** / 100 | 64 / 61 | - | drafted at 4 |
+  | Glimmer Q4_K | 77 | 75 / 48 | 80 / **88** | 26 / 53 | - | `spec 0` at 4 |
+  | DeepSeek V4.1 Flash | 23 | 34 / 21 | 35 / 33 | 43 / 44 | 50 / **52** | 16 slots, 3.3 each |
+  | Qwen3.8-27B (48k: 50k is 12 MiB short of KV) | 47 | 44 / 44 | - / 41 | - | - | 1 |
 
+  - Column 1 was measured again (2026-12-29, one discarded warm-up, then 3 runs; it had been a load and 2 runs): first
+    readings 163 / 110 / 70 / 82 / 71 / 22 / 43.  Only Flash-Next moved by more than ~10%, and its runs spread 74-86.
+    Glimmer's speed follows the draft rate of each sampled run (66 tok/s at 0.26, 96 at 0.42).
   - Glimmer's KV pool holds about four 32k conversations: at 8 requests wait and re-read their prompts (ttft to 95 s).
   - The 27B runs drafted requests one at a time (ttft of the second 12-15 s), and its drafted 4-slot start is refused
     (1956 MiB of KV needed, 1476 available).
