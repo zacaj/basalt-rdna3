@@ -107,3 +107,9 @@ Left in TODO.md, and why:
 - Served `code`, temp 0, spec 12, 1 slot, traced with batch 1: Q4_K 50 ms/round (matmul 77% of kernel time), GSQ-RCO
   IQ3_S 64.5 (74%, `q256` wmma), unsloth IQ3_XXS 57.8 (79%: `q256` 51% + the Q4 kernel 29%).  STQ packs do not load on
   HIP (kernels not ported).  `~/tmp/llama-ab/basalt-unattended-1228/quant/`.
+
+## Glimmer: would another Q4 compute faster? (2026-12-29)
+- Meta's INT4-Q4_K is a real asymmetric fit: per 32 weights `dmin*min / (d*scale)` is 6.4 to 8.6 (p10-p90, median 7.5),
+  so the min term cannot be dropped losslessly.  No window kernel here takes Q4_0.
+- The Q4_K tensors are 15.67 GB, ~20 ms to read once at 800 GB/s; `native_q4k_wmma` takes 33.5 ms a round.  Not tried:
+  stubbing its float epilogue to see what that costs.
