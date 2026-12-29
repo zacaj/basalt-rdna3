@@ -26,9 +26,8 @@ Measured 2026-12-28, automatic placement, 200k context (`~/tmp/llama-ab/hostkv/`
 (rough: the two runs placed 215 and 218 experts a layer on the card and drafted other text).
 
 Open:
-- **Bit identity with the resident cache is not shown.**  Automatic placement repeats bit for bit, but host mode places
-  3 more experts a layer, and CPU and GPU experts round differently.  Next: raise host mode's `vram-reserve-mib` until
-  both place the same count.
+- Bit identity with the resident cache: shown 2026-12-29 for prompts up to 300 tokens at equal expert placement
+  (`vram-reserve-mib 610` in host mode against 512); longer prompts do not repeat in either mode (DONE.md).
 - A pinned `expert-cache` does not repeat itself in either mode (not looked into), and its runs coincided with GPU
   resets.
 

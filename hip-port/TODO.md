@@ -24,9 +24,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   on IQ3_XXS, and `pcie_admit=1` on top 42.0 -> 49.8.  Still to do there: teach the device plan the PCIe share or pick
   the host plan by itself where it is faster; before `pcie_admit` is a default, greedy and quality checks, an IQ pack,
   more than one slot or card.  STQ's per-expert layout is excluded from the PCIe share (`has_per_expert`).
-- [ ] [correctness][kv][mistral5] `--kv-resident host` runs on HIP since `map_host`; its output is not yet shown
-      bit-identical to the resident cache, and its decode cost is only rough (2026-12-28).  See
-      [plan-glimmer-kv-stream.md](plan-glimmer-kv-stream.md).
 - [ ] [perf][kv][glimmer] host KV decode at long context (2026-12-28, 141k tokens): drafted 77 -> 48 tok/s, undrafted
       26 -> 12.  Each window copies about 1 GB; only part hides behind compute (+34 ms a drafted window of a 52 ms copy).
       Found 2026-12-29: HIP copies from VMM-mapped host memory (`map_host`) with a **compute blit**, whatever the copy

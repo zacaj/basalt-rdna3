@@ -12,6 +12,12 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
   (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
   BASE needs `experts` and `gguf`.
+- [x] [correctness][kv][mistral5] `--kv-resident host` output against the resident cache (2026-12-29, NemoChonk, greedy,
+  48 tokens with logprobs, `spec 0`, 50k).  **Bit-identical** up to 300-token prompts once both place the same experts:
+  host mode leaves more VRAM free and places one or two more per layer, which changes which rows the CPU computes, so
+  give it `vram-reserve-mib 610` against the default 512 (243 experts a layer, 233 beside the prompt).  From 512 tokens
+  neither mode repeats itself (resident against resident differs too: streamed prompt experts), so no identity claim
+  there.  `~/tmp/llama-ab/basalt-unattended-1228/kvh/`.  The decode cost was not remeasured.
 - [x] [perf][decode][mistral5][serve] NemoChonk slot investigation (2026-12-29, `max-context 50000` per slot, 2 x N jobs
   of `code` / `prose` 600 tokens, no crash since the `history_flush` fix, squint healthy, ~20.2 of 20 GiB VRAM in use at
   every width).  All slots' tok/s (each request's):

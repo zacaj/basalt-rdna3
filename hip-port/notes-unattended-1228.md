@@ -51,3 +51,5 @@ PENDING.
 15. **mistral5 multi-slot**: not started beyond the profile (4 slots: GPU 83% busy, no single hot spot).
 26. **Drafting off above X slots**: looked into; thresholds in TODO; building it is your call.
 20. **Qwen4 8-slot profile**: profiled; Carnelian's wide-batch kernels not ported (a kernel port of its own).
+12. **mistral5 host KV identity**: DONE, identical at equal expert placement (to 300 tokens; longer prompts don't
+    repeat in either mode).  `kvh/`.
