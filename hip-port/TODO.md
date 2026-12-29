@@ -57,9 +57,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
       2026-12-20): give `gdp_scan` a conv row stride and use it on the HIP prompt path in place of `gdp_gram` +
       `gdp_scan_prompt`.  Expected ~3% (under the 5% bar, small change).  Strata's wave kernel only if the scan is still
       over 5% after that.  Nothing built or measured yet: see [plan-nemo-scan.md](plan-nemo-scan.md).
-- [ ] [perf][decode][stq][exl3][qwen4] Small, output unchanged: the STQ / Gyro-L grouped down kernel reads its codebook
-  from global memory; stage it in LDS.  Estimated ~2% of decode on those packs (33 vs 24 us a launch against IQ3's,
-  DONE).  Watch the 64 KiB LDS limit and load every option of that path.
 - [ ] [correctness][mistral5] the prompt read is not bit-identical across chunk lengths: greedy `spec 0` output on
   `data/bench/prefill.ids` differs between a 16384 and a 4096 chunk (2026-12-26, repeatable per length, also on a binary
   from before the 16-bit dense products).  Not localized; see the output identity notes in CLAUDE.md.  A cached prefix

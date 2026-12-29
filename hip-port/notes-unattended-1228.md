@@ -37,3 +37,4 @@ PENDING.
     `pcie_admit` wins back 0-4%.  `pcie.sh`, `pcie-*.log`.
 8. **STQ per-expert packs' low hit rate**: DONE, a real bug (upstream's too, CUDA paths the same): size-blind swap
     pairing.  `stq2` with 5,900 VRAM experts 75% -> 96% on `code`; table in DONE.  `stqhit.py`.
+18. **Trellis codebook in LDS (grouped down)**: TRIED, not worth it (8-11% slower kernel), reverted.  `lds.sh`.

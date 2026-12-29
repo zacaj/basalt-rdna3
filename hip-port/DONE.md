@@ -12,6 +12,10 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
   (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
   BASE needs `experts` and `gguf`.
+- [x] [perf][decode][stq][exl3][qwen4] Stage the trellis codebook in LDS in the grouped down kernel?  No (2026-12-29):
+  tried with `stage_iq_grid` in `native_down_multi_kernel`, and on the 7900 XT the launch got slower, 30.9 -> 33.5 us
+  (Gyro-L thin pack) and 28.9 -> 32.0 us (Gyro-M), ~3,700 launches each under rocprofv3.  A down block does 8 rows,
+  too few to pay for copying 4 KiB in.  Reverted.
 - [x] [perf][decode][exl3][qwen4] STQ packs with a rate per expert (2.0 / 3.0 bpw, `-same-*` splices) missed far more
   than their slot count implies (2026-12-29).  Their VRAM slots are as long as the expert the start put there, and the
   swap ranking paired the i-th hottest cold expert with the i-th coldest resident whatever the sizes; the pairs that did
