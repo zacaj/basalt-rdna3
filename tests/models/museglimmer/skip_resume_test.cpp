@@ -17,6 +17,7 @@
 #include "models/museglimmer/pack.hpp"
 
 #include "basalt/model/multi_gpu.hpp"
+#include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/program/options.hpp"
 
 #include <cuda_runtime.h>
@@ -123,6 +124,7 @@ int main(int argc, char** argv) {
     const std::string kv = argc > 3 ? argv[3] : "nvfp4";
     const int cut = argc > 4 ? std::atoi(argv[4]) : 36;
     int64_t cells = 0;
+    int unit = kChunk;   // the rows a prompt read takes before it looks at a stop: a Q4_K pack's prompt windows
     {
         models::museglimmer::Pack pk;
         std::string perr;
@@ -131,6 +133,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         cells = models::museglimmer::draft_ring_cells(pk.geo.draft);
+        if (pk.geo.q4k) unit = models::museglimmer::kQ4Rows;
     }
     {
         program::CommonOptions o;
@@ -209,7 +212,7 @@ int main(int argc, char** argv) {
         int reached = 0;
         need(read(resumed, p, 0, first_stop, [&] { return reached > 0; }, &reached), "stopped read");
         const auto& m = static_cast<const models::museglimmer::MuseGlimmerModel&>(*started.model);
-        const bool ended = reached == (models::museglimmer::split_ahead(m.pack(), m.cut(), false) ? 2 : 1) * kChunk;
+        const bool ended = reached == (models::museglimmer::split_ahead(m.pack(), m.cut(), false) ? 2 : 1) * unit;
         check(ended, "the first read stopped after the chunks it had started (" + std::to_string(reached) + ")");
         if (!ended) continue;
         const int64_t B = reached + cells;   // the ring boundary of the last chunk read for the read's stop
