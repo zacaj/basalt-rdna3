@@ -12,6 +12,10 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
   (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
   BASE needs `experts` and `gguf`.
+- [x] [perf][prefill][swift][serve] Flash-Next short reads: **keep the default** (2026-12-29).  On real follow-up
+  turns (served chats, cached conversation, 17-33 fresh tokens) the short-read path takes 117-178 ms (220-245 for 32-33
+  tokens), `--short-read 0` 309-375 ms: 2-2.5x faster, the reverse of the fresh-prompt measurement of 12-26.  Replies of
+  the two differ (different arithmetic).  The ~0.3 s floor of a prompt-path read stands.  Harness: `$S/short/`.
 - [x] [correctness][inkling2] Long prompts differ between `max-running 1` and 2: **by design** (2026-12-29).  With
   several slots a prompt is read in pieces that end at multiples of 4096 and no read widens its chunk
   (`prefill_window_rows`, `session_internal.hpp`), so that it takes the same arithmetic alone or beside other requests;

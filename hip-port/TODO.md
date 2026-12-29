@@ -132,13 +132,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   gate/up fusion was judged under 1% (DONE 2026-12-24) (2026-12-26).
 - [ ] [perf][prefill][qwen27] 16-bit prompt products below 384 rows (the default threshold): they would need the weights converted inside the
   GEMM's tile loads (a chunk now converts all of them).  See [plan-dense-gemm16.md](plan-dense-gemm16.md) (2026-12-26).
-- [ ] [perf][prefill][swift][serve] Flash-Next: the short-read path was slower than the prompt path it replaces.
-  Fresh prompts sent straight to the engine (2026-12-26, IQ3_XXS thin pack, 7900 XT, two reads each): with drafting on,
-  64 tokens (`--short-read 64`, decode windows) 0.52-0.58 s against 0.32-0.37 s for 66 tokens (prompt path); 32 tokens
-  0.35-0.42 s.  With drafting off, 32 tokens 0.9 s and 64 tokens 1.2-1.6 s.  Not checked: real follow-up turns on a
-  cached conversation, which may differ.  Time those with `--short-read 0` against the default (the two paths compute
-  differently, so compare replies too).  Also open: any read takes at least ~0.3 s, and how much of that is converting
-  the ~4 G of dense weights per chunk is not separated.  Harness: `~/tmp/llama-ab/basalt-q27g16/qfn/`.
 - [ ] [bug][prefill] CUDA: `prefill_native_bf16_test` fails at once with `cublasLtMatmul: cuBLAS status 15` (RTX 5060 Ti,
       CUDA 13.0, 2026-12-28), here and on plain upstream f38916900.  So `native_bf16` is not checked.  Not looked into.
 - [ ] [deferred][perf][prefill] `mul_mat_q` (src/prefill/mmq): dense 5120x2816x4096 is ~50 TOPS against ~92 raw int8 WMMA and
