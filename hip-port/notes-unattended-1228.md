@@ -77,3 +77,7 @@ PENDING.
 - With vision: max-running 2 and 4 refuse to load even at 100k context (3335 MiB needed, 3084 available).  The config
   has 1 slot at 250k; without "vision" 4 slots should fit as the usual Glimmer pack does (not tried).
 - The EXL3 download (17 GB, `/var/mnt/3TB-D/models/Muse-Glimmer-1.5-30B-Uncensored-exl3-SC-4.0bpw/`) can be deleted.
+
+## Expert reporting, dsv4 / FN "degraded" (2026-12-29) - done, details in DONE.md
+- Verdict: not an engine regression (the pre-merge build is as slow today).  Data and scripts: `$S/regr/`.  The old
+  build is in `/var/mnt/3TB-D/tmp/basalt-7b1/` (a `git archive` export, not a worktree; safe to delete).

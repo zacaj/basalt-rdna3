@@ -35,6 +35,26 @@ def engine_settings(info: dict) -> dict:
     return out
 
 
+def engine_experts(info: dict, rates: dict | None) -> dict | None:
+    """`basalt_effective`'s `experts`: where the routed experts live, from the engine's start-up INFO words, and how this
+    request's lookups went (`rates`); None for a model that routes none."""
+    total = info.get("spill_total")          # every routed (layer, expert) pair, wherever it lives
+    if not isinstance(total, int) or total <= 0:
+        return None
+    out = {"total": total}
+    slots, ram, ssd = info.get("expert_slots"), info.get("ram_experts_mib"), info.get("spill_experts")
+    if isinstance(slots, int):
+        out["vram_slots"] = slots
+        out["vram_pct"] = round(100.0 * min(slots, total) / total, 2)
+    if isinstance(ram, int):
+        out["ram_gib"] = round(ram / 1024, 1)
+    if isinstance(ssd, int):                 # held by the file alone
+        out["ssd"] = ssd
+        out["ssd_gib"] = round((info.get("spill_bytes") or 0) / 2 ** 30, 1)
+    out.update({k: v for k, v in (rates or {}).items() if v is not None})
+    return out
+
+
 class ServiceFinish:
     """Service's request accounting: what a request writes to the status, the totals, the history and the log."""
 
@@ -63,6 +83,9 @@ class ServiceFinish:
                "context": self.engine.max_context or getattr(self.engine, "known_ctx", 0),
                "answer_room": self.answer_room, "fit_max_tokens": self.fit_max_tokens,
                **engine_settings(getattr(self.engine, "info", None) or {})}
+        experts = engine_experts(getattr(self.engine, "info", None) or {}, getattr(self.request_ctx, "expert_rates", None))
+        if experts:
+            out["experts"] = experts
         defaulted = sorted(k for k in self.sampling_defaults
                            if (k in ENGINE_SAMPLING or k in OPTIONAL_SAMPLING) and req.get(k) is None and s.get(k) is not None)
         if defaulted:
@@ -71,6 +94,7 @@ class ServiceFinish:
 
     def _start_request(self, st, rate, par, wait_key, path, ids, max_new) -> None:
         """The request leaves the queue and the engine starts reading its prompt."""
+        self.request_ctx.expert_rates = None     # (a connection's thread serves several requests)
         with self.status_lock:
             self.status["queued"] -= 1
             self.waiting.pop(id(wait_key), None)
@@ -166,6 +190,7 @@ class ServiceFinish:
         routed = last["lookups"] + (last.get("offloaded") or 0) if last.get("lookups") is not None else 0
         pcie_share = round(last["offloaded"] / routed, 3) if last.get("offloaded") is not None and routed else None
         ssd_share = round(last["file_reads"] / routed, 3) if last.get("file_reads") and routed else None
+        self.request_ctx.expert_rates = {"hit_rate": hit_rate, "pcie_share": pcie_share, "ssd_share": ssd_share}
         seen = prompt_tokens_seen(len(ids), last)   # less than len(ids) when cancelled mid-read
         account = self.accounting
         account.requests_done += 1

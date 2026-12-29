@@ -12,6 +12,23 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
   (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
   BASE needs `experts` and `gguf`.
+- [x] [serve] Expert placement reaches `bench.py` (2026-12-29): basalt sent nothing.  `basalt_effective.experts` in a
+  reply now has `total`, `vram_slots`, `vram_pct`, `ram_gib`, `ssd`, `ssd_gib` (and the hit and PCIe shares);
+  `bench.py` prints "Experts in VRAM" / "Experts in RAM: X GiB (N on disk only)".  The `bench.py` half is in
+  `~/bin/model-configs/bench/` (untracked there).  Seen on DeepSeek (9.38%, 46.5 GiB, 7960 on disk) and Flash-Next
+  (35.3%, 40 GiB, 0).
+- [x] [perf][dsv4] "Performance degraded": **not the engine** (2026-12-29).  Usual config, same hour: the pre-merge build
+  (7b1adc0d74a, what gave 31-33 on 12-28) 25.7-28.5 tok/s, today's 25.3-29.0, today's with the PCIe share beside
+  spilling off 27.4-28.9.  The old binary's CPU pool itself dropped from 56 to 44 GB/s.  What differs is the machine:
+  swap full (8/8 GB), 16 GB of shared memory, other containers running, and only 8 of the engine's 50 GB of RAM
+  experts in huge pages (11.6 GiB of 2 MiB-capable free memory: fragmented after 5.8 days up).  Which of these costs the
+  speed is not shown; a re-run after a reboot is in `TODO.md`.  The merge did turn the bus on beside SSD spill
+  (`fetch_spill_hits`: 18% of lookups, CPU pool 44 -> 35 GB/s), with no measurable speed change either way (mean +4%
+  off, inside the run-to-run noise), so it stays.  Older, higher figures (12-22: 35-49) were an earlier state not
+  compared.
+- [x] [perf][FN] "j=1 is 70, used to be 90-100+": no steady regression (2026-12-29).  The sweep's figure was the first
+  `code-25k` after a load.  Usual config today: `code` 93-98 (12-28: 83-110), `code-25k` 78-81 (12-24..28: 80-96, a
+  little low; same machine-state caveat as DeepSeek).
 - [x] [glimmer][exl3] Muse-Glimmer-1.5-30B-Uncensored (Honkware, EXL3 4.0bpw) runs as a Q4_K pack with DFlash and
   vision (2026-12-29): `llm basalt glimmer-uncensored` (local config).  No EXL3 path for this model: decoded to a BF16
   GGUF and requantized with `llama-quantize --pure ... Q4_K` (plain `Q4_K` is Q4_K_M, 1.16 GiB bigger: too big with

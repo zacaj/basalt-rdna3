@@ -12,9 +12,9 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
       256-column blocks (K 1280, 2304, 6144) and no model on disk has one (3, 6, 12, 16, 48; 16, 26, 78; 2, 8, 16).  The
       8-row kernel only serves batched segments of over 4 rows and 4096 keys, which would go to the flash kernel if the
       batched-reply item below is fixed that way.
-- [ ] at least deepseek, maybe others, are't reporting how many experts they have in ram to bench.py ?
-- [ ] [perf][dsv4] performance seems to have degraded significantly compared to earlier benchmarks?
-- [ ] [perf][FN] j=1 performance in the parallel sweep seems to have degraded  compared to earlier benchmarks?  70 reported there but we have past results that are 90-100+
+- [ ] [perf][dsv4] Re-run the usual DeepSeek config after a reboot (2026-12-29: 26-29 tok/s on the current **and** the
+  pre-merge build, against 31-33 on 12-28; see `DONE.md`).  If it is back to 31+, it was the machine's state; then check
+  whether the RAM tier can get huge pages more surely (8 of its 50 GB were in them).
 - [ ] New upstream paths with no HIP body (they take the older path or refuse): INT8 `moe_iq` prefill, deepseek41
       `index_weights_kernel`, the `qsa` prompt stream, the CUB panel screen in mistral5, the i8 planes dispatch.
       Read through 2026-12-28, nothing built: `index_weights` already takes `gemm_bf16_kernel` on HIP; `moe_iq` experts
