@@ -12,6 +12,9 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
   (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
   BASE needs `experts` and `gguf`.
+- [x] `BASALT_HIP_NO_CONTRACT_SOURCES` against upstream's successor files (2026-12-28): every unit that compiles the
+  shared MoE code is listed; `iq_*`, `mmvq_multi`, `dec_moe_*`, `mistral5_{kernels,sdsa}` parity fail only on the known
+  `dec_moe_parity_kq` peer-math rows (31) and the new EXL3 `v8_dev` cases.
 - [x] [bug][glimmer][vision] A Q4_K pack ignored pictures: they arrive inside `prefill_chunk` (`prefill_pictures_as_text`),
   and `body_q4k`'s windows embedded the placeholder tokens (2026-12-28).  A window now stops at a picture's edges and a
   picture window reads its rows.  Served, Q4K-dflash-vision pack: a solid red picture was "Black" before, "red" now.

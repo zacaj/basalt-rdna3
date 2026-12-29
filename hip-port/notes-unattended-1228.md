@@ -18,3 +18,13 @@ PENDING.
    (shapes) or would be superseded (batched segments -> flash kernel).  Findings in TODO.md.
 2. **HIP `hc_slice_tokens`**: DONE (answered: no size helps).  `hcslice.sh`, `hcslice.txt`.
 9. **convert.py thin BASE crash**: DONE (refuses at the start, both --exl3 and --checkpoint).
+3. **NemoChonk draft acceptance after the merge**: DONE (bug).  The merge's keys-only shortcut in `sdsa_keys`
+   offset the QKV weight as MXFP8; thin packs are K-quants, so the MTP cache rows of accepted tokens were garbage.
+   Not the sampled-drafting bias fix `10f5bbd33` (checked with a build without it).  Fixed, matches the full product
+   token for token.  `m5bench.sh`, `m5cli*.sh`.  Upstream has the same code (affects any non-MXFP8 pack): worth
+   reporting upstream.
+4. **No-contract source list**: DONE (checked, complete).  `ctest4.log`, `kq.log`.
+30. **LDS remap in Glimmer flash attention**: DONE (-6% of prompt windows, same output).  The NemoChonk and Inkling-2
+    ones are still in TODO.md.
+38. **Glimmer Q4_K pictures**: DONE (bug: pictures were ignored).  `vis.sh`, `vis-{old,new}.out`.
+39. **dequant_bf16_test**: DONE (already fixed before this run).

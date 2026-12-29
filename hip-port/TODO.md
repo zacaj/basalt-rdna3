@@ -15,7 +15,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] mistral5 (NemoChonk): draft acceptance fell after the merge (0.68 -> 0.61 on the 25k prompt, 0.67 -> 0.54 short;
       generation ~11% slower with drafting). With drafting off both builds generate equally fast, so it is the numbers,
       not kernel speed; the source of the change is not found.
-- [ ] Check the `BASALT_HIP_NO_CONTRACT_SOURCES` entries moved to upstream's successor files with the parity tests.
 - [ ] New upstream paths with no HIP body (they take the older path or refuse): INT8 `moe_iq` prefill, deepseek41
       `index_weights_kernel`, the `qsa` prompt stream, the CUB panel screen in mistral5, the i8 planes dispatch.
 - [ ] [perf][decode][qwen4] native packs (thin, spliced, trellis) never have the GPU read missed experts over PCIe:
