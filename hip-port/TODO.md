@@ -129,9 +129,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [perf][decode][prefill] Kernel fusions like qwen4exp's (gated residual, GDN, attention) in the other engines: the
   kernels fit that architecture and do not carry over, so look for launch chains in each engine's own trace.  Its MoE
   gate/up fusion was judged under 1% (DONE 2026-12-24) (2026-12-26).
-- [ ] [correctness][inkling2] the long prompt (4k tokens) gets different greedy logits at `max-running 2` than at 1 (up to
-  0.67 in logprob at token 1, different reply), one request at a time or two at once, drafting or not (2026-12-25).
-  Short prompts match.  Not looked into.
 - [ ] [perf][prefill][qwen27] 16-bit prompt products below 384 rows (the default threshold): they would need the weights converted inside the
   GEMM's tile loads (a chunk now converts all of them).  See [plan-dense-gemm16.md](plan-dense-gemm16.md) (2026-12-26).
 - [ ] [perf][prefill][swift][serve] Flash-Next: the short-read path was slower than the prompt path it replaces.

@@ -12,6 +12,12 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
   (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
   BASE needs `experts` and `gguf`.
+- [x] [correctness][inkling2] Long prompts differ between `max-running 1` and 2: **by design** (2026-12-29).  With
+  several slots a prompt is read in pieces that end at multiples of 4096 and no read widens its chunk
+  (`prefill_window_rows`, `session_internal.hpp`), so that it takes the same arithmetic alone or beside other requests;
+  one slot splits it into equal chunks, up to 8192 rows wide.  Other cut points give other sums.  Each configuration is
+  deterministic (cold, repeated and prefix-cached first tokens are bit-identical).  Today: identical to 4200 tokens,
+  0.03-0.15 in logprob from 8100 (the 0.67 at 4k of 12-25 did not reproduce).  Nothing to change.
 - [x] [perf][prefill][mistral5] NemoChonk prompt scan (2026-12-29): the HIP prompt path now uses the window's
   `gdp_scan` (given a conv row stride) in place of `gdp_gram` + `gdp_scan_prompt`.  Cold reads: 4.5k tokens 2273 ->
   2183 ms, 9k 4109 -> 3917, 17k 8072 -> 7769 (+4-5%).  Strided and packed scans are bit-identical
