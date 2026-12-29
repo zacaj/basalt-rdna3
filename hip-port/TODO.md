@@ -51,7 +51,9 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   and half of them are 5.7-5.8 ms.  The host sits in `hipStreamSynchronize`.  Ruled out: graph replay (the same speed
   with every window launched directly), KFD eviction (5-10 ms a run), memory copies and scratch allocation in the gaps
   (traced, none), host callbacks (none).  Not tried: the same trace on a kernel-launch-heavy model for comparison, the
-  other processes' queues, `HSA_` queue settings.  If it is not a profiler effect (tok/s is within 6% with and without
+  other processes' queues.  No change (91 tok/s all) from `HSA_ENABLE_INTERRUPT=0`, `GPU_MAX_HW_QUEUES=1`,
+  `HIP_FORCE_DEV_KERNARG=1`, `HSA_NO_SCRATCH_RECLAIM=1`, `HSA_ENABLE_SDMA=0`, `AMD_DIRECT_DISPATCH=0`,
+  `HSA_CWSR_ENABLE=0`.  If it is not a profiler effect (tok/s is within 6% with and without
   it), removing it would about double decode.  `~/tmp/llama-ab/basalt-unattended-1228/prof/`, `hip.py`.
 - [ ] [perf][decode][glimmer] Port Strata's `k_hip_wmma_q256` (`engine/src/glimmer/hip/glimmer_hip_wmma.cuh`) for drafted
   windows: one WMMA core with a per-type unpack (`Quant256Traits`: Q2_K..Q6_K, IQ1, IQ2, IQ3, IQ4_XS).  Today only Q4_K
