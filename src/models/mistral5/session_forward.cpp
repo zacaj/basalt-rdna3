@@ -282,12 +282,13 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, kv_rows = 2LL * g_.head_dim, kwr = s.idx_kw.rows;
     const int H = keys_only ? 0 : g_.idx_heads;
     const bool mx_slice = keys_only && !w.prompt && rows <= kRows && !s.qkv.paired &&
-                          s.qkv.K % 128 == 0 && qd % 16 == 0 && s.qkv.rows == qd + kv_rows && kv_rows % 16 == 0;
+                          s.qkv.K % 128 == 0 && qd % 16 == 0 && s.qkv.rows == qd + kv_rows && kv_rows % 16 == 0 &&
+                          mat_bytes(s.qkv.type, qd, s.qkv.K) != 0;
     const int64_t ld = mx_slice ? kv_rows : s.qkv.rows;
     const int64_t k_off = mx_slice ? 0 : qd;
     if (mx_slice) {
         Mx8 kv = s.qkv;
-        kv.w += static_cast<size_t>(qd) * static_cast<size_t>(kv.K / 128) * 132u;
+        kv.w += mat_bytes(kv.type, qd, kv.K);   // past the query rows, in the weight's own type (a thin pack's are K-quants)
         kv.rows = kv_rows;
         mx8(w, kv, xq ? nullptr : x, rows, w.proj);
         adapt(w, {{At::K, w.proj}, {At::V, w.proj + g_.head_dim}}, ld, x, rows, w.ad_z);
