@@ -12,6 +12,13 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
   (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
   BASE needs `experts` and `gguf`.
+- [x] [bug][glimmer][vision] A Q4_K pack ignored pictures: they arrive inside `prefill_chunk` (`prefill_pictures_as_text`),
+  and `body_q4k`'s windows embedded the placeholder tokens (2026-12-28).  A window now stops at a picture's edges and a
+  picture window reads its rows.  Served, Q4K-dflash-vision pack: a solid red picture was "Black" before, "red" now.
+- [x] [perf][prefill][glimmer] The LDS bank remap in `attn_flash_kernel` (2026-12-28): -6% of its prompt-window time
+  (461 -> 435 ms at 4k tokens, under 1% of the read), decode rows unchanged, same greedy output.
+- [x] `dequant_bf16_test` against the removed `dequant_f32` / `dequant_bf16`: already fixed, both come from
+  `tests/kernels/dequant_forms.hpp` now and the test builds (checked 2026-12-28).
 - [x] [perf][prefill][qwen4] A HIP slice size for the hyper-connection steps (`hc_slice_tokens`): none helps (2026-12-28).
   16.7k-token CLI read, 3 runs each, one slice (current) / 512 / 1024 / 2048 / 3072 tokens: Qwen4 IQ3_XXS 4049 / 4240 /
   4105 / 4079 / 4018 ms, Flash-Next 6688 / 7186 / 6868 / 6797 / 6730 ms.  3072 is within noise of one slice.

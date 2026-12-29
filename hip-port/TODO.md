@@ -121,9 +121,8 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   0.04 in logprob, same first token, 2026-12-28).  Find whether the MMQ product or the attention sums by width; a cached
   prefix splits a prompt into other windows, so cold and cached replies may differ too (not checked).
 - [ ] [perf][mistral5][glimmer][inkling2] Small, output unchanged: the LDS bank-conflict remap that helped Qwen4 and
-  qwen3.6-27B (52619bd48) was left out of three attention kernels: mistral5 `sdsa_attend_wmma.cuh` (under 2% of its
-  prefill), Glimmer `attn_flash_kernel` (-6% of the kernel, ~1% of decode), Inkling-2 `attn_prompt_wmma_kernel` (-3% of
-  the kernel, ~0.3% of prefill).  See DONE 2026-12-25.
+  qwen3.6-27B (52619bd48) was left out of two attention kernels: mistral5 `sdsa_attend_wmma.cuh` (under 2% of its
+  prefill) and Inkling-2 `attn_prompt_wmma_kernel` (-3% of the kernel, ~0.3% of prefill).  See DONE 2026-12-25.
 - [ ] [perf][dsv4] Small, output unchanged, gain not measured: `dspark_moe` / ds41 attention on HIP use the compat
   cp.async helpers (synchronous loads: they work).  Give them native vector loads.  The drafter is a small share of a
   round (2026-12-21 profile).
@@ -146,9 +145,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [perf][decode][prefill] Kernel fusions like qwen4exp's (gated residual, GDN, attention) in the other engines: the
   kernels fit that architecture and do not carry over, so look for launch chains in each engine's own trace.  Its MoE
   gate/up fusion was judged under 1% (DONE 2026-12-24) (2026-12-26).
-- [ ] Glimmer Q4_K: upstream's inline-picture prefill chunks (`PrefillImageSpan`) are not handled by `body_q4k`.
-- [ ] `dequant_bf16_test`: confirm the HIP compile.  The functions it used moved to `tests/kernels/dequant_forms` (upstream
-      e4e559627); on CUDA it builds and passes on the UD-IQ4_XS shards (4 types, 2026-12-28).
 - [ ] [correctness][inkling2] the long prompt (4k tokens) gets different greedy logits at `max-running 2` than at 1 (up to
   0.67 in logprob at token 1, different reply), one request at a time or two at once, drafting or not (2026-12-25).
   Short prompts match.  Not looked into.

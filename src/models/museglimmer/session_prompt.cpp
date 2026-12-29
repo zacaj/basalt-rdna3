@@ -66,6 +66,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             const int64_t a = std::max(s.pos, at), b = std::min(s.pos + s.n_rows, at + n);
             if (a < b) pics.push_back({(int) (a - at), (int) (b - a), s.rows + (size_t) (a - s.pos) * g_.n_embd});
         }
+        if (g_.q4k && !pics.empty()) {   // a window holds one kind of row: the text before the first picture, or that picture
+            if (pics[0].at > 0) n = pics[0].at, pics.clear();
+            else n = pics[0].n, pics.resize(1);
+        }
         if (!g_.q4k && ((at + n - 1) % grid >= kRows || !pics.empty())) {   // the prompt path
             const int left = r.n_tokens - t0 - n;
             const bool drafted = ds_ && draft_reaches(*ds_, at, n, end);
@@ -89,6 +93,19 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             for (const PromptPath::PictureRows& p : pics) std::fill_n(hist_.end() - n + p.at, p.n, g_.image_token);
+            head_rows_ = 0;     // no logits for these rows
+        } else if (!pics.empty()) {   // a Q4_K pack's picture window, launched direct (a captured graph would hold the embedding)
+            if (r.beside && !sh_->side) return {model::Status::Error, "museglimmer: a chunk beside the windows of a start without them"};
+            if (r.beside) x_ = sh_->side.get();
+            const std::vector<int32_t> ids((size_t) n, g_.image_token);
+            stage(ids.data(), n, at, nullptr);
+            x_->img_rows = pics[0].rows;
+            body(n, 0, logits_);
+            x_->img_rows = nullptr;
+            draft_commit(x_->draft.dacc, n, at, stream_);
+            x_ = sh_.get();
+            if (!check(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the picture failed"};
+            hist_.insert(hist_.end(), (size_t) n, g_.image_token);
             head_rows_ = 0;     // no logits for these rows
         } else if (r.beside) {   // the side scratch, launched direct (a graph holds the scratch it was captured on)
             if (!sh_->side) return {model::Status::Error, "museglimmer: a chunk beside the windows of a start without them"};
