@@ -87,6 +87,12 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   Qwen4 IQ3_XXS drafted against `spec 0`, all slots' tok/s: 1 slot 173 / 101, 2: 230 / 160, 4: 246 / 247, 8: 307 / 290.
   Glimmer `spec 0` at 8 slots does 150 against 81 drafted alone.  NemoChonk's MTP gain falls from 1.2x to 1.02-1.09x at
   2 slots, and Inkling-2's drafters lose to drafting off on prose at 2.  Dropping it may also free the drafter's scratch.
+      Looked into 2026-12-29 (table in `DONE.md`): `spec 0` wins from about X+1 slots, X = 2 (Swift, Glimmer), 4 (Qwen4,
+      NemoChonk), none up to 16 (Inkling-2, DeepSeek), on `code-25k`; NemoChonk on short prompts is level at 4.  The
+      gain over drafting is 10-40% (Qwen4 at 8: 242 against 170; Swift at 4: 118 against 90; Glimmer at 8: 53 against
+      26).  **Not built: your call** on the form (a per-model config value such as `spec-max-running`, checked per
+      window as slots come and go, or nothing).
+
 - [ ] [perf][prefill][qwen27] Re-measure `BASALT_DENSE_PROMPT16_ROWS` (2500): chunks under it stay on MMQ, a crossover
   measured with 8 MiB conversion slices.  With 64 MiB it is probably lower, which would reach short and mid prompts.
 - [ ] [perf][prefill][glimmer] The GPU idles about 4 s of a 19 s read (CLI 16.5k tokens, 2026-12-28; the unprofiled
