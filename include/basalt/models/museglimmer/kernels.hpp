@@ -264,7 +264,7 @@ void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
 /// [Q4_K pack] out[r] = rms(row tokens[r] of a Q4_K table [n_rows][width]) (no weight), the rows dequantized as ggml does.
 /// `norm` false: the rows as dequantized (the drafter's anchor and mask rows).
 void embed_rows_q4k(const void* table, int64_t n_rows, const int32_t* tokens, int rows, int width, float eps, float* out, void* stream,
-                    bool norm = true);
+                    bool norm = true, bool bf16 = false);
 /// [Q4_K pack] out = silu(gate) * up over n fp32 values.
 void swiglu_f32(const float* gate, const float* up, float* out, int64_t n, void* stream);
 /// [Q4_K pack] out[r] = x[r] * rsqrt(mean(x[r]^2) + eps) * w (w null: no weight), fp32 rows.

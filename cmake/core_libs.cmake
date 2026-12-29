@@ -137,6 +137,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/native_mmvq_kquant.cu
                         src/kernels/cuda/native_mmvq_mx.cu
                         src/kernels/cuda/native_mmvq_wide_q80.cu
+                        src/kernels/cuda/native_mmvq_hip_q256.cu
                         src/kernels/cuda/native_mmvq_wide_kquant.cu
                         src/kernels/cuda/q6k_vhead.cu
                         src/kernels/cuda/q80_screen.cu
@@ -225,6 +226,7 @@ endif()
 set_source_files_properties(src/kernels/cuda/native_mmvq.cu
     src/kernels/cuda/native_mmvq_kquant.cu
     src/kernels/cuda/native_mmvq_wide_q80.cu
+    src/kernels/cuda/native_mmvq_hip_q256.cu
     src/kernels/cuda/native_mmvq_wide_kquant.cu
     src/kernels/cuda/native_bf16.cu
     src/kernels/cuda/q6k_vhead.cu

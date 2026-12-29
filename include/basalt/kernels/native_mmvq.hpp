@@ -209,4 +209,10 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream);
 
+/// RDNA3 only (false elsewhere, and where the matrix-vector kernels are the faster choice): the whole window of `ncols`
+/// columns for Q2_K, Q3_K, Q5_K, Q6_K, IQ1, IQ2, IQ3 and IQ4_XS weights on one WMMA kernel.  Same values as native_mmvq
+/// to rounding, not the same bits.
+bool native_wmma_window(int ggml_type, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
+                        void* stream);
+
 } // namespace basalt::kernels

@@ -296,21 +296,22 @@ bool MuseGlimmerModel::q4_mat(const std::string& name, int64_t rows, int64_t K, 
                               int head_dim) {
     namespace mmq = prefill::mmq;
     const TensorRef* t = pack_.find(name + ".weight");
-    // the embedding rows and the head run on Q4_K kernels; a layer's matrix on any type with both a matrix-vector kernel and
-    // an MMQ one
-    const bool fixed = name == "token_embd" || name == "output";
+    // the embedding rows are looked up from Q4_K or BF16; a layer's matrix and the head run on any type with both a
+    // matrix-vector kernel and an MMQ one
+    const bool embd = name == "token_embd";
+    const bool bf16 = embd && t && t->type == kTypeBF16;
     const bool typed = t && K % 256 == 0 &&
-                       (t->type == kTypeQ4K || (!fixed && (kernels::native_mmvq_supported(t->type) || kernels::iq_supported(t->type)) &&
-                                                mmq::supported(t->type)));
-    const uint64_t want = typed ? (uint64_t) mmq::matrix_bytes(t->type, rows, K) : 0;
+                       (bf16 || t->type == kTypeQ4K ||
+                        (!embd && (kernels::native_mmvq_supported(t->type) || kernels::iq_supported(t->type)) && mmq::supported(t->type)));
+    const uint64_t want = !typed ? 0 : (bf16 ? (uint64_t) rows * (uint64_t) K * 2 : (uint64_t) mmq::matrix_bytes(t->type, rows, K));
     if (!typed || t->bytes != want || t->shape.size() != 2 || (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows) {
         err = name + ".weight" +
-              (t ? " is not " + std::string(fixed ? "Q4_K" : "a supported GGUF type") + " [" + std::to_string(rows) + "][" +
+              (t ? " is not " + std::string(embd ? "Q4_K or BF16" : "a supported GGUF type") + " [" + std::to_string(rows) + "][" +
                        std::to_string(K) + "]"
                  : " is missing");
         return false;
     }
-    const size_t pad = mmq::read_past_bytes(t->type, K);   // MMQ's tile loads read past a matrix's end: zeros there
+    const size_t pad = bf16 ? 0 : mmq::read_past_bytes(t->type, K);   // MMQ's tile loads read past a matrix's end: zeros there
     void* p = device_buf(t->bytes + pad);
     if (p && pad) {
         const core::OnDevice on(load_dev_);

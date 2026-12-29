@@ -45,6 +45,7 @@ __device__ __forceinline__ float q4k_value(const uint8_t* blk, int e) {
 }
 
 // grid: a row each; thread t takes element t of each 256-value block
+template<bool BF16>   // the table's rows: Q4_K blocks, or BF16 values
 __global__ void __launch_bounds__(kThreads) embed_q4k_kernel(const uint8_t* table, int64_t n_rows, const int32_t* tokens, int width, float eps,
                                                              float* out, bool norm) {
     __shared__ float part[kThreads / 32];
@@ -53,9 +54,11 @@ __global__ void __launch_bounds__(kThreads) embed_q4k_kernel(const uint8_t* tabl
     float* o = out + (size_t) blockIdx.x * width;
     float ss = 0.f;
     if (tok >= 0 && tok < n_rows) {
-        const uint8_t* row = table + (size_t) tok * blocks * 144;
+        const uint8_t* row = table + (size_t) tok * blocks * (BF16 ? 512 : 144);
         for (int b = 0; b < blocks; ++b) {
-            const float v = q4k_value(row + (size_t) b * 144, threadIdx.x);
+            float v;
+            if constexpr (BF16) v = __uint_as_float((uint32_t) reinterpret_cast<const uint16_t*>(row)[b * 256 + threadIdx.x] << 16);
+            else v = q4k_value(row + (size_t) b * 144, threadIdx.x);
             o[b * 256 + threadIdx.x] = v;
             ss += v * v;
         }
@@ -100,10 +103,12 @@ void check(const char* what) {
 }  // namespace
 
 void embed_rows_q4k(const void* table, int64_t n_rows, const int32_t* tokens, int rows, int width, float eps, float* out, void* stream,
-                    bool norm) {
+                    bool norm, bool bf16) {
     if (rows <= 0) return;
     if (width % 256) throw std::invalid_argument("museglimmer embed_rows_q4k: a row is whole 256-value blocks");
-    embed_q4k_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(static_cast<const uint8_t*>(table), n_rows, tokens, width, eps, out, norm);
+    const uint8_t* t = static_cast<const uint8_t*>(table);
+    if (bf16) embed_q4k_kernel<true><<<rows, kThreads, 0, (cudaStream_t) stream>>>(t, n_rows, tokens, width, eps, out, norm);
+    else embed_q4k_kernel<false><<<rows, kThreads, 0, (cudaStream_t) stream>>>(t, n_rows, tokens, width, eps, out, norm);
     check("embed_rows_q4k");
 }
 

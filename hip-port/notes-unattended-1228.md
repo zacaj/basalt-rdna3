@@ -55,3 +55,8 @@ PENDING.
     repeat in either mode).  `kvh/`.
 14. **--kv-resident N**: PLANNED, not built (`plan-kv-resident-n.md`): memory-planning changes in two engines and one
     open choice (Glimmer `auto`).
+--. **Glimmer GSQ-RCO pack** and **k_hip_wmma_q256 port**: DONE (tables in DONE).  Pack on 3TB-D, `llm basalt
+    glimmer-gsq`.  New kernel `native_mmvq_hip_q256.cu` (from Strata, MIT notice kept), used by Glimmer only.  The first
+    version was ~half of Q4_K's speed; with the port it is about level on `code-25k` and `prose`, ~75% on `code`.
+    Upstream-relevant: nothing (the kernel is HIP only).  Scripts and logs: `gsq/`, `port/` (`extract.py` regenerates
+    the decode header from Strata).

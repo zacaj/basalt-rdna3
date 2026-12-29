@@ -706,6 +706,23 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Decode
 
+- [x] [glimmer] GSQ-RCO pack made, running and faster (2026-12-29).  Pack:
+  `/var/mnt/3TB-D/models/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-dflash.basalt` (16.8 GiB; the IQ3_S Abliterated GGUF plus
+  meta-models' Q4_K DFlash), config `configs/basalt-glimmer-gsq.json`.  The GGUF mixes IQ1-IQ4, Q2_K, Q3_K, Q8_0 and a
+  BF16 embedding, so the converter and `q4_mat` now take those.  Greedy output matches llama.cpp on the same GGUF as
+  closely as the Q4_K pack matches it (9 and 10 of 15 prompts leave it at a near-tie within 48 tokens).
+
+- [x] [perf][decode][glimmer] Strata's `k_hip_wmma_q256` ported (`native_mmvq_hip_q256.cu`, `native_wmma_window`): one
+  WMMA window kernel for Q2_K, Q3_K, Q5_K, Q6_K, IQ1, IQ2, IQ3 and IQ4_XS, from 3 columns up; `BASALT_GGUF_WMMA=0`
+  turns it off.  Served, 1 slot, `spec 12`, decode tok/s over 3 samples (`code` / `prose` / `code-25k`): GSQ-RCO
+  38 / 27 / 40 -> 62 / 51 / 65 (`spec 16` 67 / 47 / 83; Q4_K 82 / 57 / 70).  Undrafted it was already 35, level with
+  llama.cpp: the matrix-vector kernels take 8 columns a launch, so the cost grew with the draft width.
+  `gguf_wmma_test`: every type within 1e-6 of ggml's dequantizer on the CPU.  Two things in Strata's kernel differ
+  here: the offset terms (Q5_K, IQ1_S) took the block's stored activation sum, off by up to 5e-3 against basalt's
+  exact byte sum; and split-K (n_in >= 6144) is kept for `ffn_down`, which has too few workgroups without it.  The
+  existing IQ2 / IQ3 matrix-vector kernels sit at 1e-5 to 4e-5 from the CPU, the new one at 5e-7.
+  Not bit-identical between the two kernels: a batched or undrafted reply can differ from a drafted one, as with Q4_K.
+
 - [x] [feat][fmt][qwen4] IQ2_XXS / IQ2_S / IQ4_NL / IQ3_XXS experts measured (2026-12-24, VAL-APEX-NanoPlus-V3 GGUF as
   a thin pack, weights on the SSD).  It did not load: mixed gate/up types (IQ2_S gate + IQ2_XXS up) had grouped kernels
   for 2560-wide layers only; 67f9ed091 adds 2048.  Served, int8 KV: code ~182 tok/s drafted (accept 0.74) / 107

@@ -25,6 +25,7 @@ constexpr int kIQ4XS = 23;   // runs on iq_mmvq, as the dense engine runs it
 // every one of their kernels covers.
 void q4_product(const Q4Mat& m, const void* q8, float* y, int rows, cudaStream_t st) {
     if (m.type == kQ4K) return bk::native_mmvq(kQ4K, m.w, q8, y, (int) m.K, (int) m.rows, rows, st);
+    if (bk::native_wmma_window(m.type, m.w, q8, y, (int) m.K, (int) m.rows, rows, st)) return;
     constexpr int kColumns = 8;
     for (int r = 0; r < rows; r += kColumns) {
         const int n = std::min(kColumns, rows - r);
@@ -78,7 +79,7 @@ void Session::body_q4k(int rows, int head, float* logits, bool tree, int64_t dma
         cudaStreamSynchronize(st);   // `img_rows` may be pageable and go away after the call
     } else {
         const Q4Mat& em = m_.embedding_q4();
-        embed_rows_q4k(em.w, em.rows, tok, rows, E, g_.rms_eps, x.x, st);
+        embed_rows_q4k(em.w, em.rows, tok, rows, E, g_.rms_eps, x.x, st, true, em.type == kTypeBF16);
     }
     rms_norm_rows(x.x, m_.layer(0).attn_norm, g_.rms_eps, rows, E, x.xn, st);   // layer 0's attention input
     // the projections' outputs side by side in x.qg: q, the output gate, k, v ([rows][width] each)

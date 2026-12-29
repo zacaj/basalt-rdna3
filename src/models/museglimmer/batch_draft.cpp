@@ -17,7 +17,7 @@ void Session::draft_layers(const int32_t* tok, const int32_t* bpos, const spec::
     const DraftScratch& d = sh_->draft;
     if (g_.q4k) {
         const Q4Mat& em4 = m_.embedding_q4();
-        embed_rows_q4k(em4.w, em4.rows, tok, R, g_.n_embd, g_.rms_eps, d.x, s, false);
+        embed_rows_q4k(em4.w, em4.rows, tok, R, g_.n_embd, g_.rms_eps, d.x, s, false, em4.type == kTypeBF16);
     } else {
         embed_tokens(m_, tok, R, d.x, s, false);
     }
@@ -188,7 +188,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 rms_norm_rows(rows, w.norm, dg.eps, Rh, E, d.bh, s);
                 bk::native_quantize_q8_1(d.bh, d.act, E, Rh, s);
                 const Q4Mat& hm4 = m_.head_q4();
-                bk::native_mmvq(12, hm4.w, d.act, sh.hraw, E, (int) hm4.rows, Rh, s);
+                bk::native_mmvq(hm4.type, hm4.w, d.act, sh.hraw, E, (int) hm4.rows, Rh, s);
                 bk::native_mmvq(30, w.sel_h, d.act, d.sel, E, dg.rank, Rh, s);
             } else {
             auto* packed = static_cast<uint16_t*>(combine ? d.dact : d.act);

@@ -22,9 +22,10 @@ SRC = "muse-glimmer."
 DST = "museglimmer."
 POST_NORM_EPS = 1e-8
 PROJECTIONS = ("attn_q", "attn_k", "attn_v", "attn_gate", "attn_output", "ffn_gate", "ffn_up", "ffn_down")
-# the GGUF types a layer's projection may have (the engine's matrix-vector and MMQ kernels cover them); the embedding and
-# the head are Q4_K
-TYPES = ("Q4_K", "Q5_K", "Q6_K", "Q3_K", "Q2_K", "IQ4_XS", "IQ3_XXS", "IQ3_S", "IQ2_XXS", "IQ2_XS", "IQ2_S")
+# the GGUF types a layer's projection or the head may have (the engine's matrix-vector and MMQ kernels cover them); the
+# embedding is Q4_K or BF16
+TYPES = ("Q8_0", "Q6_K", "Q5_K", "Q4_K", "Q3_K", "Q2_K", "Q2_0", "IQ4_XS", "IQ3_XXS", "IQ3_S", "IQ2_XXS", "IQ2_XS", "IQ2_S",
+         "IQ1_M", "IQ1_S")
 NORMS = ("attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm", "attn_q_norm", "attn_k_norm")
 
 
@@ -55,9 +56,10 @@ class MuseGlimmer(Arch):
             while len(t.shape) > 1 and t.shape[-1] == 1:
                 t.shape = t.shape[:-1]
         n = max(int(k.split(".")[1]) for k in tensors if k.startswith("blk.")) + 1
-        for name in ("token_embd.weight", "output.weight"):
-            if tensors.get(name) is None or tensors[name].type_name != "Q4_K":
-                raise ConvertError(f"{name} is not Q4_K")
+        for name, types in (("token_embd.weight", ("Q4_K", "BF16")), ("output.weight", TYPES)):
+            if tensors.get(name) is None or tensors[name].type_name not in types:
+                raise ConvertError(f"{name} is {'missing' if tensors.get(name) is None else tensors[name].type_name}, not one of "
+                                   + ", ".join(types))
         if tensors.get("output_norm.weight") is None or tensors["output_norm.weight"].type_name != "F32":
             raise ConvertError("output_norm.weight is not F32")
         for l in range(n):

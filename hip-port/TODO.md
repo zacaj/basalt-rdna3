@@ -52,12 +52,10 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   `HIP_FORCE_DEV_KERNARG=1`, `HSA_NO_SCRATCH_RECLAIM=1`, `HSA_ENABLE_SDMA=0`, `AMD_DIRECT_DISPATCH=0`,
   `HSA_CWSR_ENABLE=0`.  If it is not a profiler effect (tok/s is within 6% with and without
   it), removing it would about double decode.  `~/tmp/llama-ab/basalt-unattended-1228/prof/`, `hip.py`.
-- [ ] [perf][decode][glimmer] Port Strata's `k_hip_wmma_q256` (`engine/src/glimmer/hip/glimmer_hip_wmma.cuh`) for drafted
-  windows: one WMMA core with a per-type unpack (`Quant256Traits`: Q2_K..Q6_K, IQ1, IQ2, IQ3, IQ4_XS).  Today only Q4_K
-  has a window kernel; `q4_product` (session_q4k.cpp) multiplies the other types 8 columns a `iq_mmvq` / `native_mmvq`
-  call, and IQ3_XXS drafted code runs 50 tok/s against Q4_K's 79-80 at about the same acceptance (2026-12-25; the gap
-  is not profiled).  Needs a parity test per type, and drafted against `spec 0` bits (a WMMA sums in another order than
-  the one-column kernel: see the Glimmer chat item).  Check which other models' windows reach the same kernels.
+- [ ] [perf][decode] Other models' drafted windows could use `native_wmma_window` (the GGUF-type WMMA kernel, 2026-12-29,
+  wired into Glimmer's `q4_product` only): callers of `native_mmvq` / `iq_mmvq` with more than 2 columns are in the
+  deepseek41 attention and DSpark paths, qwen4exp's MTP, hy4flash and glm5next.  Its sums run in another order than the
+  one-column kernels', so each needs its own drafted against `spec 0` check.
 - [ ] [perf][prefill][mistral5] NemoChonk prompt scan: `gdp_scan_prompt_kernel` is 9.4% of prefill kernel time (CLI,
       16.7k tokens, 2026-12-24).  The window path's `gdp_scan` measured 2.2 ms against its 3.3 (2048 rows x 24 heads,
       2026-12-20): give `gdp_scan` a conv row stride and use it on the HIP prompt path in place of `gdp_gram` +
@@ -71,7 +69,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   twice that at 10 (2026-12-28).  Profile at 8 slots, then port what applies of its wide-batch kernels; its other decode
   and serving items follow ([plan-carnelian-port.md](plan-carnelian-port.md)).  Profiled 2026-12-29 (`DONE.md`, the sweep
   entry): GPU 50% busy, the 8-column `mmvq` kernels 24% of kernel time, `hc8` 24%, `gdn_commit` 8%.  Kernels not ported.
-- [ ] [glimmer] make a pack for glimmer GSQ-RCO and get it running and optimized.
 - [ ] [glimmer][exl3] make a pack/gguf for https://huggingface.co/Honkware/Muse-Glimmer-1.5-30B-Uncensored-exl3-SC-4.0bpw and get it running
 - [ ] [correctness][glimmer] Batched replies are not bit-identical to solo ones (served Q4_K).  Since 2026-12-28 batched
   segments take the flash attention kernel, and 2 undrafted slots are identical (`tools/batch_identity.py`, 3 prompts,
