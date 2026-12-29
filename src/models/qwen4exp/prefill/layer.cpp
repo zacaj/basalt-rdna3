@@ -28,7 +28,8 @@ static bool hc_read_ok(const core::WeightRef* wn, const core::WeightRef* wi, con
 
 static int64_t hc_slice_tokens(int64_t D, int64_t LR, bool bf) {
 #if defined(__HIP_PLATFORM_AMD__)
-    // RDNA3's small L2 gives 256-token slices: thousands of launches and a slower GEMM path, ~1 s more on a 16k prompt
+    // RDNA3's small L2 gives 256-token slices: thousands of launches and a slower GEMM path, ~1 s more on a 16k prompt.
+    // Fixed sizes 512 to 3072 are no faster than one slice either (Qwen4 and Flash-Next, 2026-12-28)
     (void) D, (void) LR, (void) bf;
     return 1 << 30;   // hc_read_step multiplies it by LR
 #else

@@ -8,9 +8,10 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 - [ ] Upstream paths the merge turned off on HIP, each to port or make bit-exact: the Q4_K / Q5_K multi-column row
       kernel (`launch_kq_rows`, other bits), museglimmer's 8-row `attn_mma_kernel` (other bits, and 72 KB of LDS for an
-      fp16 tree).
-- [ ] qwen4exp hyper-connection slicing (`hc_slice_tokens`) is off on HIP: sized to L2 it gave 256-token slices on the
-      7900 XT, ~1 s more on a 16.7k prompt (qwen4 and swift). A HIP slice size that helps, if any, is untried.
+      fp16 tree).  Looked 2026-12-28: neither is worth porting by itself.  `launch_kq_rows` only takes rows of 5, 9 or 24
+      256-column blocks (K 1280, 2304, 6144) and no model on disk has one (3, 6, 12, 16, 48; 16, 26, 78; 2, 8, 16).  The
+      8-row kernel only serves batched segments of over 4 rows and 4096 keys, which would go to the flash kernel if the
+      batched-reply item below is fixed that way.
 - [ ] mistral5 (NemoChonk): draft acceptance fell after the merge (0.68 -> 0.61 on the 25k prompt, 0.67 -> 0.54 short;
       generation ~11% slower with drafting). With drafting off both builds generate equally fast, so it is the numbers,
       not kernel speed; the source of the change is not found.

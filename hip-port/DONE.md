@@ -12,6 +12,11 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
   (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
   BASE needs `experts` and `gguf`.
+- [x] [perf][prefill][qwen4] A HIP slice size for the hyper-connection steps (`hc_slice_tokens`): none helps (2026-12-28).
+  16.7k-token CLI read, 3 runs each, one slice (current) / 512 / 1024 / 2048 / 3072 tokens: Qwen4 IQ3_XXS 4049 / 4240 /
+  4105 / 4079 / 4018 ms, Flash-Next 6688 / 7186 / 6868 / 6797 / 6730 ms.  3072 is within noise of one slice.
+- [x] [bug][fmt][exl3] `convert.py --sections-from BASE` with a thin BASE and `--exl3` or `--checkpoint` is refused at the
+  start now, instead of failing after writing sections (2026-12-28).
 - [x] [perf][kv][glimmer] The prompt windows' buffers were allocated per slot and in no VRAM plan (127 MiB a slot with the
   16-bit path), starving the KV pool from 5 drafted slots (2026-12-28).  One set each for the main and side scratch now,
   planned with them.  All slots' tok/s at 4 / 5 / 6 / 8 slots, 16k context, `auto`: 162 / 131 / 110 / did not load ->
