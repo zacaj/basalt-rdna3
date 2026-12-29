@@ -29,7 +29,7 @@ constexpr int kDraftQ = 20;       // candidates a block drafter's position keeps
 constexpr int64_t kDraftVocab = 262144;   // vocabulary rows the block drafter's head scores (a multiple of 128)
 constexpr int64_t kMtpVocab = 65536;      // and the MTP drafter's: its picks are proposals the full head verifies
 constexpr int kChunk = 4096;      // tokens a prompt chunk reads at once (at most: see Model::chunk)
-constexpr size_t kW16Bytes = 8u << 20;   // ChunkScratch::w16
+constexpr size_t kW16Bytes = 64u << 20;   // ChunkScratch::w16: small slices of a wide matrix reread the activations per slice
 // A prompt chunk of at least this many rows runs its GGUF-quant products on the 16-bit GEMM
 // (DenseGemm::converts): BASALT_DENSE_PROMPT16_ROWS, 2500 unless set; 0: none does.  Every such chunk converts all of the
 // model's weights, so below about 2500 rows MMQ is faster (the 27B on a 7900 XT).

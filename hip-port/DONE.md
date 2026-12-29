@@ -12,6 +12,9 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
   (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
   BASE needs `experts` and `gguf`.
+- [x] [perf][prefill][qwen27][mistral5] 64 MiB conversion slices for the 16-bit GEMM in the dense engine and NemoChonk
+  too (were 8 MiB; 2026-12-28).  Served cold `code-25k` read, two starts each, alternating: qwen3.6-27B 799/804 ->
+  877/882 tok/s (+10%), NemoChonk 2100/2101 -> 2110/2135 (+1%).  Same bits (a slice split does not change a sum).
 - [x] [perf][prefill][glimmer] Prompt windows' products on the 16-bit GEMM, converting each weight in 64 MiB slices
   (2026-12-28, from Carnelian's approach).  Served `code-25k` read 725 -> 818 tok/s, 141k 540 -> 594; CLI 16.5k tokens
   21.9-22.5 -> 18.7-19.0 s, IQ3_XXS pack the same.  Closer to llama.cpp than MMQ was (20 prompts: top-1 20/20, mean

@@ -220,7 +220,7 @@ private:
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     static constexpr int kThinSlice = 2048;    // rows of a dense MLP's H at once
     static constexpr int kThinPairs = 16384;   // (row, expert) pairs of one group of experts at once (>= a chunk's rows)
-    static constexpr size_t kDenseScratch = 8u << 20;   // a slice of a dense weight in FP16
+    static constexpr size_t kDenseScratch = 64u << 20;   // a slice of a dense weight in FP16 (8 MiB cut a 12288-wide one into 341 rows)
     static size_t thin_bytes(const Geometry& g, int rows);
     static size_t dense_x_bytes(const Geometry& g, int rows);
     // y [rows][n_out] = x [rows][K] . w^T, w GGUF blocks: the 16-bit GEMM or MMQ (dense_)
