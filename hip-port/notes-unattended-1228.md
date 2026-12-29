@@ -84,3 +84,17 @@ PENDING.
 
 ## Glimmer decode gaps, second pass (2026-12-29) - not solved
 - Findings are in the TODO item.  Scripts: `$S/busy/`.  Lesson: `gpu_busy_percent` counts a waiting queue as busy.
+
+## Where the run stopped (2026-12-29, ~12:20)
+Left in TODO.md, and why:
+- **Yours to decide**: drafting off above X slots; Glimmer batched identity (`BASALT_Q4K_WMMA`); the window WMMA
+  kernel elsewhere (+10% on qwen27 `code`, loses bit-exact drafting); `--kv-resident N` (question in its plan); KV
+  format / pool trade-offs; the NEEDS USER items; a DeepSeek re-run after a reboot; one Glimmer run with
+  `squint-igpu-mirrors` stopped.
+- **Large ports, not started**: qwen4 wide-batch kernels, tree drafting, GPU-planned MoE tail, kernel fusions, mistral5
+  copy-ahead (measure the link's idle time first).
+- **Small, under a few percent**: LDS remaps, `vsub4_nosat` in MMQ tile loads, dsv4 vector loads.
+- **Rounding order, not localized**: mistral5 chunk-length identity, Glimmer Q4_K window width.  Seen today: NemoChonk
+  is not bit-exact drafted against `spec 0` or cold against cached either.
+- Build note: `/var/home` has ~4 GB free; one build died with a linker bus error (two Chrome processes got SIGBUS
+  within seconds, so likely the disk filled for a moment).
