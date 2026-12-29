@@ -45,3 +45,9 @@ PENDING.
 !!  **Drafted NemoChonk at 2+ slots crashed** (GPU page fault), since the upstream merge.  FIXED and committed
     (`history_flush` embedded Q4_K rows as BF16).  Upstream has no Q4_K embedding path there; `session_tp2_draft.cpp`
     would need the same if TP2 ever ran a thin pack.  `crash/`.
+10. **NemoChonk slots**: DONE (table in DONE).
+11. **code-25k slot sweep + profiles**: DONE (tables in DONE).  qwen27 ran at 48k (50k is 12 MiB short of KV).  New
+    item from it: Glimmer's ~5.8 ms GPU idle gaps (cause not found; possibly a 2x).
+15. **mistral5 multi-slot**: not started beyond the profile (4 slots: GPU 83% busy, no single hot spot).
+26. **Drafting off above X slots**: looked into; thresholds in TODO; building it is your call.
+20. **Qwen4 8-slot profile**: profiled; Carnelian's wide-batch kernels not ported (a kernel port of its own).

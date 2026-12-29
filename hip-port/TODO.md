@@ -45,6 +45,14 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   long prompts gain nothing (two 25k prompts: 38 s together against 39 s one after the other, the first decoding at ~29
   tok/s while the second is read); each slot reserves the full `max-context`.  Comparison, not like for like: Carnelian
   v2026.12.14 claims 2.1x at 4 slots, 2.9x at 8, 3.7x at 16 (7900 XTX, IQ3_XXS); basalt's `spec 0` gets 1.46x at 2.
+- [ ] [perf][decode][glimmer] **The GPU sits idle 48-66% of Glimmer's decode in gaps of ~5.8 ms** (found 2026-12-29,
+  `spec 12` 1 slot and `spec 0` 4 slots).  1,400 gaps over 1 ms in a 13 s window hold 85-91% of the idle; they fall
+  between ordinary kernels of a layer walk (wmma -> add_norm -> rms -> quantize -> wmma), all on one queue and stream,
+  and half of them are 5.7-5.8 ms.  The host sits in `hipStreamSynchronize`.  Ruled out: graph replay (the same speed
+  with every window launched directly), KFD eviction (5-10 ms a run), memory copies and scratch allocation in the gaps
+  (traced, none), host callbacks (none).  Not tried: the same trace on a kernel-launch-heavy model for comparison, the
+  other processes' queues, `HSA_` queue settings.  If it is not a profiler effect (tok/s is within 6% with and without
+  it), removing it would about double decode.  `~/tmp/llama-ab/basalt-unattended-1228/prof/`, `hip.py`.
 - [ ] [perf][decode][glimmer] Port Strata's `k_hip_wmma_q256` (`engine/src/glimmer/hip/glimmer_hip_wmma.cuh`) for drafted
   windows: one WMMA core with a per-type unpack (`Quant256Traits`: Q2_K..Q6_K, IQ1, IQ2, IQ3, IQ4_XS).  Today only Q4_K
   has a window kernel; `q4_product` (session_q4k.cpp) multiplies the other types 8 columns a `iq_mmvq` / `native_mmvq`
@@ -62,7 +70,8 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   splits a prompt into other lengths, so cold and cached replies may differ too (not checked).
 - [ ] [perf][decode][qwen4] Batched decode: 290 tok/s at 8 slots undrafted against 101 alone, and Carnelian claims about
   twice that at 10 (2026-12-28).  Profile at 8 slots, then port what applies of its wide-batch kernels; its other decode
-  and serving items follow ([plan-carnelian-port.md](plan-carnelian-port.md)).
+  and serving items follow ([plan-carnelian-port.md](plan-carnelian-port.md)).  Profiled 2026-12-29 (`DONE.md`, the sweep
+  entry): GPU 50% busy, the 8-column `mmvq` kernels 24% of kernel time, `hc8` 24%, `gdn_commit` 8%.  Kernels not ported.
 - [ ] [glimmer] make a pack for glimmer GSQ-RCO and get it running and optimized.
 - [ ] [glimmer][exl3] make a pack/gguf for https://huggingface.co/Honkware/Muse-Glimmer-1.5-30B-Uncensored-exl3-SC-4.0bpw and get it running
 - [ ] [correctness][glimmer] Batched replies are not bit-identical to solo ones (served Q4_K).  Since 2026-12-28 batched

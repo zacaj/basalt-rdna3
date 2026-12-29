@@ -46,6 +46,20 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
   - "Drafting off above X slots" for this prompt: Qwen4 X=4, Swift X=2, Glimmer X=2, NemoChonk X=4, Inkling-2 and
     DeepSeek never (drafted is at least level at every width measured).
   - Data: `~/tmp/llama-ab/basalt-unattended-1228/sweep.jsonl`, `sweep.py`, `sweep/`.
+  - Decode profiles (rocprofv3 kernel trace, `code` x slots, decode window only; `prof/`).  GPU busy at one slot ->
+    at the widest measured, and what holds the kernel time:
+
+    | model | GPU busy | top of the kernel time | what could help |
+    |---|---|---|---|
+    | NemoChonk | 57% (1) -> 83% (4) | expert gu / down ~35%, `mx_mmvq`, `step_rows` | flat; less host time between windows |
+    | Qwen4-35B | 47% -> 50% (8, `spec 0`) | dense Q6 / Q8 `mmvq` 24%, `hc8` 24%, `gdn_commit` 8% | idle is 0.1-1 ms gaps (70%) at GDN -> hc8 and expert -> dense steps; Carnelian's wide-batch matvec for the `mmvq` part |
+    | Swift Flash-Next | 64% -> 56% (8, `spec 0`) | `dm_combine4` 14%, `hc8` 16%, `q5k_head` 8% (5 ms a launch), `gdn_commit` 8% | the head and the combine |
+    | Inkling-2 | 39% -> 52% (4) | `q8p_chain_gemv` 36% (380k launches of 22 us), `down_sub8`, expert gu | fewer, larger chain-gemv launches |
+    | Glimmer | 41% -> 34% (4, `spec 0`) | **`q4k_wmma` 76-83%** | the window WMMA (Strata's `q256` item); and the idle below |
+    | DeepSeek V4.1 | 54% -> 59% (8) | `wait_word` 44% (a kernel polling for CPU experts: real work ~33%) | CPU expert share |
+    | Qwen3.8-27B | 49% (1) | Q5 `mmvq`, `wgemm` | - |
+
+    The expert models are host- or CPU-bound at every width: the card is 17-60% idle while slots wait.
 - [x] [bug][mistral5][serve] Drafted NemoChonk crashed with 2 or more running slots (found 2026-12-29 by the slot sweep:
   `SIGABRT in batch window`, a GPU page fault).  A merge-integration bug: upstream's `history_flush` embedded the queued
   MTP history rows with `embed_rows`, the BF16 kernel, and the thin pack's embedding is Q4_K.  Large token ids read
