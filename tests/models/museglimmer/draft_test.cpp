@@ -42,7 +42,9 @@ void need(const model::Result& e, const char* what) {
 
 // With the same causal prefix each row must have exactly the same logits in either width, across the attention groups.
 // `widest`: 64 rows on an NVFP4 pack, 32 on an STQ one.
-void check_lookup(model::ModelAdapter& adapter, model::LoadRequest req, int widest) {
+// prompt_math: a Q4_K pack reads a window of more than 16 rows with the prompt kernels (attention on one fp16 term of the
+// queries, as llama.cpp's; the MMQ and 16-bit products), so its logits are near the 16-row blocks', not their bits.
+void check_lookup(model::ModelAdapter& adapter, model::LoadRequest req, int widest, bool prompt_math) {
     req.sessions = 1;
     req.kv = "int8";
     model::Started solo;
@@ -75,12 +77,20 @@ void check_lookup(model::ModelAdapter& adapter, model::LoadRequest req, int wide
     for (int n : {17, 31, 32, 32, 33, 48, 63, 64, 64}) {
         if (n > widest) break;
         read(0, n);
-        bool exact = true;
+        bool exact = true, close = true;
         for (int i = 0; i < n; ++i) {
             need(s.copy_logits(i, row.data()), "copy lookup logits");
-            exact &= std::memcmp(row.data(), ref.data() + (size_t) i * vocab, row.size() * sizeof(float)) == 0;
+            const float* const want = ref.data() + (size_t) i * vocab;
+            exact &= std::memcmp(row.data(), want, row.size() * sizeof(float)) == 0;
+            const float* const best = std::max_element(want, want + vocab);
+            close &= std::max_element(row.begin(), row.end()) - row.begin() == best - want;
+            for (int v = 0; v < vocab; ++v)
+                if (want[v] > *best - 8.0f) close &= std::fabs(row[v] - want[v]) < 1.0f;
         }
-        check(exact, "every logit matches the regular blocks at lookup width " + std::to_string(n));
+        if (prompt_math)
+            check(close, "the regular blocks' top token and logits within 1 at lookup width " + std::to_string(n));
+        else
+            check(exact, "every logit matches the regular blocks at lookup width " + std::to_string(n));
     }
 }
 
@@ -160,13 +170,15 @@ int main(int argc, char** argv) {
         return 77;
     }
     const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
-    bool own_rounding = false;   // an STQ or 8-bit pack: its own rounding, not the reference drafts' NVFP4
+    bool own_rounding = false;   // an STQ, 8-bit or Q4_K pack: its own drafter weights, not the reference drafts' NVFP4
+    bool q4k = false;
     int widest = 64;             // the lookup rows of a lone session; an 8-bit pack has only its block's 16
     {
         models::museglimmer::Pack pk;
         std::string perr;
         if (models::museglimmer::open_pack(pack, pk, perr)) {
-            own_rounding = pk.has_stq || pk.mx8;
+            q4k = pk.geo.q4k;
+            own_rounding = pk.has_stq || pk.mx8 || q4k;
             widest = pk.mx8 ? 16 : pk.has_stq ? 32 : 64;
         }
     }
@@ -184,7 +196,7 @@ int main(int argc, char** argv) {
     req.sessions = 2;
     req.draft = true;
     req.spec = 16;
-    if (widest > 16) check_lookup(*a, req, widest);
+    if (widest > 16) check_lookup(*a, req, widest, q4k);
     check_replay(*a, req);
     model::Started started;
     need(a->start(req, started), "start");
@@ -227,7 +239,7 @@ int main(int argc, char** argv) {
         bool valid_stq = n[0] == 15;
         for (int i = 0; i < n[0]; ++i)
             valid_stq = valid_stq && ids[0][i] >= 0 && std::isfinite(conf[0][i]) && conf[0][i] >= 0.f && conf[0][i] <= 1.f;
-        check(valid_stq, "an STQ or 8-bit pack's drafter offers 15 valid draft ids and finite confidences");
+        check(valid_stq, "an STQ, 8-bit or Q4_K pack's drafter offers 15 valid draft ids and finite confidences");
     }
     check(n[1] == n[0] && std::memcmp(ids[0], ids[1], sizeof ids[0]) == 0 && std::memcmp(conf[0], conf[1], sizeof conf[0]) == 0,
           "both sessions' paths are the same bit for bit");
