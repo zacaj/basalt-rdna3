@@ -4,6 +4,15 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Misc
 
+- [x] [perf][decode][glimmer] The "~5.8 ms GPU idle gaps" are a **rocprofv3 artifact** (2026-12-29).  With a profiler
+  attached the HIP runtime sends a replayed graph in packet batches of 8, 16, ... `DEBUG_HIP_GRAPH_BATCH_SIZE` (256), and
+  the kernel timestamps inside a batch bunch up (durations right, start times overlapping), which leaves holes at the batch
+  boundaries (kernels 8, 24, 56, 120, 248, 504, ... of a graph).  Same trace at batch 1 / 64 / 256 / 1e6: union busy
+  86 / 28 / 43 / 51%, long gaps 0 / 68 / 50 / 40% of the window, but 85.2-85.4 tok/s, the same 12.46-12.49 s window and
+  11.1 s of summed kernel time in all four.  Unprofiled the setting changes nothing either (90-92 tok/s; no doorbell or
+  queue setting does).  So Glimmer's decode is GPU-bound: kernels fill ~89% of the time, `q4k_wmma` 76% of them.
+  Every "GPU busy %" and ms-gap figure from a trace taken without batch 1 is unreliable, including the decode profile
+  table below and the dense-against-MoE split.  `~/tmp/llama-ab/basalt-unattended-1228/prof/gap3.sh`, `gap3.txt`.
 - [x] [correctness][prefill][qwen4][swift] the shared prefill GEMM on CUDA (2026-12-28, RTX 5060 Ti, Windows, not the
   NAS): the commit before the move (4abdb8557) against the last step (1560e53f8), served, greedy, MTP, 7 prompts of
   50-7800 tokens, 48 tokens out each: Flash-Next (Signal-2 EXL3 2.68 full pack, experts mapped, expert-cache 3000) and
@@ -105,6 +114,7 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
   - "Drafting off above X slots" for this prompt: Qwen4 X=4, Swift X=2, Glimmer X=2, NemoChonk X=4, Inkling-2 and
     DeepSeek never (drafted is at least level at every width measured).
   - Data: `~/tmp/llama-ab/basalt-unattended-1228/sweep.jsonl`, `sweep.py`, `sweep/`.
+  - **Busy / idle figures here are unreliable** (profiler artifact, see the gaps entry at the top).
   - Decode profiles (rocprofv3 kernel trace, `code` x slots, decode window only; `prof/`).  GPU busy at one slot ->
     at the widest measured, and what holds the kernel time:
 

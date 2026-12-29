@@ -45,33 +45,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   long prompts gain nothing (two 25k prompts: 38 s together against 39 s one after the other, the first decoding at ~29
   tok/s while the second is read); each slot reserves the full `max-context`.  Comparison, not like for like: Carnelian
   v2026.12.14 claims 2.1x at 4 slots, 2.9x at 8, 3.7x at 16 (7900 XTX, IQ3_XXS); basalt's `spec 0` gets 1.46x at 2.
-- [ ] [perf][decode][glimmer] **The GPU sits idle 48-66% of Glimmer's decode in gaps of ~5.8 ms** (found 2026-12-29,
-  `spec 12` 1 slot and `spec 0` 4 slots).  1,400 gaps over 1 ms in a 13 s window hold 85-91% of the idle; they fall
-  between ordinary kernels of a layer walk (wmma -> add_norm -> rms -> quantize -> wmma), all on one queue and stream,
-  and half of them are 5.7-5.8 ms.  The host sits in `hipStreamSynchronize`.  Ruled out: graph replay (the same speed
-  with every window launched directly), KFD eviction (5-10 ms a run), memory copies and scratch allocation in the gaps
-  (traced, none), host callbacks (none).  Not tried: the same trace on a kernel-launch-heavy model for comparison, the
-  other processes' queues.  No change (91 tok/s all) from `HSA_ENABLE_INTERRUPT=0`, `GPU_MAX_HW_QUEUES=1`,
-  `HIP_FORCE_DEV_KERNARG=1`, `HSA_NO_SCRATCH_RECLAIM=1`, `HSA_ENABLE_SDMA=0`, `AMD_DIRECT_DISPATCH=0`,
-  `HSA_CWSR_ENABLE=0`.  If it is not a profiler effect (tok/s is within 6% with and without
-  it), removing it would about double decode.  `~/tmp/llama-ab/basalt-unattended-1228/prof/`, `hip.py`.
-  Second pass, same day, nothing fixed: every model's trace has the GPU only 34-64% busy, so it is likely not Glimmer's
-  alone.  The gaps follow no fixed period (not the 60 Hz of `squint`, which keeps ~10% of the card's gfx engine) and the
-  kernels on both sides use no scratch.  `gpu_busy_percent` cannot settle it: it reads 100% during an unprofiled decode
-  but also 99% for a queue that only waits on a signal.  Kernel time (profiled) is ~5.4 ms of the ~12.4 ms an
-  unprofiled token takes, so I think the gaps are real.  A plain HIP stream of 40k kernels (1 us to 4 ms each) has no
-  hole over 2 ms under the same desktop load (`$S/busy/gaps.cpp`), so it takes something the engine does.  No gain from
-  `AMD_OPT_FLUSH=0`, `ROC_SIGNAL_POOL_SIZE`, `DEBUG_CLR_MAX_BATCH_SIZE=1`, `ROC_SYSTEM_SCOPE_SIGNAL=0`,
-  `ROC_ACTIVE_WAIT_TIMEOUT`.  Traced again the same day, 1 slot, share of the decode window in gaps over 1 ms (most common length): Glimmer Q4_K
-  51% (6 ms), Glimmer GSQ-RCO IQ3_S 43% (5.5-6 ms), qwen3.6-27B (the dense engine) 40% (6 ms), Qwen4-35B 13% (1-3.5 ms,
-  no 6 ms group).  So not Glimmer's alone, and not one engine's.
-  Third pass, same day, the MoEs at 1 slot, share of the window in gaps over 1 ms: NemoChonk (44% of experts in VRAM) 3%,
-  Swift Flash-Next (35%) 3%, Qwen4-35B 0%, Inkling-2 12% (6% in 4-8 ms, many at 4 ms), against Glimmer 52% (42%) in the
-  same session.  So the long gaps go with the two dense models; Inkling-2 is in between.  A CPU expert wait cannot make a
-  gap: it is a kernel spinning on the GPU (`wait_word_kernel`), so it counts as busy.  `$S/prof/gap2.sh`, `gapshare.py`.
-  Next: HIP events at the `wmma -> add_norm -> rms -> quantize` boundaries inside the engine
-  (confirm unprofiled, then bisect); and one run with `squint-igpu-mirrors` stopped (**you**: it blanks or freezes the
-  mirrored screens, so I did not).
 - [ ] [correctness][mistral5] the prompt read is not bit-identical across chunk lengths: greedy `spec 0` output on
   `data/bench/prefill.ids` differs between a 16384 and a 4096 chunk (2026-12-26, repeatable per length, also on a binary
   from before the 16-bit dense products).  Not localized; see the output identity notes in CLAUDE.md.  A cached prefix
@@ -79,7 +52,7 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [perf][decode][qwen4] Batched decode: 290 tok/s at 8 slots undrafted against 101 alone, and Carnelian claims about
   twice that at 10 (2026-12-28).  Profile at 8 slots, then port what applies of its wide-batch kernels; its other decode
   and serving items follow ([plan-carnelian-port.md](plan-carnelian-port.md)).  Profiled 2026-12-29 (`DONE.md`, the sweep
-  entry): GPU 50% busy, the 8-column `mmvq` kernels 24% of kernel time, `hc8` 24%, `gdn_commit` 8%.  Kernels not ported.
+  entry): GPU 50% busy (unreliable: see the profiler artifact under Done), the 8-column `mmvq` kernels 24% of kernel time, `hc8` 24%, `gdn_commit` 8%.  Kernels not ported.
 - [ ] [correctness][glimmer] Batched replies are not bit-identical to solo ones (served Q4_K).  Since 2026-12-28 batched
   segments take the flash attention kernel, and 2 undrafted slots are identical (`tools/batch_identity.py`, 3 prompts,
   300 tokens, logprobs).  What is left:

@@ -98,3 +98,7 @@ Left in TODO.md, and why:
   is not bit-exact drafted against `spec 0` or cold against cached either.
 - Build note: `/var/home` has ~4 GB free; one build died with a linker bus error (two Chrome processes got SIGBUS
   within seconds, so likely the disk filled for a moment).
+
+## Glimmer decode gaps, solved (2026-12-29): a profiler artifact
+- Kernel timestamps bunch inside the packet batches rocprofv3 causes; trace idle time only with
+  `DEBUG_HIP_GRAPH_BATCH_SIZE=1`.  Details in DONE.md.  Supersedes the "possibly 2x" above.
