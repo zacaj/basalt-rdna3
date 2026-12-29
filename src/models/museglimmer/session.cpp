@@ -4,6 +4,8 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 
+#include <numeric>
+
 namespace basalt::models::museglimmer {
 
 Shared::~Shared() {
@@ -18,6 +20,29 @@ Shared::~Shared() {
 }
 
 namespace {
+
+// A Q4_K pack's prompt windows on the MMQ GEMM or the 16-bit one (session_q4k.cpp): the activations (MMQ's q8_1 layout, or
+// FP16 rows), one slice of a weight in FP16, and MMQ's fixed bounds and row ids.  One set a scratch: the windows on it run
+// one after another, and a read beside them has the side scratch's.  BASALT_GLIMMER_MMQ=0: none, the native kernels
+template <class A>
+void lay_prompt_gemm(Shared& s, const Geometry& g, A&& a) {
+    namespace mmq = prefill::mmq;
+    const char* const no_mmq = getenv("BASALT_GLIMMER_MMQ");
+    if ((no_mmq && no_mmq[0] == '0') || !mmq::built()) return;
+    const int64_t widest = std::max<int64_t>({g.n_embd, (int64_t) g.n_head * g.hd, g.n_ff});
+    // RDNA3: the window's products convert each weight to FP16 for the 16-bit GEMM instead (about 1.3x MMQ's rate at
+    // 1024 rows); the activations then share MMQ's buffer as FP16 rows. BASALT_GLIMMER_PROMPT16=0: stay on MMQ
+    const char* const off = getenv("BASALT_GLIMMER_PROMPT16");
+    const auto fits16 = [](int64_t K) {   // false on CUDA
+        const uint16_t* const any = nullptr;
+        return prefill::gemm16_fits(any, any, 1, 1, K, 0.0f);
+    };
+    const bool is16 = !(off && off[0] == '0') && fits16(g.n_embd) && fits16((int64_t) g.n_head * g.hd) && fits16(g.n_ff);
+    s.mmq_q = a(std::max(mmq::q8_bytes(kQ4Rows, widest), is16 ? (size_t) (kQ4Rows * widest) * 2 : 0));
+    if (is16) s.w16 = static_cast<uint16_t*>(a((size_t) kW16Elems * 2));
+    s.mmq_bounds = static_cast<int32_t*>(a((size_t) (kQ4Rows + 1) * 2 * 4));
+    s.mmq_ids = static_cast<int32_t*>(a((size_t) kQ4Rows * 4));
+}
 
 // The forward's scratch of `R` rows, one allocation each through `a` (bytes -> pointer, null once one failed): what
 // Shared::init allocates and what attach_bytes counts. Only the main window runs the head.
@@ -38,6 +63,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
         s.q4_g = f(R * g.n_ff), s.q4_u = f(R * g.n_ff);
         s.q8 = a(basalt::kernels::native_q8_1_bytes((int) std::max<int64_t>(std::max<int64_t>(E, qd), g.n_ff),
                                                              (int) std::min<int64_t>(R, kQ8Rows)));   // wider windows: the GEMM's own
+        lay_prompt_gemm(s, g, a);
     }
     // (act_bytes holds wg::kRows rows; a Q4_K pack's attention writes its whole window's rows here)
     s.act = a(wg::act_bytes(std::max<int64_t>(E, qd)) * (size_t) (g.q4k ? (R + wg::kRows - 1) / wg::kRows : 1));
@@ -192,6 +218,13 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
     }
     const bool ping_pong = m.kv_host_vmm() && window && n_slots >= 2;
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
+    if (ok && mmq_bounds) {   // {0, rows} for every row count, and the identity row map
+        std::vector<int32_t> b((size_t) (kQ4Rows + 1) * 2, 0), ids((size_t) kQ4Rows);
+        for (int r = 0; r <= kQ4Rows; ++r) b[(size_t) (2 * r + 1)] = r;
+        std::iota(ids.begin(), ids.end(), 0);
+        ok = cudaMemcpy(mmq_bounds, b.data(), b.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+             cudaMemcpy(mmq_ids, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+    }
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (ok && ping_pong) {
         int lo = 0, hi = 0;
@@ -352,42 +385,6 @@ bool Session::init(std::string& err) {
     if (ok && m_.cut().cards() == 2 && m_.device_of(0) != m_.device_of(1) && m_.sessions() > 1 &&
         cudaEventCreateWithFlags(&pipe_ev_, cudaEventDisableTiming) != cudaSuccess)
         ok = false;
-    namespace mmq = prefill::mmq;
-    const auto mmq_fits = [&] {   // every layer's matrices, each with its own GGUF type
-        for (int l = 0; l < g_.n_layers; ++l) {
-            const LayerWeights& w = m_.layer(l);
-            for (const Q4Mat* q : {&w.q4_q, &w.q4_k, &w.q4_v, &w.q4_g, &w.q4_o, &w.q4_gate, &w.q4_up, &w.q4_down})
-                if (!mmq::fits(q->type, q->rows)) return false;
-        }
-        return true;
-    };
-    if (ok && g_.q4k && !(getenv("BASALT_GLIMMER_MMQ") && getenv("BASALT_GLIMMER_MMQ")[0] == '0') && mmq::built() && mmq_fits()) {
-        const int64_t widest = std::max<int64_t>({g_.n_embd, (int64_t) g_.n_head * g_.hd, g_.n_ff});
-        const auto take = [&](auto** p, size_t bytes) {
-            if (ok && cudaMalloc((void**) p, bytes) != cudaSuccess) ok = false;
-            else if (ok) bufs_.push_back(*p);
-        };
-        // RDNA3: the window's products convert each weight to FP16 for the 16-bit GEMM instead (about 1.3x MMQ's rate at
-        // 1024 rows); the activations then share MMQ's buffer as FP16 rows. BASALT_GLIMMER_PROMPT16=0: stay on MMQ
-        const int64_t qd = (int64_t) g_.n_head * g_.hd;
-        const char* const off = getenv("BASALT_GLIMMER_PROMPT16");
-        const auto fits16 = [&](int64_t K) {   // false on CUDA
-            const uint16_t* const any = nullptr;
-            return prefill::gemm16_fits(any, any, 1, 1, K, 0.0f);
-        };
-        const bool is16 = !(off && off[0] == '0') && fits16(g_.n_embd) && fits16(qd) && fits16(g_.n_ff);
-        take(&mmq_q_, std::max(mmq::q8_bytes(kQ4Rows, widest), is16 ? (size_t) (kQ4Rows * widest) * 2 : 0));
-        if (is16) take(&w16_, (size_t) kW16Elems * 2);
-        take(&mmq_bounds_, (size_t) (kQ4Rows + 1) * 2 * 4);
-        take(&mmq_ids_, (size_t) kQ4Rows * 4);
-        if (ok) {
-            std::vector<int32_t> b((size_t) (kQ4Rows + 1) * 2, 0);
-            for (int r = 0; r <= kQ4Rows; ++r) b[(size_t) (2 * r + 1)] = r;
-            ok = cudaMemcpy(mmq_bounds_, b.data(), b.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess;
-            mmq::iota(mmq_ids_, kQ4Rows, stream_);
-            mmq_ = std::make_unique<mmq::Context>();
-        }
-    }
     if (!ok) {
         cudaGetLastError();
         err = "out of device memory for the session";
@@ -401,6 +398,16 @@ bool Session::init(std::string& err) {
         m_.shared() = sh_;
     }
     x_ = sh_.get();
+    namespace mmq = prefill::mmq;
+    const auto mmq_fits = [&] {   // every layer's matrices, each with its own GGUF type
+        for (int l = 0; l < g_.n_layers; ++l) {
+            const LayerWeights& w = m_.layer(l);
+            for (const Q4Mat* q : {&w.q4_q, &w.q4_k, &w.q4_v, &w.q4_g, &w.q4_o, &w.q4_gate, &w.q4_up, &w.q4_down})
+                if (!mmq::fits(q->type, q->rows)) return false;
+        }
+        return true;
+    };
+    if (sh_->mmq_q && mmq_fits()) mmq_ = std::make_unique<mmq::Context>();
     return !m_.cut().split() || split_init(err);
 }
 

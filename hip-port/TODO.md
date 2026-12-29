@@ -86,6 +86,8 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 - [ ] [perf][decode][qwen4] Batched decode: 290 tok/s at 8 slots undrafted against 101 alone, and Carnelian claims about
   twice that at 10 (2026-12-28).  Profile at 8 slots, then port what applies of its wide-batch kernels; its other decode
   and serving items follow ([plan-carnelian-port.md](plan-carnelian-port.md)).
+- [ ] [glimmer] make a pack for glimmer GSQ-RCO and get it running and optimized.
+- [ ] [glimmer][exl3] make a pack/gguf for https://huggingface.co/Honkware/Muse-Glimmer-1.5-30B-Uncensored-exl3-SC-4.0bpw and get it running
 - [ ] [correctness][glimmer] Batched replies are not bit-identical to solo ones (served Q4_K, 2026-12-28: temp 0, 8
   prompts of 300 tokens, thinking off, cold, a fresh server per pass).  2 and 4 slots drafted and 8 undrafted: replies
   split at tokens 6 to 213 after agreeing within 0.15 in logprob (median about 0); the first token differs by up to
@@ -100,9 +102,10 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   with `BASALT_GLIMMER_MMQ=0`, `BASALT_Q4K_WMMA=0`, `BASALT_GLIMMER_PROMPT16=0`; only `spec` 16 and up reaches that
   width).  `skip_resume` (4): a stopped first read reports 1024 rows, the Q4_K window, where the test expects whole
   4096-row chunks.  `batch_draft`: its eight slots at 1024 context run out of KV pool (48 MiB free, 116 needed).
-- [ ] [perf][kv][glimmer] Buffers in no VRAM plan, allocated per slot in `Session::init`: the 16-bit path's 64 MiB
-  `w16_` plus 40 MiB of activations, and MMQ's 23 MiB.  Plan them, or share one set.  Separately, 8 drafted slots do not
-  load on 20 GB (4096 tokens each: 214 MiB of KV needed, 164 left).
+- [ ] [perf][kv][glimmer] The KV pool limits drafted slots from 5 on (16k context, `code`, 2026-12-28): 6 slots decode
+  about 5 at a time (148 tok/s in all, 173 with `BASALT_GLIMMER_PROMPT16=0`), 8 about 5 (144 against 161).  The main and
+  side scratch's 16-bit buffers take ~116 MiB more than MMQ's alone would.  `--kv-resident auto` spills only when one
+  full context does not fit, never for more slots.
 - [ ] [perf][mtp][serve] Look into turning drafting off above X running slots (user, 2026-12-28), per model.  Measured:
   Qwen4 IQ3_XXS drafted against `spec 0`, all slots' tok/s: 1 slot 173 / 101, 2: 230 / 160, 4: 246 / 247, 8: 307 / 290.
   Glimmer `spec 0` at 8 slots does 150 against 81 drafted alone.  NemoChonk's MTP gain falls from 1.2x to 1.02-1.09x at

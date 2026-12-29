@@ -9,6 +9,8 @@ basalt, for any quant or model (user, 2026-12-28), and count concurrent throughp
 - [x] Glimmer prompt windows (`session_q4k.cpp`), all GGUF quants.
 - [x] NemoChonk (`Prompt::kDenseScratch`) and the dense engine (`kW16Bytes`): 64 MiB slices too (+1% and +10% served).
 - [ ] Glimmer windows past 1024 rows (the ring holds `kChunk` rows): the GEMM gains more at 2048, VRAM is the limit.
+- [ ] Unexplained gap: they claim Glimmer Q4_K_XL prompt reads of 1,563-1,576 tok/s (4k / 16k, 7900 XTX) against ~890
+      here (32k, 7900 XT).  The bigger card does not cover 1.75x.  Their kernels for it are not compared yet.
 
 ## 2. Decode windows and batching (profile basalt first)
 
@@ -18,13 +20,13 @@ Basalt's scaling, measured 2026-12-28 (`bench.py run code -j N`, `max-context 16
 |---|---|---|---|---|
 | Qwen4-35B IQ3_XXS, drafted | 173 | 230 | 246 | 307 |
 | Qwen4-35B IQ3_XXS, `spec 0` | 101 | 160 | 247 | 290 |
-| Glimmer Q4_K, drafted | 87 | 105 | 162 | does not fit |
+| Glimmer Q4_K, drafted | 87 | 105 | 162 | 144 |
 | Glimmer Q4_K, `spec 0` | 32 | 42 | 79 | 150 |
 
 Drafting adds nothing to Qwen4 from 4 slots.  Carnelian claims 646 tok/s at 10 slots, undrafted, on a 7900 XTX (another
 quant and prompt, so not like for like): about twice ours, more than the card explains.  **Start with Qwen4 batched
 decode**: profile it at 8 slots.  Glimmer drafted loads at 2 and 4 slots since the batch
-buffers were cut to the batch window (DONE.md); 8 drafted slots lack the KV room.
+buffers were cut to the batch window (DONE.md); the KV pool limits it from 5 (TODO.md).
 
 | item | theirs | basalt today | applies to |
 |---|---|---|---|

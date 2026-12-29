@@ -12,6 +12,10 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
   (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
   BASE needs `experts` and `gguf`.
+- [x] [perf][kv][glimmer] The prompt windows' buffers were allocated per slot and in no VRAM plan (127 MiB a slot with the
+  16-bit path), starving the KV pool from 5 drafted slots (2026-12-28).  One set each for the main and side scratch now,
+  planned with them.  All slots' tok/s at 4 / 5 / 6 / 8 slots, 16k context, `auto`: 162 / 131 / 110 / did not load ->
+  153 / 163 / 148 / 144.  Solo output bit-identical; a cold 32k read unchanged (890 against 887 tok/s, 3 each).
 - [x] [bug][glimmer] Drafted Q4_K did not load with 2+ slots, and undrafted took 1226 MiB of scratch (2026-12-28,
   from `0fcc2bcdb`): the batch logits and the drafter's block were sized by the 1024-row prompt window.  They now have
   the batch window's rows (64 at most).  Main scratch at 16k context, 2 and 4 slots drafted: ~2700 -> 608 MiB.  `code`

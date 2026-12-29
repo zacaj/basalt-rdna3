@@ -66,6 +66,9 @@ inline int64_t host_dma_prefix(int64_t min_pos) {
 }
 
 constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
+// One slice of a weight in FP16 for the 16-bit GEMM (Shared::w16). 8 MiB would cut a 19968-wide matrix into 208-row
+// slices, each reading every activation again (4x slower)
+constexpr int64_t kW16Elems = (int64_t) 32 << 20;   // 64 MiB
 // Rows a staged call holds at most: a Q4_K pack's windows are kQ4Rows wide, others kBatchRows.
 constexpr int kIoRows = kQ4Rows > kBatchRows ? kQ4Rows : kBatchRows;
 
@@ -88,6 +91,11 @@ struct Shared {
     StqDecodeScratch stq;                                                // dense STQ decode scratch (when pack.has_stq)
     float *q4_g = nullptr, *q4_u = nullptr;                              // a Q4_K pack's MLP gate and up rows [R][n_ff]
     void* q8 = nullptr;                                                  // a Q4_K pack's q8_1 activation rows (native_q8_1_bytes of the widest input)
+    // a Q4_K pack's prompt windows (lay_prompt_gemm); mmq_q null: they run the native kernels, w16 null: MMQ
+    void* mmq_q = nullptr;              // the activations in MMQ's q8_1 layout (w16: FP16), kQ4Rows rows of the widest input
+    uint16_t* w16 = nullptr;            // one slice of a weight in FP16, kW16Elems
+    int32_t* mmq_bounds = nullptr;      // [kQ4Rows + 1][2]: {0, rows}, fixed so a captured graph can replay it
+    int32_t* mmq_ids = nullptr;         // [kQ4Rows]: the identity row map
     float* attn_scr = nullptr;                                           // on one card also hraw and draft.battn (lay_shared)
     float* hraw = nullptr;                                               // raw head rows, reused by the drafter
     float* blog = nullptr;                                               // a batch's logits [batch_width][V]
@@ -444,18 +452,10 @@ private:
     std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts
     SoloGraph block_graph_;                  // draft_solo's
     std::map<int, SoloGraph> commit_graphs_; // draft_commit's, by rows
-    // a GGUF pack's prompt windows on the MMQ GEMM or, with w16_, the 16-bit one (session_q4k.cpp); null: the native kernels
-    std::unique_ptr<prefill::mmq::Context> mmq_;
-    void* mmq_q_ = nullptr;                  // the activations in MMQ's q8_1 layout (w16_: FP16), kQ4Rows rows of the widest input
-    // one slice of a weight in FP16 for the 16-bit GEMM; null: MMQ. 8 MiB would cut a 19968-wide matrix into 208-row
-    // slices, each reading every activation again (4x slower)
-    static constexpr int64_t kW16Elems = (int64_t) 32 << 20;   // 64 MiB
-    // and only for windows this wide: converting costs the same at any row count, so MMQ wins below about 256 rows, and a
-    // lone session's lookup windows and the batch windows (both up to 64 rows) also come this way
+    std::unique_ptr<prefill::mmq::Context> mmq_;   // a Q4_K pack's prompt windows on the scratch's mmq_q; null: the native kernels
+    // only for prompt windows this wide: converting costs the same at any row count, so MMQ wins below about 256 rows, and
+    // a lone session's lookup windows and the batch windows (both up to 64 rows) also come this way
     static constexpr int kPrompt16Rows = 256;
-    uint16_t* w16_ = nullptr;
-    int32_t* mmq_bounds_ = nullptr;          // [kQ4Rows + 1][2]: {0, rows}, fixed so a captured graph can replay it
-    int32_t* mmq_ids_ = nullptr;             // [kQ4Rows]: the identity row map
 };
 
 }  // namespace basalt::models::museglimmer
