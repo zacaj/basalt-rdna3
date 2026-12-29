@@ -113,3 +113,10 @@ Left in TODO.md, and why:
   so the min term cannot be dropped losslessly.  No window kernel here takes Q4_0.
 - The Q4_K tensors are 15.67 GB, ~20 ms to read once at 800 GB/s; `native_q4k_wmma` takes 33.5 ms a round.  Not tried:
   stubbing its float epilogue to see what that costs.
+
+## Glimmer Q4_K window kernel: what the scales and minimums cost (2026-12-29)
+- `mmvq_wide_parity --bench` on Glimmer's shapes, T=13, 15 runs, weighted over 52 layers, L2-cold: as is 35.3 ms a round
+  (the trace has 33.5), no min term (one scale per 32, as Q4_0) 29.1, no scales at all 28.2; ~20 ms reads the weights
+  once.  So the min term is ~6 ms (18%) of the kernel, ~12% of a 50 ms round, and the scale alone ~1 ms.  Temporary
+  variants not kept; `~/tmp/llama-ab/basalt-unattended-1228/epi/`.  Not tried: precompute `d8` and `d8*isum` as floats in
+  LDS to cheapen the min term with the pack unchanged.
