@@ -35,7 +35,12 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
       [plan-glimmer-kv-stream.md](plan-glimmer-kv-stream.md).
 - [ ] [perf][kv][glimmer] host KV decode at long context (2026-12-28, 141k tokens): drafted 77 -> 48 tok/s, undrafted
       26 -> 12.  Each window copies about 1 GB; only part hides behind compute (+34 ms a drafted window of a 52 ms copy).
-      First check whether HIP runs that `hipMemcpyAsync` from mapped host memory on SDMA or as a compute blit.
+      Found 2026-12-29: HIP copies from VMM-mapped host memory (`map_host`) with a **compute blit**, whatever the copy
+      kind; `hipHostRegister` and `hipHostMalloc` memory go over SDMA.  Probe, 1 GiB H2D: ~50 ms either way, but a
+      compute job beside it loses 6-11 ms with the blit and ~0 with SDMA
+      (`~/tmp/llama-ab/basalt-unattended-1228/copyprobe/`).  So SDMA would win back perhaps 10 of the 34 ms.  Ways, none
+      tried: host KV in registered anonymous memory grown by chunk (userptr eviction risk: check KFD `evicted_ms`), or
+      `hsa_amd_memory_async_copy` for these copies.  A resident size (next item) cuts the copy itself and comes first.
 - [ ] [perf][kv][glimmer][mistral5] A resident size for `--kv-resident` (~50k, user 2026-12-28): the first N positions
       stay in VRAM and the rest go to host memory, so a context under N costs nothing.  Today `host` slows even `code`
       (drafted: Glimmer 81 -> 78, NemoChonk 113.6 -> 110.8 tok/s), neither engine takes a number, and Glimmer's `auto`
