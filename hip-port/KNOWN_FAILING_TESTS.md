@@ -18,9 +18,7 @@ New failures that no model in use reaches, noted for later:
 | `ds41_prefill_index_parity` | new upstream position-independence check; HIP runs the same index kernel as before the merge |
 | `museglimmer_skip_resume` | prints `skip: no pack` and is counted as failed |
 | `museglimmer_forward` with the Q4_K pack | 1 check: `a prompt cut one row before its end: the same logits bits as in one call` (prompt windows are not bit-identical to other widths; same with `BASALT_GLIMMER_PROMPT16` 0 or 1, 2026-12-28) |
-| `museglimmer_draft` with the Q4_K pack | 12 checks: `every logit matches the regular blocks at lookup width N` (17-64), then the path's draft ids and confidences (2026-12-28, TODO.md) |
-| `museglimmer_skip_resume` with the Q4_K pack | 4 checks: `the first read stopped after the chunks it had started (1024)` (2026-12-28, TODO.md) |
-| `museglimmer_batch_draft` with the Q4_K pack | aborts: `the KV pool has no room for 256 positions`; with `BASALT_GLIMMER_MMQ=0` it runs further and fails batch-against-alone bit checks (2026-12-28, TODO.md) |
+| `museglimmer_batch_draft` with the Q4_K pack | aborts: `the KV pool has no room for 256 positions` (8 drafted slots: the pool is 0.77 GiB beside 16.5 GiB of weights, under the slots' 106 MiB of logits each); with `BASALT_GLIMMER_MMQ=0` it runs further and fails batch-against-alone bit checks (Q4_K batched != solo, TODO.md) |
 | `museglimmer_kv_state` with the Q4_K pack | runs past the 300 s ctest timeout (2026-12-28, not looked into) |
 | `museglimmer_attn_w4a4` with the Q4_K pack | aborts (2026-12-28, not looked into) |
 | `museglimmer_attn_parity`, `museglimmer_attn_decode_parity` | upstream's merged `attn_mma_kernel` gives a row 1-3 other bits alone than in a 4-row group (SWA cases, `the same bits alone`); within 0.4% of FP64. `glimmer-q4k`, which decodes on the flash kernel, matches the old build bit for bit |

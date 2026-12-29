@@ -79,11 +79,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
     I don't know that one exists).
   - drafted: still differs at 2, 4 and 8 slots with `BASALT_Q4K_WMMA=0` too, a further cause (not localized; drafted
     verify windows of 64+ rows over the slots would go to MMQ, `BASALT_Q4K_MMQ_MIN`, not tried).
-- [ ] [bug][glimmer] Pack tests that now start on 20 GB and fail, the same at 64 and 128 batch rows (2026-12-28).
-  `draft` (12): lookup windows of 17-64 rows do not give the regular blocks' logits or the reference's draft ids (same
-  with `BASALT_GLIMMER_MMQ=0`, `BASALT_Q4K_WMMA=0`, `BASALT_GLIMMER_PROMPT16=0`; only `spec` 16 and up reaches that
-  width).  `skip_resume` (4): a stopped first read reports 1024 rows, the Q4_K window, where the test expects whole
-  4096-row chunks.  `batch_draft`: its eight slots at 1024 context run out of KV pool (48 MiB free, 116 needed).
 - [ ] [perf][kv][glimmer] The KV pool limits drafted slots from 5 on (16k context, `code`, 2026-12-28): 6 slots decode
   about 5 at a time (148 tok/s in all, 173 with `BASALT_GLIMMER_PROMPT16=0`), 8 about 5 (144 against 161).  The main and
   side scratch's 16-bit buffers take ~116 MiB more than MMQ's alone would.  `--kv-resident auto` spills only when one

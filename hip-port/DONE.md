@@ -706,6 +706,14 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Decode
 
+- [x] [bug][glimmer] The pack tests failing on 20 GB (2026-12-29): none was an engine bug.
+  `museglimmer_draft`: the hardcoded draft ids and confidences are the NVFP4 drafter's, and a Q4_K pack's 17-64 row
+  lookup windows take the prompt kernels (bits equal with `lo_q` kept and MMQ / PROMPT16 / WMMA off; otherwise up to
+  0.8 in a logit, same top token).  llama.cpp on the same target and drafter takes 71.8% of 1920 greedy tokens from
+  drafts, basalt 78.2% (15 prompts, 15 drafts a block).  `museglimmer_skip_resume`: a Q4_K pack reads prompts in
+  1024-row windows, not 4096-row chunks; its resumed-read checks then pass.  Both tests now expect this for Q4_K and
+  pass.  `museglimmer_batch_draft`: its eight drafted slots do not fit the card (KNOWN_FAILING_TESTS.md).
+
 - [x] [glimmer] GSQ-RCO pack made, running and faster (2026-12-29).  Pack:
   `/var/mnt/3TB-D/models/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-dflash.basalt` (16.8 GiB; the IQ3_S Abliterated GGUF plus
   meta-models' Q4_K DFlash), config `configs/basalt-glimmer-gsq.json`.  The GGUF mixes IQ1-IQ4, Q2_K, Q3_K, Q8_0 and a

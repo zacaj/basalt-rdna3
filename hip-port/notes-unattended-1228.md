@@ -60,3 +60,7 @@ PENDING.
     version was ~half of Q4_K's speed; with the port it is about level on `code-25k` and `prose`, ~75% on `code`.
     Upstream-relevant: nothing (the kernel is HIP only).  Scripts and logs: `gsq/`, `port/` (`extract.py` regenerates
     the decode header from Strata).
+--. **Glimmer pack test failures**: DONE.  `draft` and `skip_resume` were test expectations (NVFP4 reference values,
+    4096-row chunks) and now pass on Q4_K; `batch_draft` cannot fit eight drafted slots on 20 GB.  `acc/` holds the
+    llama.cpp against basalt draft acceptance run.
+
