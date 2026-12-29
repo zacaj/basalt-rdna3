@@ -4,11 +4,14 @@
 // rows. One card.
 #include "models/museglimmer/session_internal.hpp"
 
+#include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 
 
 #include <algorithm>
+#include <limits>
 
 namespace basalt::models::museglimmer {
 
@@ -46,12 +49,23 @@ void Session::body_q4k(int rows, int head, float* logits, bool tree, int64_t dma
     // q8_1 rows serve every type's matrix-vector kernel; MMQ's activations are made for a type, when a product needs it
     const float* act_in = nullptr;
     int act_n = 0, act_type = -1;
+    const bool is16 = is_gemm && w16_;   // (converting the weights: FP16 activations serve every type)
+    constexpr int kF16 = -2;
+    uint16_t* const x16 = static_cast<uint16_t*>(mmq_q_);
     const auto quant = [&](const float* in, int n_in) {
         act_in = in, act_n = n_in, act_type = -1;
         if (!is_gemm) quantize(in, x.q8, n_in, rows, st);
     };
     const auto product = [&](const Q4Mat& m, float* y) {
         if (!is_gemm) return q4_product(m, x.q8, y, rows, st);
+        if (is16) {
+            if (act_type != kF16) basalt::kernels::f32_to_f16_bulk(act_in, x16, (int64_t) rows * act_n, st), act_type = kF16;
+            if (!prefill::gemm16_blocks(m.type, m.w, x16, y, rows, m.rows, m.K, m.rows, w16_, kW16Elems, st)) {
+                basalt::log::error("basalt", "museglimmer: a prompt window's 16-bit product failed");
+                std::exit(1);
+            }
+            return;
+        }
         if (m.type != act_type) mmq::quantize(act_in, nullptr, mmq_q_, act_type = m.type, act_n, act_n, rows, st);
         mmq::Product p;
         p.w = m.w, p.type = m.type, p.w_rows = m.rows, p.w_cols = m.K, p.expert_bytes = mmq::matrix_bytes(m.type, m.rows, m.K);
@@ -117,7 +131,11 @@ void Session::body_q4k(int rows, int head, float* logits, bool tree, int64_t dma
         quant(x.xn, E);
         product(w.q4_gate, x.q4_g);
         product(w.q4_up, x.q4_u);
-        if (is_gemm) mmq::swiglu_clamped_quantize(x.q4_g, x.q4_u, mmq_q_, act_type = w.q4_down.type, rows, g_.n_ff, 0.f, st, nullptr, true);
+        if (is16) {   // unclamped SwiGLU, as the other paths
+            bk::swiglu_clamped(x.q4_g, x.q4_u, std::numeric_limits<float>::infinity(), x.q4_g, rows, g_.n_ff, g_.n_ff, st);
+            basalt::kernels::f32_to_f16_bulk(x.q4_g, x16, (int64_t) rows * g_.n_ff, st);
+            act_type = kF16;
+        } else if (is_gemm) mmq::swiglu_clamped_quantize(x.q4_g, x.q4_u, mmq_q_, act_type = w.q4_down.type, rows, g_.n_ff, 0.f, st, nullptr, true);
         else bk::native_swiglu_quantize_q8_1(x.q4_g, x.q4_u, x.q8, g_.n_ff, rows, st);
         product(w.q4_down, x.mlp);
         FfnEnd fe;

@@ -363,7 +363,17 @@ bool Session::init(std::string& err) {
             if (ok && cudaMalloc((void**) p, bytes) != cudaSuccess) ok = false;
             else if (ok) bufs_.push_back(*p);
         };
-        take(&mmq_q_, mmq::q8_bytes(kQ4Rows, widest));
+        // RDNA3: the window's products convert each weight to FP16 for the 16-bit GEMM instead (about 1.3x MMQ's rate at
+        // 1024 rows); the activations then share MMQ's buffer as FP16 rows. BASALT_GLIMMER_PROMPT16=0: stay on MMQ
+        const int64_t qd = (int64_t) g_.n_head * g_.hd;
+        const char* const off = getenv("BASALT_GLIMMER_PROMPT16");
+        const auto fits16 = [&](int64_t K) {   // false on CUDA
+            const uint16_t* const any = nullptr;
+            return prefill::gemm16_fits(any, any, 1, 1, K, 0.0f);
+        };
+        const bool is16 = !(off && off[0] == '0') && fits16(g_.n_embd) && fits16(qd) && fits16(g_.n_ff);
+        take(&mmq_q_, std::max(mmq::q8_bytes(kQ4Rows, widest), is16 ? (size_t) (kQ4Rows * widest) * 2 : 0));
+        if (is16) take(&w16_, (size_t) kW16Elems * 2);
         take(&mmq_bounds_, (size_t) (kQ4Rows + 1) * 2 * 4);
         take(&mmq_ids_, (size_t) kQ4Rows * 4);
         if (ok) {

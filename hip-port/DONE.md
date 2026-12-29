@@ -12,6 +12,13 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
   (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
   BASE needs `experts` and `gguf`.
+- [x] [perf][prefill][glimmer] Prompt windows' products on the 16-bit GEMM, converting each weight in 64 MiB slices
+  (2026-12-28, from Carnelian's approach).  Served `code-25k` read 725 -> 818 tok/s, 141k 540 -> 594; CLI 16.5k tokens
+  21.9-22.5 -> 18.7-19.0 s, IQ3_XXS pack the same.  Closer to llama.cpp than MMQ was (20 prompts: top-1 20/20, mean
+  |dlogp| 0.015 against 0.024, max 0.044 against 0.098), not bit-identical to it; decode and drafting do not run it.
+  The 8 MiB slice the shared helper was timed with cut Glimmer's 19968-wide matrices into 208-row slices, 4x slower,
+  which is why converting had looked slower than MMQ.  SwiGLU values seen: up to 173 (FP16 ends at 65504).
+  `BASALT_GLIMMER_PROMPT16=0` goes back.  See [plan-carnelian-port.md](plan-carnelian-port.md).
 - [x] [bug][prefill][mistral5] Routed prompt reads (upstream's `prompt_routed.cpp`: the CPU computes the experts with
   few rows) gave non-finite logits on NemoChonk (2026-12-28): the path ran the MXFP4 expert products on a thin pack's
   GGUF experts; it now takes `experts_thin`.  CUDA with a thin pack likely had the same fault (not run).  **On**, left

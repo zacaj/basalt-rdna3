@@ -25,6 +25,7 @@
 #include "basalt/log.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "basalt/prefill/gemm16.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/program/expert_spill.hpp"
 #include "models/museglimmer/drafter.hpp"
@@ -442,9 +443,13 @@ private:
     std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts
     SoloGraph block_graph_;                  // draft_solo's
     std::map<int, SoloGraph> commit_graphs_; // draft_commit's, by rows
-    // a Q4_K pack's prompt windows on the MMQ GEMM (session_q4k.cpp); null: the native kernels
+    // a GGUF pack's prompt windows on the MMQ GEMM or, with w16_, the 16-bit one (session_q4k.cpp); null: the native kernels
     std::unique_ptr<prefill::mmq::Context> mmq_;
-    void* mmq_q_ = nullptr;                  // the activations in MMQ's q8_1 layout, kQ4Rows rows of the widest input
+    void* mmq_q_ = nullptr;                  // the activations in MMQ's q8_1 layout (w16_: FP16), kQ4Rows rows of the widest input
+    // one slice of a weight in FP16 for the 16-bit GEMM; null: MMQ. 8 MiB would cut a 19968-wide matrix into 208-row
+    // slices, each reading every activation again (4x slower)
+    static constexpr int64_t kW16Elems = (int64_t) 32 << 20;   // 64 MiB
+    uint16_t* w16_ = nullptr;
     int32_t* mmq_bounds_ = nullptr;          // [kQ4Rows + 1][2]: {0, rows}, fixed so a captured graph can replay it
     int32_t* mmq_ids_ = nullptr;             // [kQ4Rows]: the identity row map
 };
