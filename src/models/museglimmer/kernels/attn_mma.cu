@@ -717,9 +717,10 @@ __global__ void __launch_bounds__(kFlRows * 32) attn_flash_kernel(MmaArgs a, int
         const int klo = own ? row_lo[pass] : kmin, khi = own ? row_hi[pass] : kmax;
         const int32_t* tt = own ? a.tree + (size_t) (r0 + pass) * kTreeSlots : nullptr;
         __syncthreads();   // the last stage's readers are done
-        // stage st: key j, 16-dim chunk c (8 a key); both K and V rows, converted to fp16
+        // stage st: key j, 16-dim chunk c (8 a key); both K and V rows, converted to fp16.  A wave's lanes take different keys:
+        // V's rows of one chunk are a multiple of the LDS bank period apart, so lanes that differed in c would queue on two banks
         for (int idx = tid; idx < kFlKeys * 8; idx += kFlRows * 32) {
-            const int j = idx >> 3, c = idx & 7, key = key0 + j;
+            const int j = idx & (kFlKeys - 1), c = idx / kFlKeys, key = key0 + j;
             const bool ok = key >= klo && key <= khi;
             const int64_t cell = ok ? (tree_cell(tt, key) % cache.cap) : 0;
             float kf[16], vf[16];
