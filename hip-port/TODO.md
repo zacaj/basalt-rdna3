@@ -82,6 +82,25 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   `data/bench/prefill.ids` differs between a 16384 and a 4096 chunk (2026-12-26, repeatable per length, also on a binary
   from before the 16-bit dense products).  Not localized; see the output identity notes in CLAUDE.md.  A cached prefix
   splits a prompt into other lengths, so cold and cached replies may differ too (not checked).
+- [ ] [perf][decode][qwen4] Batched decode: 290 tok/s at 8 slots undrafted against 101 alone, and Carnelian claims about
+  twice that at 10 (2026-12-28).  Profile at 8 slots, then port what applies of its wide-batch kernels; its other decode
+  and serving items follow ([plan-carnelian-port.md](plan-carnelian-port.md)).
+- [ ] [bug][glimmer] With 2+ slots, `lay_shared` sizes the batch logits (`blog`) and the drafter block by the window
+  `R`, which for a Q4_K pack is the 1024-row prompt window (`0fcc2bcdb`, was 128); a batch has at most `kBatchRows`
+  (64).  Main scratch at 16k context: 2700 MiB drafted, 1226 undrafted, against 518 for one slot, so drafted Glimmer
+  no longer loads at 2+ slots.  Capping both at `min(R, kBatchRows)` gave 608 MiB and loaded at 2 and 4 slots (load
+  only: no batch was run, so check nothing writes past 64 rows).  Also per slot and in no plan: the 16-bit path's 64 MiB
+  `w16_` plus 40 MiB of activations; they could be shared (2026-12-28).
+- [ ] [perf][mtp][serve] Look into turning drafting off above X running slots (user, 2026-12-28), per model.  Measured:
+  Qwen4 IQ3_XXS drafted against `spec 0`, all slots' tok/s: 1 slot 173 / 101, 2: 230 / 160, 4: 246 / 247, 8: 307 / 290.
+  Glimmer `spec 0` at 8 slots does 150 against 81 drafted alone.  NemoChonk's MTP gain falls from 1.2x to 1.02-1.09x at
+  2 slots, and Inkling-2's drafters lose to drafting off on prose at 2.  Dropping it may also free the drafter's scratch.
+- [ ] [perf][prefill][qwen27] Re-measure `BASALT_DENSE_PROMPT16_ROWS` (2500): chunks under it stay on MMQ, a crossover
+  measured with 8 MiB conversion slices.  With 64 MiB it is probably lower, which would reach short and mid prompts.
+- [ ] [perf][prefill][glimmer] The GPU idles about 4 s of a 19 s read (CLI 16.5k tokens, 2026-12-28; the unprofiled
+  time matches, so it is not the profiler): 2.5 s between the attention's chunk launches (`attn_flash` / `attn_merge`,
+  67k gaps of ~37 us) and 0.9 s between converting a slice and multiplying it.  Try larger key chunks for prompt
+  windows first.
 - [ ] [correctness][prefill][glimmer] a Q4_K prompt's logits depend on the window width (128 against 1024 rows: up to
   0.04 in logprob, same first token, 2026-12-28).  Find whether the MMQ product or the attention sums by width; a cached
   prefix splits a prompt into other windows, so cold and cached replies may differ too (not checked).
