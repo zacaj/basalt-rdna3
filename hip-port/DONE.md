@@ -12,6 +12,40 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 - [x] [bug][fmt][exl3] `convert.py --exl3` with a thin BASE (2026-12-28): it wrote every other section and then crashed
   (`'experts' is not in list`).  It now refuses at the start: the pack is written section by section in BASE's order, so
   BASE needs `experts` and `gguf`.
+- [x] [perf][decode][mistral5][serve] NemoChonk slot investigation (2026-12-29, `max-context 50000` per slot, 2 x N jobs
+  of `code` / `prose` 600 tokens, no crash since the `history_flush` fix, squint healthy, ~20.2 of 20 GiB VRAM in use at
+  every width).  All slots' tok/s (each request's):
+
+  | slots | MTP `code` | MTP `prose` | `spec 0` `code` | `spec 0` `prose` |
+  |---|---|---|---|---|
+  | 1 | 115 | 114 | 97 | 97 |
+  | 2 | 160 (81) | 149 (75) | 143 (70) | 145 (74) |
+  | 4 | 203 (52) | 183 (48) | 213 (55) | 193 (51) |
+
+  So 4 slots give 1.6-1.8x (MTP) and 2.0-2.2x (`spec 0`) over one; MTP is worth 1.19x alone, ~1.05x at 2 and loses at 4.
+  On `code-25k` the gain is smaller (110 / 137 / 147 drafted, 8 slots 107; table below).
+- [x] [perf] `code-25k` against running slots, every served model (2026-12-29, 7900 XT + 265K, `max-context 50000` per
+  slot, the repo configs, 2 runs x N jobs, sampled).  All slots' tok/s as `bench.py` reports it (tokens / time any job
+  was decoding, so queueing and prompt re-reads count against it); drafted / `spec 0`.  A width was tried only while the
+  one below it gained 3% or more.
+
+  | model | 1 | 2 | 4 | 8 | 16 | best |
+  |---|---|---|---|---|---|---|
+  | Qwen4-35B IQ3_XXS | 163 | 175 / 150 | 210 / 195 | 170 / **242** | 186 / 177 | `spec 0` at 8 |
+  | NemoChonk | 110 | 137 / 120 | **147** / 141 | 107 / 126 | - | drafted at 4 |
+  | Swift Flash-Next IQ3_XXS | 70 | 91 / 87 | 90 / 118 | 105 / 124 | 117 / **125** | `spec 0` at 4-8 |
+  | Inkling-2 mini | 82 | 95 / 84 | **104** / 100 | 64 / 61 | - | drafted at 4 |
+  | Glimmer Q4_K | 71 | 75 / 48 | 80 / **88** | 26 / 53 | - | `spec 0` at 4 |
+  | DeepSeek V4.1 Flash | 22 | 34 / 21 | 35 / 33 | 43 / 44 | 50 / **52** | 16 slots, 3.3 each |
+  | Qwen3.8-27B (48k: 50k is 12 MiB short of KV) | 43 | 44 / 44 | - / 41 | - | - | 1 |
+
+  - Glimmer's KV pool holds about four 32k conversations: at 8 requests wait and re-read their prompts (ttft to 95 s).
+  - The 27B runs drafted requests one at a time (ttft of the second 12-15 s), and its drafted 4-slot start is refused
+    (1956 MiB of KV needed, 1476 available).
+  - Beyond the peak each slot is slow: Qwen4 `spec 0` at 8 is 30 tok/s a request against 163 alone.
+  - "Drafting off above X slots" for this prompt: Qwen4 X=4, Swift X=2, Glimmer X=2, NemoChonk X=4, Inkling-2 and
+    DeepSeek never (drafted is at least level at every width measured).
+  - Data: `~/tmp/llama-ab/basalt-unattended-1228/sweep.jsonl`, `sweep.py`, `sweep/`.
 - [x] [bug][mistral5][serve] Drafted NemoChonk crashed with 2 or more running slots (found 2026-12-29 by the slot sweep:
   `SIGABRT in batch window`, a GPU page fault).  A merge-integration bug: upstream's `history_flush` embedded the queued
   MTP history rows with `embed_rows`, the BF16 kernel, and the thin pack's embedding is Q4_K.  Large token ids read

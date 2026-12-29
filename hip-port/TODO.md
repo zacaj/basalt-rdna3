@@ -24,12 +24,6 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
   on IQ3_XXS, and `pcie_admit=1` on top 42.0 -> 49.8.  Still to do there: teach the device plan the PCIe share or pick
   the host plan by itself where it is faster; before `pcie_admit` is a default, greedy and quality checks, an IQ pack,
   more than one slot or card.  STQ's per-expert layout is excluded from the PCIe share (`has_per_expert`).
-- [ ] [perf][decode][mistral5][serve] NemoChonk slot investigation (the user wants to use several slots if they are fast
-  enough).  Measure 1, 2 and 4 slots, MTP and `spec 0`, with per-request speed, VRAM and squint's health; 4 slots will
-  likely need a smaller `max-context` (~64k; it is per slot).  Known, 2 slots, `max-context 150000`, 2026-12-24, total
-  tok/s from 1 -> 2 slots: MTP 116 -> 151 code, 113 -> 140 prose; `spec 0` 94 -> 138, 94 -> 137 (DONE).  4 slots passes
-  `--diag-batch-check`; its speed was never measured.  The card ran nearly full and squint crashed once.
-- [ ] [perf] do a code-25k benchmark on each model, with max context = 50k, that we support at max-running 1 to as high as we can get without aggregate decode performance suffering.  if turning off drafting seems to help at higher counts, test that too.  at the highest parallel we support, do a profile and report findings as far as what could help with performance.   if there are already existing results from a recent build for some of these benchmarks, you can use those instead of redoing them
 - [ ] [correctness][kv][mistral5] `--kv-resident host` runs on HIP since `map_host`; its output is not yet shown
       bit-identical to the resident cache, and its decode cost is only rough (2026-12-28).  See
       [plan-glimmer-kv-stream.md](plan-glimmer-kv-stream.md).
