@@ -102,3 +102,8 @@ Left in TODO.md, and why:
 ## Glimmer decode gaps, solved (2026-12-29): a profiler artifact
 - Kernel timestamps bunch inside the packet batches rocprofv3 causes; trace idle time only with
   `DEBUG_HIP_GRAPH_BATCH_SIZE=1`.  Details in DONE.md.  Supersedes the "possibly 2x" above.
+
+## Glimmer window matmul share by quant (2026-12-29)
+- Served `code`, temp 0, spec 12, 1 slot, traced with batch 1: Q4_K 50 ms/round (matmul 77% of kernel time), GSQ-RCO
+  IQ3_S 64.5 (74%, `q256` wmma), unsloth IQ3_XXS 57.8 (79%: `q256` 51% + the Q4 kernel 29%).  STQ packs do not load on
+  HIP (kernels not ported).  `~/tmp/llama-ab/basalt-unattended-1228/quant/`.
