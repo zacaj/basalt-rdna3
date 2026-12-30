@@ -22,11 +22,27 @@ namespace basalt::kernels {
 namespace {
 
 #define EXL3_RATES(X) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(10) X(12) X(14) X(16)
-#define EXL3_ROWS_FALLBACK_RATES(X) X(2) X(3) X(4) X(5) X(10) X(12) X(14) X(16)
+// Whether the rows kernels sum with dot products (gfx11, exl3_rows.cuh).  The band-pair kernels (PAIR1 and
+// mul1) sum with the mma, whose results differ by rounding and whose 16 columns are mostly idle at decode widths, so
+// they are not used there: an entry's result must not depend on the kernel it lands in.
+// (Asked of the device: __GFX11__ exists only in the device pass.)
+bool rows_use_dot2() {
+#if defined(__HIP_PLATFORM_AMD__)
+    static const bool is_gfx11 = [] {
+        int dev = 0;
+        cudaDeviceProp p{};
+        return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+               std::strncmp(p.gcnArchName, "gfx11", 5) == 0;
+    }();
+    return is_gfx11;
+#else
+    return false;
+#endif
+}
 // a band's warps: five where the input's 128-value blocks split evenly over them, six for a 768-wide input (nb == 6), else eight
 template<int NWARP>
 void launch_rows_w(int k2, dim3 grid, cudaStream_t s, const RowsArgs& a) {
-    if (k2 == 6 || k2 == 7 || k2 == 8) {
+    if ((k2 == 6 || k2 == 7 || k2 == 8) && !rows_use_dot2()) {
         const int pbands_total = a.n_mat * (a.n_out / 32);
         const bool use_bp = (a.n_out % 32 == 0) && ((long long) pbands_total * grid.y >= 256) &&
                             (pbands_total >= 64 || (long long) pbands_total * grid.y >= 512);
@@ -44,7 +60,7 @@ void launch_rows_w(int k2, dim3 grid, cudaStream_t s, const RowsArgs& a) {
     }
     switch (k2) {
 #define X(K2) case K2: launch_pdl(exl3_rows_kernel<K2, 0, NWARP>, grid, dim3(32 * NWARP), 0, s, a); break;
-        EXL3_ROWS_FALLBACK_RATES(X)
+        EXL3_RATES(X)
 #undef X
         default: basalt::log::error("basalt", "exl3_expert_grouped: bitrate %d/2", k2); std::exit(1);
     }
@@ -70,23 +86,6 @@ void launch_pair_warps(const PairV8Args& a, Rest... rest) {
         case 5: launch_pair<5>(a, rest...); break;
         default: launch_pair<8>(a, rest...); break;
     }
-}
-
-// Whether the rows kernels sum with dot products (gfx11, exl3_rows.cuh).  The band-pair kernel sums with the mma, whose
-// results differ by rounding, so it is not used there: an entry's result must not depend on the kernel it lands in.
-// (Asked of the device: __GFX11__ exists only in the device pass.)
-bool rows_use_dot2() {
-#if defined(__HIP_PLATFORM_AMD__)
-    static const bool is_gfx11 = [] {
-        int dev = 0;
-        cudaDeviceProp p{};
-        return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-               std::strncmp(p.gcnArchName, "gfx11", 5) == 0;
-    }();
-    return is_gfx11;
-#else
-    return false;
-#endif
 }
 
 // every entry point starts with this (exl3_pair.cuh's files are modules of their own)

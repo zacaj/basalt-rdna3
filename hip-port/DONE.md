@@ -769,6 +769,16 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Decode
 
+- [x] [perf][decode][exl3] EXL3 mul1 experts (2, 3, 3.5, 4 bpw rates 6/7/8) back on the dot-product rows kernel on
+  gfx11 (2026-12-30).  The 2026-12-28 upstream merge sent them to `exl3_mul1_bands_kernel` (mma) with no gfx11 check,
+  past the `v_dot2` rows kernels of 9d3a569cb.  `launch_rows_w` now takes the band-pair kernel only where
+  `!rows_use_dot2()`.  Swift-Qwen4 v3 4.08 bpw (Q6_K dense), int8 KV, t/s before -> after, median of 3: no drafting
+  code 76 -> 94, prose 76 -> 94, prose-25k 74 -> 92, code-25k 31 -> 92; MTP spec 3 (similar acceptance) 118 -> 148,
+  90 -> 108, 87 -> 102, 109 -> 133.  The old binary's undrafted code-25k was unsteady (75 once, then 22-42, not
+  explained), so read the other rows.  `exl3_gpu_parity` / `exl3_rows_parity` fail the same `v8_dev` lines before and
+  after; `exl3_mul1_bp_parity` passes; plain greedy is bit-identical across runs.  Drafted against plain differs from
+  token 0 both before and after (open).  No KLD run (hi+lo activations and fp32 sums unchanged).
+
 - [x] [bug][glimmer] The pack tests failing on 20 GB (2026-12-29): none was an engine bug.
   `museglimmer_draft`: the hardcoded draft ids and confidences are the NVFP4 drafter's, and a Q4_K pack's 17-64 row
   lookup windows take the prompt kernels (bits equal with `lo_q` kept and MMQ / PROMPT16 / WMMA off; otherwise up to
