@@ -12,10 +12,11 @@ basalt, for any quant or model (user, 2026-12-28), and count concurrent throughp
 - [ ] Unexplained gap: they claim Glimmer Q4_K_XL prompt reads of 1,563-1,576 tok/s (4k / 16k, 7900 XTX) against ~890
       here (32k, 7900 XT).  The bigger card does not cover 1.75x.
   Compared 2026-12-30 (`7228caa29`; trace of a 31.8k read, 863 tok/s unprofiled): of 37.6 s the 16-bit multiply is 24 s
-  (~66 TFLOPS), attention 7.7 s, weight conversion only 1.75 s, idle 5.2 s.  They claim ~99 TFLOPS (XTX; ~87 scaled by
-  CUs) with 128x256 / 128x128 tiles against our 64x128, run 4096-row windows against our 1024, convert in 256 MiB slices
-  against 64, and write FP16 straight from the norms and SwiGLU.  Conversion is too small for the slice size to matter
-  much; the multiply's rate is the first thing to look at.
+  (~66 TFLOPS), attention 7.7 s, weight conversion 1.75 s, idle 5.2 s.  Ours is `gemm16_amd_kernel` (`src/prefill/
+  gemm16.cu`), 128x128 tiles, K step 64: the same tile as their `dense_128x128_bk64`; they also have `128x256_bk32`, and
+  claim ~99 TFLOPS (XTX; ~87 scaled by CUs).  Standalone on Glimmer's weight slices (temporary bench, per layer):
+  48 / 57 / 58 / 63 / 64 TFLOPS at 256 / 512 / 1024 / 2048 / 4096 rows, so longer windows are worth only +9% / +12% on
+  the multiply (~6-8% of a read) and the kernel is the limit.  Next: their two kernels in the same harness.
 
 ## 2. Decode windows and batching (profile basalt first)
 
