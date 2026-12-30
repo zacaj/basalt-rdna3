@@ -16,7 +16,12 @@ basalt, for any quant or model (user, 2026-12-28), and count concurrent throughp
   gemm16.cu`), 128x128 tiles, K step 64: the same tile as their `dense_128x128_bk64`; they also have `128x256_bk32`, and
   claim ~99 TFLOPS (XTX; ~87 scaled by CUs).  Standalone on Glimmer's weight slices (temporary bench, per layer):
   48 / 57 / 58 / 63 / 64 TFLOPS at 256 / 512 / 1024 / 2048 / 4096 rows, so longer windows are worth only +9% / +12% on
-  the multiply (~6-8% of a read) and the kernel is the limit.  Next: their two kernels in the same harness.
+  the multiply (~6-8% of a read).
+  **Their kernels here** (2026-12-30, same harness, outputs match ours to 1e-4): per layer at 1024 rows ours 61.0, theirs
+  128x128 60.7, 128x256 55.0; at 4096 rows 64.4 / 70.9 / 66.0 (best single shape 71).  Their ~99 TFLOPS does not
+  reproduce on the XT, so **not ported**: nothing at our window, ~10% on the multiply at 4096.  Why their end-to-end
+  figure is higher (1576 tok/s is ~79 TFLOPS for the whole read) is not explained; no XTX here.
+  `~/tmp/llama-ab/basalt-unattended-1228/carn/`.
 
 ## 2. Decode windows and batching (profile basalt first)
 
