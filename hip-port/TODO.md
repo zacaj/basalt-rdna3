@@ -75,13 +75,17 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
       gain over drafting is 10-40% (Qwen4 at 8: 242 against 170; Swift at 4: 118 against 90; Glimmer at 8: 53 against
       26).  **Not built: your call** on the form (a per-model config value such as `spec-max-running`, checked per
       window as slots come and go, or nothing).
+      Mixed form tried 2026-12-29 (user's idea: only slots 0-3 of 8 draft; a temporary `BASALT_EXP_DRAFT_SLOTS=4`
+      switch, not committed): it never beat the better of all/none by more than noise.  Total tok/s with 8 slots
+      decoding, short `code` prompt, none / first 4 / all: Qwen4 316 / 255 / 239 (no drafts made in "all"),
+      NemoChonk 267 / 247 / 256, Swift 137 / 140 / 145.  Rounds are lockstep, so undrafted slots get one token a
+      round and wait for the drafters (Swift: 17 tok/s falls to 7).  Data: `~/tmp/llama-ab/draft-slots-1229/`.
 
-- [ ] [perf][prefill][glimmer] The GPU idles about 4 s of a 19 s read (CLI 16.5k tokens, 2026-12-28; the unprofiled
-  time matches, so it is not the profiler): 2.5 s between the attention's chunk launches (`attn_flash` / `attn_merge`,
-  67k gaps of ~37 us) and 0.9 s between converting a slice and multiplying it.  Try larger key chunks for prompt
-  windows first.  (2026-12-29: larger key chunks do not help: a cold 17.7k-token read took 20.9-21.1 s at the
-  128-key minimum, 21.2 at 256, 21.2-21.4 at 512, 21.4-21.5 at 1024.  And `gpu_busy_percent` reads 100% over an unprofiled prompt read, but it also does for a
-  waiting queue, so it says nothing either way.)
+- [ ] [perf][prefill][glimmer] The GPU idles ~14% of a prompt read: 5.2 s of 37.6 (31.8k tokens, cold, served,
+  2026-12-30, traced with `DEBUG_HIP_GRAPH_BATCH_SIZE=1`; the older "4 s of 19 s" was taken without it).  Short gaps:
+  2.9 s between the attention's chunk launches (`attn_merge` -> `attn_flash`, ~63 us each), ~1.4 s between converting a
+  slice and multiplying it.  Larger key chunks did not help (2026-12-29).  Not shown that closing them saves wall time.
+  `~/tmp/llama-ab/basalt-unattended-1228/prefill/`.
 - [ ] [correctness][prefill][glimmer] a Q4_K prompt's logits depend on the window width (128 against 1024 rows: up to
   0.04 in logprob, same first token, 2026-12-28).  Find whether the MMQ product or the attention sums by width; a cached
   prefix splits a prompt into other windows, so cold and cached replies may differ too (not checked).

@@ -10,7 +10,12 @@ basalt, for any quant or model (user, 2026-12-28), and count concurrent throughp
 - [x] NemoChonk (`Prompt::kDenseScratch`) and the dense engine (`kW16Bytes`): 64 MiB slices too (+1% and +10% served).
 - [ ] Glimmer windows past 1024 rows (the ring holds `kChunk` rows): the GEMM gains more at 2048, VRAM is the limit.
 - [ ] Unexplained gap: they claim Glimmer Q4_K_XL prompt reads of 1,563-1,576 tok/s (4k / 16k, 7900 XTX) against ~890
-      here (32k, 7900 XT).  The bigger card does not cover 1.75x.  Their kernels for it are not compared yet.
+      here (32k, 7900 XT).  The bigger card does not cover 1.75x.
+  Compared 2026-12-30 (`7228caa29`; trace of a 31.8k read, 863 tok/s unprofiled): of 37.6 s the 16-bit multiply is 24 s
+  (~66 TFLOPS), attention 7.7 s, weight conversion only 1.75 s, idle 5.2 s.  They claim ~99 TFLOPS (XTX; ~87 scaled by
+  CUs) with 128x256 / 128x128 tiles against our 64x128, run 4096-row windows against our 1024, convert in 256 MiB slices
+  against 64, and write FP16 straight from the norms and SwiGLU.  Conversion is too small for the slice size to matter
+  much; the multiply's rate is the first thing to look at.
 
 ## 2. Decode windows and batching (profile basalt first)
 
