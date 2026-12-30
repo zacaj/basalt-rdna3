@@ -14,6 +14,7 @@
 
 #include <cstdlib>
 #include <algorithm>
+#include <atomic>
 
 
 // One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
@@ -205,6 +206,9 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
     check("exl3_expert_grouped_v8");
 }
 
+// set once a descriptor has a W18 rate: from then on the device-planned rows kernel needs its W18 cases
+std::atomic<bool> g_v8_desc_w18{false};
+
 Exl3ExpertDesc exl3_expert_desc_pair1(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) {
     if (!cpu::stq_pair_supported(gu_type) || !cpu::stq_pair_supported(d_type) ||
         !exl3_expert_supported(gu_type, d_type, n_embd, n_ff)) {
@@ -227,6 +231,7 @@ Exl3ExpertDesc exl3_expert_desc_pair1(int gu_type, int d_type, int64_t n_embd, i
     d.d_n = (uint16_t) dn;
     d.gu_window = (uint16_t) cpu::stq_pair_window(gu_type);
     d.d_window = (uint16_t) cpu::stq_pair_window(d_type);
+    if (d.gu_window == cpu::kStqPairW18Window || d.d_window == cpu::kStqPairW18Window) g_v8_desc_w18 = true;
     d.gu_mult = gpr.mult;
     d.gu_mask0 = gpr.mask0;
     d.gu_mask1 = pair_mask1_rot3(gpr);
@@ -275,19 +280,21 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
     exl3_in_v8_dev_kernel<<<dim3((unsigned) (2 * ne / kHad), ce), kHad, 0, s>>>(
         grp_ptr, grp_start, n_groups, ent_tok, ent_dst, ent_expert_ids, expert_descs, x, xa, ne, nf,
         (long long) cap_entries);
+    const int w18 = g_v8_desc_w18;
     auto launch_pair_dev = [&](const PairV8DevArgs& a) {
-        const bool use_band_pair = (a.n_out % 32 == 0) && ((long long) a.n_mat * (a.n_out / 32) * gg >= 512);
+        // not on gfx11: see rows_use_dot2
+        const bool use_band_pair = !rows_use_dot2() && (a.n_out % 32 == 0) && ((long long) a.n_mat * (a.n_out / 32) * gg >= 512);
         const dim3 grid((unsigned) (a.n_mat * (a.n_out / (use_band_pair ? 32 : 16))), gg);
         if (pair_v8_warps(a.n_in) == 4) launch_pair<4>(a, grid, use_band_pair, s);
         else launch_pair<5>(a, grid, use_band_pair, s);
     };
     launch_pair_dev(PairV8DevArgs{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, xa, gu,
-                                  (long long) cap_entries, 2, ne, nf, 0});
+                                  (long long) cap_entries, 2, ne, nf, 0, w18});
     launch_pdl(exl3_mid_v8_dev_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
                ent_dst, ent_expert_ids, expert_descs, (const float*) gu, ha, ne, nf, (long long) cap_entries,
                swiglu_limit);
     launch_pair_dev(PairV8DevArgs{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, ha, dn,
-                                  (long long) cap_entries, 1, nf, ne, 1});
+                                  (long long) cap_entries, 1, nf, ne, 1, w18});
     launch_pdl(exl3_out_v8_dev_kernel, dim3((unsigned) (ne / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
                ent_dst, ent_expert_ids, expert_descs, (const float*) dn, out, ne, nf);
     check("exl3_expert_grouped_v8_dev");

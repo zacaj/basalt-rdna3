@@ -769,6 +769,16 @@ Finished items moved out of TODO.md, grouped under the TODO section they came fr
 
 ## Decode
 
+- [x] [perf][decode][stq] STQ PAIR1 experts back to their 2026-12-24 speed on gfx11 (2026-12-30).  Two causes from the
+  upstream merge.  (1) `launch_pair_dev` took `exl3_pair_bands_v8_dev_kernel` (mma) without `rows_use_dot2()`.  (2) The
+  static W18 cases inlined into the PAIR1 rows kernels made them spill (65 VGPRs, 19 SGPRs, scratch 264 B; 20 us a
+  call against 10 for the EXL3 rows kernel), W18 experts or not.  Both rows kernels are now templated on W18 (spill-free
+  without); `exl3_expert_desc_pair1` notes any W18 rate for the device-planned launch, the host-planned one reads its
+  buckets.  `same-stq`, t/s at start -> now (12-24): no drafting code 72.5 -> 91.0 (91.2), prose 71.8 -> 89.8 (91.1),
+  code-25k 70.5 -> 88.7 (89.0); MTP 113 -> 141 (144), 82 -> 106 (99), 102 -> 129 (134).  `exl3_gpu_parity`,
+  `exl3_band_pair_parity`, `exl3_rows_parity` pass now (their `v8_dev` cases were cause 1); `exl3_mul1_bp_parity`,
+  `dec_moe_parity_a3b_exl3`, `expert_layout_test` pass.  The W18 variants still spill (no W18 pack here).
+
 - [x] [perf][decode][exl3] EXL3 mul1 experts (2, 3, 3.5, 4 bpw rates 6/7/8) back on the dot-product rows kernel on
   gfx11 (2026-12-30).  The 2026-12-28 upstream merge sent them to `exl3_mul1_bands_kernel` (mma) with no gfx11 check,
   past the `v_dot2` rows kernels of 9d3a569cb.  `launch_rows_w` now takes the band-pair kernel only where

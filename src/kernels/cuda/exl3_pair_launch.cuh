@@ -12,7 +12,9 @@ namespace basalt::kernels {
 template<int NWARP>
 void launch_pair(const PairV8Args& a, dim3 grid, bool bands, bool low_rate, int wspec, cudaStream_t s) {
     const dim3 block(32 * NWARP);
-    if (!bands) launch_pdl(exl3_pair_rows_v8_kernel<NWARP>, grid, block, 0, s, a);
+    bool w18 = false;
+    for (int i = 0; i < a.n_buckets; ++i) w18 |= a.buckets[i].window == cpu::kStqPairW18Window;
+    if (!bands) launch_pdl(w18 ? exl3_pair_rows_v8_kernel<NWARP, true> : exl3_pair_rows_v8_kernel<NWARP, false>, grid, block, 0, s, a);
     else if (low_rate) launch_pdl(exl3_pair_bands_v8_kernel<NWARP, true, 16>, grid, block, 0, s, a);
     else if (wspec == 18) launch_pdl(exl3_pair_bands_v8_kernel<NWARP, false, 18>, grid, block, 0, s, a);
     else if (wspec == 16) launch_pdl(exl3_pair_bands_v8_kernel<NWARP, false, 16>, grid, block, 0, s, a);
@@ -21,13 +23,13 @@ void launch_pair(const PairV8Args& a, dim3 grid, bool bands, bool low_rate, int 
 
 template<int NWARP>
 void launch_pair(const PairV8DevArgs& a, dim3 grid, bool bands, cudaStream_t s) {
-    launch_pdl(bands ? exl3_pair_bands_v8_dev_kernel<NWARP> : exl3_pair_rows_v8_dev_kernel<NWARP>, grid, dim3(32 * NWARP), 0,
-               s, a);
+    const auto rows = a.w18 ? exl3_pair_rows_v8_dev_kernel<NWARP, true> : exl3_pair_rows_v8_dev_kernel<NWARP, false>;
+    launch_pdl(bands ? exl3_pair_bands_v8_dev_kernel<NWARP> : rows, grid, dim3(32 * NWARP), 0, s, a);
 }
 
 template<int NWARP>
 void load_pair() {
-    cuda_launch::load_module<exl3_pair_rows_v8_kernel<NWARP>>();
+    cuda_launch::load_module<exl3_pair_rows_v8_kernel<NWARP, false>>();
 }
 
 #define EXL3_PAIR_WARPS(NWARP)                                                                      \

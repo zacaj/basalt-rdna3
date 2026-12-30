@@ -58,6 +58,7 @@ struct PairV8DevArgs {
     long long cap;
     int n_mat, n_in, n_out;
     int is_down;
+    int w18;   // whether any descriptor has a W18 rate
 };
 
 // A grid of NWARP warps a block over 16-row bands, or with `bands` over pairs of them. low_rate: every rate is at most

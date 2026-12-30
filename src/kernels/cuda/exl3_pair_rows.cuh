@@ -22,7 +22,9 @@ namespace {
 // matrix pass (GU or Down) into one grid (n_mat * bands, total_groups). Every block owns one expert `g`, so
 // rate N, window (16 or 18) and PairRow are block-uniform (0% warp divergence); N <= 42 (KIND=1, NW=2) and
 // N >= 44 (KIND=2, NW=4) execute concurrently across different SMs.
-template<int NWARP>
+// W18: whether a rate may be W18.  Its static cases make the kernel spill on gfx11 even when none runs (65 VGPRs,
+// twice the time a call), so a launch without one takes the variant that has none.
+template<int NWARP, bool W18>
 __device__ __forceinline__ void exl3_pair_rows_v8_stage(const PairV8Args& a, unsigned bx, unsigned by,
                                                         float (*part)[8][16], uint32_t (*wsmem)[2][4][32]) {
     const int bands = a.n_out / 16, m = (int) bx / bands, band = (int) bx % bands, kt_n = a.n_in / 16;
@@ -66,7 +68,7 @@ __device__ __forceinline__ void exl3_pair_rows_v8_stage(const PairV8Args& a, uns
                                                     min(kRowsEntries, e1 - e), a.n_in, om + (size_t) e * a.n_out, a.n_out,
                                                     band, part, wsmem, preloaded && (gi == (int) by) && (e == e0),
                                                     e + kRowsEntries < e1 || more_groups);
-        } else if (bk.window == cpu::kStqPairW18Window) {
+        } else if (W18 && bk.window == cpu::kStqPairW18Window) {
             band_entries_w18_static_dispatch<NWARP>(n, bk.mult, bk.mask0, bk.mask1, tiles, xm, e0, e1, a.n_in, om,
                                                     a.n_out, band, part, wsmem, preloaded && (gi == (int) by),
                                                     more_groups);
@@ -80,14 +82,14 @@ __device__ __forceinline__ void exl3_pair_rows_v8_stage(const PairV8Args& a, uns
     }
 }
 
-template<int NWARP>
+template<int NWARP, bool W18>
 __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 6 : (NWARP == 5 ? 4 : (NWARP == 6 ? 4 : 3))) exl3_pair_rows_v8_kernel(PairV8Args a) {
     __shared__ float part[NWARP][8][16];
     __shared__ uint32_t wsmem[NWARP][2][4][32];
-    exl3_pair_rows_v8_stage<NWARP>(a, blockIdx.x, blockIdx.y, part, wsmem);
+    exl3_pair_rows_v8_stage<NWARP, W18>(a, blockIdx.x, blockIdx.y, part, wsmem);
 }
 
-template<int NWARP>
+template<int NWARP, bool W18>
 __device__ __forceinline__ void exl3_pair_rows_v8_dev_stage(const PairV8DevArgs& a, unsigned bx, unsigned by,
                                                             float (*part)[8][16], uint32_t (*wsmem)[2][4][32]) {
     const int bands = a.n_out / 16, m = (int) bx / bands, band = (int) bx % bands, kt_n = a.n_in / 16;
@@ -141,7 +143,7 @@ __device__ __forceinline__ void exl3_pair_rows_v8_dev_stage(const PairV8DevArgs&
                                                     min(kRowsEntries, e1 - e), a.n_in, om + (size_t) e * a.n_out, a.n_out,
                                                     band, part, wsmem, preloaded && (g == (int) by) && (e == e0),
                                                     e + kRowsEntries < e1 || more_groups);
-        } else if (window == cpu::kStqPairW18Window) {
+        } else if (W18 && window == cpu::kStqPairW18Window) {
             band_entries_w18_static_dispatch<NWARP>(n, mult, mask0, mask1, tiles, xm, e0, e1, a.n_in, om, a.n_out,
                                                     band, part, wsmem, preloaded && (g == (int) by), more_groups);
         } else {
@@ -154,7 +156,7 @@ __device__ __forceinline__ void exl3_pair_rows_v8_dev_stage(const PairV8DevArgs&
     }
 }
 
-template<int NWARP>
+template<int NWARP, bool W18>
 __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 6 : (NWARP == 5 ? 4 : (NWARP == 6 ? 4 : 3))) exl3_pair_rows_v8_dev_kernel(
     PairV8DevArgs a) {
     // CUDA 13.3 spills one register per thread at five warps. Use spare shared memory within the launch bounds.
@@ -163,7 +165,7 @@ __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 6 : (NWARP == 5 ? 4 :
 #endif
     __shared__ float part[NWARP][8][16];
     __shared__ uint32_t wsmem[NWARP][2][4][32];
-    exl3_pair_rows_v8_dev_stage<NWARP>(a, blockIdx.x, blockIdx.y, part, wsmem);
+    exl3_pair_rows_v8_dev_stage<NWARP, W18>(a, blockIdx.x, blockIdx.y, part, wsmem);
 }
 
 }  // namespace

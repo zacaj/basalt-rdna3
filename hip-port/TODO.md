@@ -6,6 +6,10 @@ Area tags: [serve] [cli] [mtp] [dflash2] [prefill] [decode] [kv] [fmt] [trap] [n
 
 ## Todos (higher priority first)
 
+- [ ] [perf][decode] Heretic Q5_K_M: drafted 7-16% slower than 2026-12-25 at about the same acceptance (2026-12-30: code
+  156 -> 131, prose 110 -> 98, code-25k 135 -> 126; spec 7, 2 slots).  Cause not looked for; 25% of its experts are in
+  RAM, and the earlier records have no residency to compare.
+
 - [ ] Upstream paths the merge turned off on HIP, each to port or make bit-exact: the Q4_K / Q5_K multi-column row
       kernel (`launch_kq_rows`, other bits), museglimmer's 8-row `attn_mma_kernel` (other bits, and 72 KB of LDS for an
       fp16 tree).  Looked 2026-12-28: neither is worth porting by itself.  `launch_kq_rows` only takes rows of 5, 9 or 24

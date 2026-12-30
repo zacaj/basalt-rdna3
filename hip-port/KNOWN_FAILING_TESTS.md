@@ -10,7 +10,6 @@ New failures that no model in use reaches, noted for later:
 
 | test | why |
 |---|---|
-| `exl3_gpu_parity`, `exl3_band_pair_parity`, `exl3_rows_parity`, `dec_moe_parity_a3b_exl3` | new upstream EXL3 `v8_dev` cases; no EXL3 pack in use |
 | `prefill_moe_combine_peer_test` | two-card path |
 | `dec_moe_parity_kq` | the "peer math" (two-card) rows differ (31 lines, seen 2026-12-28; a build from that morning gives the same counts); every other row is bitwise equal |
 | `vision_layer_stream_test` | new upstream vision path, not looked into |
