@@ -56,6 +56,11 @@ if(BUILD_TESTING)
     src/models/mistral5/memory_plan.cpp src/models/mistral5/places.cpp)
   target_include_directories(mistral5_memory_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
   target_link_libraries(mistral5_memory_plan_test PRIVATE model adapter_files)
+  # The test's own platform:: functions stand in for memory_available.cpp's.  CI's toolchain (Ubuntu 24.04) links that
+  # file anyway, for some other symbol of it; the first definition, the test's, then wins.
+  if(UNIX)
+    target_link_options(mistral5_memory_plan_test PRIVATE -Wl,--allow-multiple-definition)
+  endif()
   basalt_cpu_test(NAME mistral5_memory_plan_test COMMAND mistral5_memory_plan_test)
   add_executable(mistral5_vision_test src/models/mistral5/vision_test.cpp)
   target_link_libraries(mistral5_vision_test PRIVATE model_mistral5)

@@ -8,6 +8,7 @@
 #include "native_mmvq_hip_q256_decode.cuh"
 
 #include "basalt/kernels/cuda_launch.hpp"
+#include "basalt/log.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -243,7 +244,7 @@ bool native_wmma_window(int ggml_type, const void* weights, const void* x_q8_1, 
         default: return false;
     }
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
-        std::fprintf(stderr, "basalt: the WMMA window kernel failed to launch: %s\n", cudaGetErrorString(e));
+        basalt::log::error("basalt", "the WMMA window kernel failed to launch: %s", cudaGetErrorString(e));
         std::abort();
     }
     return true;

@@ -807,3 +807,4 @@ help.flag = {section = "output"}
 python.flag = {value = "PY", type = "string"}
 model.flag = {value = "FILE", eq = true, type = "string", path = true, forward = true}
 config.flag = {value = "FILE", eq = true, type = "string", path = true, forward = true}
+adapter.flag = {value = "FILE", eq = true, type = "string", path = true}
